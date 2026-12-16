@@ -61,6 +61,26 @@ module Legion
                 end
               end
 
+              def delete_least_recently_used(count:, trace_type: nil)
+                ids = @mutex.synchronize do
+                  candidates = @traces.values
+                  candidates.select! { |trace| trace[:trace_type] == trace_type.to_sym } if trace_type
+                  candidates.min_by(count) { |trace| [trace[:last_reinforced] || Time.at(0), trace[:trace_id]] }
+                            .map { |trace| trace[:trace_id] }
+                end
+                ids.each { |trace_id| delete(trace_id) }
+              end
+
+              def delete_lowest_confidence(count:, trace_type: nil)
+                ids = @mutex.synchronize do
+                  candidates = @traces.values
+                  candidates.select! { |trace| trace[:trace_type] == trace_type.to_sym } if trace_type
+                  candidates.min_by(count) { |trace| [trace[:confidence] || 0.0, trace[:trace_id]] }
+                            .map { |trace| trace[:trace_id] }
+                end
+                ids.each { |trace_id| delete(trace_id) }
+              end
+
               def retrieve_by_type(type, min_strength: 0.0, limit: 100)
                 snapshot = @mutex.synchronize { @traces.values }
                 snapshot.select { |t| t[:trace_type] == type && t[:strength] >= min_strength }

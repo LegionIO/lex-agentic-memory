@@ -92,6 +92,38 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
     allow(db).to receive(:adapter_scheme).and_return(:sqlite)
   end
 
+  quota_cases = [[:semantic, 0.9], [:episodic, 0.1], [:procedural, 0.8]].freeze
+  %i[lru lowest_confidence].each do |policy|
+    it "enforces #{policy} quotas across types while preserving tenant and agent isolation" do
+      scoped = described_class.new(tenant_id: 'quota-tenant', agent_id: 'quota-agent')
+      other_agent = described_class.new(tenant_id: 'quota-tenant', agent_id: 'other-agent')
+      other_tenant = described_class.new(tenant_id: 'other-tenant', agent_id: 'quota-agent')
+      traces = quota_cases.map.with_index do |(type, confidence), index|
+        trace_helper.new_trace(type: type, confidence: confidence, content_payload: { rank: index })
+                    .merge(last_reinforced: Time.utc(2026, 1, 1) + index)
+      end
+      traces.each { |trace| scoped.store(trace) }
+      foreign_agent = trace_helper.new_trace(type: :sensory, confidence: 0.0, content_payload: { private: 'agent' })
+      foreign_tenant = trace_helper.new_trace(type: :sensory, confidence: 0.0, content_payload: { private: 'tenant' })
+      other_agent.store(foreign_agent)
+      other_tenant.store(foreign_tenant)
+      scoped.record_coactivation(traces[0][:trace_id], traces[2][:trace_id])
+      scoped.record_coactivation(traces[1][:trace_id], traces[2][:trace_id])
+      quota = Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces: 2, eviction: policy)
+
+      quota.enforce!(scoped)
+
+      evicted = traces[policy == :lru ? 0 : 1][:trace_id]
+      survivors = traces.map { |trace| trace[:trace_id] } - [evicted]
+      restarted = described_class.new(tenant_id: 'quota-tenant', agent_id: 'quota-agent')
+      expect(quota.within_limits?(restarted)).to be true
+      expect(restarted.all_traces.map { |trace| trace[:trace_id] }).to match_array(survivors)
+      expect(restarted.associations_for(traces[2][:trace_id])).to match_array(survivors - [traces[2][:trace_id]])
+      expect(other_agent.retrieve(foreign_agent[:trace_id])[:content_payload]).to eq(private: 'agent')
+      expect(other_tenant.retrieve(foreign_tenant[:trace_id])[:content_payload]).to eq(private: 'tenant')
+    end
+  end
+
   # --- db_ready? ---
 
   describe '#db_ready?' do

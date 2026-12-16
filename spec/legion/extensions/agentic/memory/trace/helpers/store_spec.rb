@@ -311,6 +311,41 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
 
     before { stub_const('Legion::Data::Local', data_local_stub) }
 
+    quota_cases = [[:semantic, 0.9], [:episodic, 0.1], [:procedural, 0.8]].freeze
+    %i[lru lowest_confidence].each do |policy|
+      it "persists #{policy} quota eviction across trace types without touching another partition" do
+        defaults = Legion::Extensions::Agentic::Memory::Trace::Quota::DEFAULTS.merge(max_traces: 2, eviction: policy)
+        stub_const('Legion::Extensions::Agentic::Memory::Trace::Quota::DEFAULTS', defaults)
+        scoped = described_class.new(partition_id: 'quota')
+        other = described_class.new(partition_id: 'other')
+        traces = quota_cases.map.with_index do |(type, confidence), index|
+          trace_helper.new_trace(type: type, confidence: confidence, content_payload: { rank: index }, partition_id: 'quota')
+                      .merge(last_reinforced: Time.utc(2026, 1, 1) + index)
+        end
+        traces.each { |trace| scoped.store(trace) }
+        foreign = trace_helper.new_trace(type: :semantic, content_payload: { private: 'other' }, partition_id: 'other')
+        other.store(foreign)
+        trace_helper::COACTIVATION_THRESHOLD.times do
+          scoped.record_coactivation(traces[0][:trace_id], traces[2][:trace_id])
+          scoped.record_coactivation(traces[1][:trace_id], traces[2][:trace_id])
+        end
+        scoped.flush
+        other.flush
+        runner = Object.new.extend(Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation)
+
+        expect(runner.enforce_quota(store: scoped)).to include(success: true, within_limits: true)
+
+        evicted = traces[policy == :lru ? 0 : 1][:trace_id]
+        survivors = traces.map { |trace| trace[:trace_id] } - [evicted]
+        restarted = described_class.new(partition_id: 'quota')
+        expect(restarted.all_traces.map { |trace| trace[:trace_id] }).to match_array(survivors)
+        expect(restarted.get(traces[2][:trace_id])[:associated_traces]).to match_array(survivors - [traces[2][:trace_id]])
+        expect(restarted.retrieve_associated(traces[2][:trace_id]).map { |trace| trace[:trace_id] })
+          .to match_array(survivors - [traces[2][:trace_id]])
+        expect(described_class.new(partition_id: 'other').get(foreign[:trace_id])[:content_payload]).to eq(private: 'other')
+      end
+    end
+
     it 'does not log errors when nil optional columns are deserialized on load' do
       local_db[:memory_traces].insert(
         trace_id:          SecureRandom.uuid,
