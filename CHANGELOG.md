@@ -4,6 +4,7 @@
 ### Fixed
 - Enforce trace-count quotas across mixed trace types in local, cache-backed, and SQL stores with least-recently-used or lowest-confidence eviction. Preserve optional type-restricted SQL eviction and tenant/agent isolation (#46).
 - Flush quota deletions at the consolidation runner boundary so removed traces and surviving association updates remain removed after reload (#46).
+- Normalize missing confidence to zero and missing reinforcement time to the epoch in SQL eviction ordering, matching local/cache stores and deterministic trace-ID tie-breaking (#46).
 
 ## [0.2.0] - 2026-10-29
 ### Changed

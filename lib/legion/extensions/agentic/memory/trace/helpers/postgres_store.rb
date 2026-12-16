@@ -233,7 +233,7 @@ module Legion
 
                 candidates = traces_ds
                 candidates = candidates.where(trace_type: trace_type.to_s) if trace_type
-                ids = candidates.order(:confidence, :trace_id).limit(count).select_map(:trace_id)
+                ids = candidates.order(Sequel.function(:coalesce, :confidence, 0.0), :trace_id).limit(count).select_map(:trace_id)
 
                 ids.each { |tid| delete(tid) }
               rescue StandardError => e
@@ -246,7 +246,7 @@ module Legion
 
                 candidates = traces_ds
                 candidates = candidates.where(trace_type: trace_type.to_s) if trace_type
-                ids = candidates.order(:last_reinforced, :trace_id).limit(count).select_map(:trace_id)
+                ids = candidates.order(Sequel.function(:coalesce, :last_reinforced, Time.at(0).utc), :trace_id).limit(count).select_map(:trace_id)
 
                 ids.each { |tid| delete(tid) }
               rescue StandardError => e

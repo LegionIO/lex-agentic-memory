@@ -122,6 +122,22 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
       expect(other_agent.retrieve(foreign_agent[:trace_id])[:content_payload]).to eq(private: 'agent')
       expect(other_tenant.retrieve(foreign_tenant[:trace_id])[:content_payload]).to eq(private: 'tenant')
     end
+
+    it "uses deterministic #{policy} ordering for missing metadata and explicit fallback values" do
+      scoped = described_class.new(tenant_id: 'quota-null', agent_id: 'quota-null')
+      explicit = trace_helper.new_trace(type: :semantic, content_payload: {}).merge(
+        trace_id: '00000000-0000-0000-0000-000000000001', confidence: 0.0, last_reinforced: Time.at(0).utc
+      )
+      missing = trace_helper.new_trace(type: :episodic, content_payload: {}).merge(
+        trace_id: '00000000-0000-0000-0000-000000000002', confidence: nil, last_reinforced: nil
+      )
+      scoped.store(explicit)
+      scoped.store(missing)
+
+      Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces: 1, eviction: policy).enforce!(scoped)
+
+      expect(scoped.all_traces.map { |trace| trace[:trace_id] }).to eq([missing[:trace_id]])
+    end
   end
 
   # --- db_ready? ---

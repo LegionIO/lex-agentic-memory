@@ -48,6 +48,22 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
         .to match_array(survivors - [traces[2][:trace_id]])
       expect(described_class.new(partition_id: 'other').get(foreign[:trace_id])[:content_payload]).to eq(private: 'other')
     end
+
+    it "uses deterministic #{policy} ordering for missing metadata and explicit fallback values" do
+      scoped = described_class.new(partition_id: 'quota-null')
+      explicit = trace_helper.new_trace(type: :semantic, content_payload: {}, partition_id: 'quota-null').merge(
+        trace_id: '00000000-0000-0000-0000-000000000001', confidence: 0.0, last_reinforced: Time.at(0).utc
+      )
+      missing = trace_helper.new_trace(type: :episodic, content_payload: {}, partition_id: 'quota-null').merge(
+        trace_id: '00000000-0000-0000-0000-000000000002', confidence: nil, last_reinforced: nil
+      )
+      scoped.store(explicit)
+      scoped.store(missing)
+
+      Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces: 1, eviction: policy).enforce!(scoped)
+
+      expect(scoped.all_traces.map { |trace| trace[:trace_id] }).to eq([missing[:trace_id]])
+    end
   end
 
   it 'keeps trace contents, indexes, and deletion isolated across agent restarts' do
