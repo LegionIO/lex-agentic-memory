@@ -117,6 +117,7 @@ module Legion
                 store ||= default_store
                 quota = Quota.new
                 quota.enforce!(store)
+                persist_store(store)
                 { success: true, within_limits: quota.within_limits?(store) }
               end
 

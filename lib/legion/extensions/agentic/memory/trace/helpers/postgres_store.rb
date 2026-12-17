@@ -227,30 +227,26 @@ module Legion
                 []
               end
 
-              # Delete the N traces with the lowest confidence for a given type (quota enforcement).
-              def delete_lowest_confidence(trace_type:, count:)
+              # Delete the N lowest-confidence traces, optionally restricted to one type.
+              def delete_lowest_confidence(count:, trace_type: nil)
                 return unless db_ready?
 
-                ids = traces_ds
-                      .where(trace_type: trace_type.to_s)
-                      .order(:confidence)
-                      .limit(count)
-                      .select_map(:trace_id)
+                candidates = traces_ds
+                candidates = candidates.where(trace_type: trace_type.to_s) if trace_type
+                ids = candidates.order(Sequel.function(:coalesce, :confidence, 0.0), :trace_id).limit(count).select_map(:trace_id)
 
                 ids.each { |tid| delete(tid) }
               rescue StandardError => e
                 log_warn("delete_lowest_confidence failed: #{e.message}")
               end
 
-              # Delete the N least-recently-used traces for a given type (quota enforcement).
-              def delete_least_recently_used(trace_type:, count:)
+              # Delete the N least-recently-used traces, optionally restricted to one type.
+              def delete_least_recently_used(count:, trace_type: nil)
                 return unless db_ready?
 
-                ids = traces_ds
-                      .where(trace_type: trace_type.to_s)
-                      .order(:last_reinforced)
-                      .limit(count)
-                      .select_map(:trace_id)
+                candidates = traces_ds
+                candidates = candidates.where(trace_type: trace_type.to_s) if trace_type
+                ids = candidates.order(Sequel.function(:coalesce, :last_reinforced, Time.at(0).utc), :trace_id).limit(count).select_map(:trace_id)
 
                 ids.each { |tid| delete(tid) }
               rescue StandardError => e

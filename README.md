@@ -5,7 +5,7 @@ Domain consolidation gem for memory storage, retrieval, and consolidation. Bundl
 ## Overview
 
 **Gem**: `lex-agentic-memory`
-**Version**: 0.2.0
+**Version**: 0.2.1
 **Namespace**: `Legion::Extensions::Agentic::Memory`
 
 ## Sub-Modules
@@ -77,6 +77,12 @@ of usefulness or consent.
 Default decay derives cumulative age from persisted `last_reinforced` at the
 existing 60-second tick interval. Explicit `tick_count:` remains an absolute
 age override. Maintenance never raises strength; reinforcement remains explicit.
+
+## Trace quotas
+
+The quota actor enforces the default 10,000-trace limit every 300 seconds. `Trace::Quota.new(max_traces:, eviction:)` supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across all trace types in the selected store. Local and cache stores stay partition-scoped; the SQL store stays tenant/agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
+
+`Runners::Consolidation#enforce_quota` flushes deletions and association changes before returning. Direct `Quota#enforce!(store)` callers must flush local/cache stores themselves; the SQL store is write-through. Byte quotas apply only to stores exposing `total_bytes`.
 
 ## Cache upgrade and rollback
 
