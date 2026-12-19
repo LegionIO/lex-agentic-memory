@@ -119,46 +119,21 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     end
 
     it 'does not propagate errors from store_trace' do
-      worker_queue = Queue.new
-      described_class.instance_variable_set(:@write_queue, worker_queue)
-      allow(runner_double).to receive(:store_trace).and_raise(StandardError, 'db down')
-
-      # rubocop:disable-next ThreadSafety/NewThread
-      worker = Thread.new do
-        payload = worker_queue.pop
-        break if payload == :stop
-
-        runner_double.store_trace(**payload)
-      rescue StandardError
-        nil
-      end
-
+      allow(runner_double).to receive(:store_trace).and_raise(IOError, 'db down')
       described_class.send(:record_trace, 'store failure', :error)
-      expect { worker.join(2) }.not_to raise_error
+      write_queue.push(:stop)
+
+      expect { described_class.send(:drain_queue) }.not_to raise_error
+      expect(runner_double).to have_received(:store_trace).once
+      expect(write_queue).to be_empty
     end
 
     it 'the background worker calls store_trace with the enqueued payload' do
-      dedicated_queue = Queue.new
-      described_class.instance_variable_set(:@write_queue, dedicated_queue)
-
-      # rubocop:disable-next ThreadSafety/NewThread
-      worker = Thread.new do
-        loop do
-          payload = dedicated_queue.pop
-          break if payload == :stop
-
-          runner_double.store_trace(**payload)
-          store = runner_double.send(:default_store)
-          store.flush if store.respond_to?(:flush)
-        rescue StandardError
-          nil
-        end
-      end
-
       described_class.send(:record_trace, '[mycomponent] disk full', :error)
-      dedicated_queue.push(:stop)
-      worker.join(2)
+      write_queue.push(:stop)
+      described_class.send(:drain_queue)
 
+      expect(store_dbl).to have_received(:flush).once
       expect(runner_double).to have_received(:store_trace).with(
         hash_including(
           type:            :episodic,

@@ -2,7 +2,7 @@
 
 require 'spec_helper'
 require 'sequel'
-require 'json'
+require 'legion/json'
 
 RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStore do
   # Build an in-memory SQLite database that mirrors the shared memory_traces +
@@ -82,9 +82,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
   end
 
   before do
-    allow(Legion::Data).to receive(:respond_to?).and_call_original
-    allow(Legion::Data).to receive(:respond_to?).with(:connection).and_return(true)
-    allow(Legion::Data).to receive(:connection).and_return(db)
+    allow(Legion::Data::Connection).to receive(:sequel).and_return(db)
     allow(Legion::Data).to receive(:can_write?).with(:memory_traces).and_return(true)
     allow(Legion::Data).to receive(:can_write?).with(:memory_associations).and_return(true)
     # SQLite adapter_scheme is :sqlite — postgres_available? checks for :postgres/:mysql2,
@@ -157,9 +155,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
       expect(store.db_ready?).to be false
     end
 
-    it 'returns false when Legion::Data.connection raises' do
-      allow(Legion::Data).to receive(:connection).and_raise(StandardError, 'no db')
+    it 'returns false when the database connection raises a storage error' do
+      allow(Legion::Data::Connection).to receive(:sequel).and_raise(Sequel::DatabaseConnectionError, 'no db')
       expect(store.db_ready?).to be false
+    end
+
+    it 'surfaces a programming error from the database provider' do
+      allow(Legion::Data::Connection).to receive(:sequel).and_raise(ArgumentError, 'incorrect call')
+      expect { store.db_ready? }.to raise_error(ArgumentError, 'incorrect call')
     end
 
     it 'returns false when user lacks INSERT privilege on memory_traces' do
@@ -191,13 +194,16 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
       ds = double('dataset')
       allow(db).to receive(:[]).with(:memory_traces).and_return(ds)
       allow(ds).to receive(:where).and_return(ds)
+      allow(ds).to receive(:for_update).and_return(ds)
+      allow(ds).to receive(:first).and_return(nil)
       allow(ds).to receive(:insert_conflict).and_return(ds)
-      allow(ds).to receive(:insert)
+      allow(ds).to receive(:returning).with(:trace_id).and_return(ds)
+      allow(ds).to receive(:insert).and_return([{ trace_id: semantic_trace[:trace_id] }])
 
       store.store(semantic_trace)
 
       expect(ds).to have_received(:insert_conflict)
-        .with(hash_including(target: :trace_id))
+        .with(target: :trace_id)
     end
   end
 
@@ -407,6 +413,121 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
     end
   end
 
+  describe 'authoritative ownership' do
+    let(:hot_tier) { Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier }
+    let(:id) { semantic_trace[:trace_id] }
+
+    it 'does not consult cache for missing, malformed, private or foreign records' do
+      store.write_trace(trace: semantic_trace)
+      allow(hot_tier).to receive(:available?).and_return(true)
+      expect(hot_tier).not_to receive(:fetch_trace)
+      expect(hot_tier).not_to receive(:cache_trace)
+
+      foreign = described_class.new(tenant_id: 'other')
+      expect(foreign.trace(trace_id: id)).to be_nil
+      expect(store.trace(trace_id: 'missing')).to be_nil
+      ['invalid', '{}', '[null]', Legion::JSON.dump(['partner:other'])].each do |tags|
+        db[:memory_traces].where(trace_id: id).update(domain_tags: tags)
+        expect(store.trace(trace_id: id)).to be_nil
+        expect(store.write_trace(trace: semantic_trace)).to be_nil
+        expect(store.update_trace(trace_id: id, fields: { strength: 0.2 })).to be_nil
+        expect(store.delete_trace(trace_id: id)).to be_nil
+      end
+      expect(db[:memory_traces].where(trace_id: id).count).to eq(1)
+    end
+
+    it 'discards a stale payload whose cached owner tags decoded to an empty list' do
+      store.write_trace(trace: semantic_trace)
+      current = store.trace(trace_id: id)
+      stale = current.merge(content_payload: { private: true }, domain_tags: [])
+      allow(hot_tier).to receive(:available?).and_return(true)
+      allow(hot_tier).to receive(:fetch_trace).and_return(stale)
+      expect(hot_tier).to receive(:cache_trace).with(current, tenant_id: tenant_id, agent_id: 'default')
+      expect(store.trace(trace_id: id)).to eq(current)
+    end
+
+    it 'does not issue a receipt when the public write was rejected' do
+      client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store)
+      allow(store).to receive(:write_trace).and_return(nil)
+      result = client.store_trace(type: :semantic, content_payload: {})
+      expect(result).to include(success: false, stored: false, reason: :persistence_failed)
+      expect(result).not_to have_key(:trace_id)
+    end
+
+    it 'disallows moving a public trace through a conflicting ID or a partial update' do
+      store.write_trace(trace: semantic_trace)
+      original = db[:memory_traces].where(trace_id: id).first
+      [described_class.new(tenant_id: 'other'), described_class.new(tenant_id: tenant_id, agent_id: 'other')].each do |foreign|
+        expect(foreign.write_trace(trace: semantic_trace.merge(content_payload: 'replacement'))).to be_nil
+        expect(foreign.update_trace(trace_id: id, fields: { strength: 1.0 })).to be_nil
+        expect(foreign.delete_trace(trace_id: id)).to be_nil
+      end
+      expect(store.write_trace(trace: semantic_trace.merge(partition_id: 'other'))).to be_nil
+      %i[tenant_id agent_id partition_id trace_id id metadata].each do |key|
+        expect(store.update_trace(trace_id: id, fields: { key => 'other', strength: 1.0 })).to be_nil
+        expect(store.update_trace(trace_id: id, fields: { key.to_s => 'other', strength: 1.0 })).to be_nil
+      end
+      expect(store.update_trace(trace_id: id, fields: { domain_tags: ['owner:other'] })).to be_nil
+      expect(db[:memory_traces].where(trace_id: id).first).to eq(original)
+    end
+  end
+
+  describe '#associated_traces' do
+    let(:client) { Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store) }
+
+    it 'uses both link directions, filters before limiting and keeps other owners and tenants out' do
+      anchor = store.write_trace(trace: semantic_trace, context: 'extra')
+      strong = store.write_trace(trace: episodic_trace.merge(strength: 0.8))
+      weak = store.write_trace(trace: firmware_trace.merge(strength: 0.25))
+      private_id = store.write_trace(trace: episodic_trace.merge(trace_id: 'private', strength: 1.0))
+      db[:memory_traces].where(trace_id: private_id).update(domain_tags: Legion::JSON.dump(['owner:other']))
+      foreign = described_class.new(tenant_id: 'separate').write_trace(trace: semantic_trace.merge(trace_id: 'foreign', strength: 1.0))
+      another = described_class.new(tenant_id: tenant_id, agent_id: 'other').write_trace(trace: semantic_trace.merge(trace_id: 'other'))
+      stale = store.write_trace(trace: episodic_trace.merge(trace_id: 'stale', strength: 0.95))
+
+      [weak, private_id, foreign, another].each { |id| store.record_coactivation!(trace_id_a: anchor, trace_id_b: id) }
+      store.record_coactivation!(trace_id_a: strong, trace_id_b: anchor)
+      db[:memory_associations].insert(trace_id_a: stale, trace_id_b: anchor, tenant_id: 'separate')
+
+      expect(client.retrieve_associated(trace_id: anchor)[:traces].map { |trace| trace[:trace_id] }).to eq([strong, weak])
+      expect(client.retrieve_associated(trace_id: anchor, limit: 1)).to include(count: 1, traces: [include(trace_id: strong)])
+      expect(client.retrieve_associated(trace_id: anchor, min_strength: 0.5)).to include(count: 1, traces: [include(trace_id: strong)])
+      expect(store.associated_traces(trace_id: anchor, limit: 0)).to eq([])
+      expect(store.associated_traces(trace_id: private_id)).to eq([])
+      expect(store.associated_traces(trace_id: foreign)).to eq([])
+      expect(store.associated_traces(trace_id: 'absent')).to eq([])
+      expect(store.walk_associations(start_id: anchor).map { |row| row[:trace_id] }).to contain_exactly(strong, weak)
+    end
+
+    it 'keeps legacy lookup calls working without giving private rows a result slot' do
+      id = store.write_trace(trace: semantic_trace)
+      legacy_id = store.store(semantic_trace.merge(trace_id: 'legacy', strength: 1.0))
+      db[:memory_traces].where(trace_id: legacy_id).update(domain_tags: Legion::JSON.dump(%w[programming partner:legacy]))
+
+      expect(store.get(legacy_id)).to be_nil
+      expect(store.trace(trace_id: legacy_id)).to be_nil
+      expect(store.retrieve_by_domain('programming', limit: 1)).to contain_exactly(include(trace_id: id))
+      expect(store.traces_by_type(type: :semantic, limit: 1)).to contain_exactly(include(trace_id: id))
+      expect(store.all_traces).to contain_exactly(include(trace_id: id))
+      expect(store.delete_trace(trace_id: legacy_id)).to be_nil
+      expect(db[:memory_traces].where(trace_id: legacy_id).count).to eq(1)
+    end
+  end
+
+  it 'uses the published metadata column when the optional child ID column is absent' do
+    db.alter_table(:memory_traces) do
+      drop_column :child_trace_ids
+      add_column :metadata, String, text: true
+    end
+    id = store.write_trace(trace: semantic_trace.merge(child_trace_ids: ['first']))
+    expect(store.trace(trace_id: id)).to include(child_trace_ids: ['first'])
+    db[:memory_traces].where(trace_id: id).update(metadata: Legion::JSON.dump({ auxiliary: 'preserved', child_trace_ids: ['first'] }))
+    store.update_trace(trace_id: id, fields: { child_trace_ids: ['second'] })
+    expect(store.trace(trace_id: id)).to include(child_trace_ids: ['second'])
+    metadata = Legion::JSON.load(db[:memory_traces].where(trace_id: id).get(:metadata))
+    expect(metadata).to eq(auxiliary: 'preserved', child_trace_ids: ['second'])
+  end
+
   # --- delete ---
 
   describe '#delete' do
@@ -457,6 +578,48 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
   # --- record_coactivation ---
 
   describe '#record_coactivation' do
+    before do
+      store.write_trace(trace: semantic_trace)
+      store.write_trace(trace: episodic_trace)
+    end
+
+    it 'rejects invalid endpoints through both direct protocols and never increments stale links' do
+      anchor = semantic_trace[:trace_id]
+      neighbor = episodic_trace[:trace_id]
+      foreign = described_class.new(tenant_id: 'separate').write_trace(trace: semantic_trace.merge(trace_id: 'foreign'))
+      other = described_class.new(tenant_id: tenant_id, agent_id: 'other').write_trace(trace: semantic_trace.merge(trace_id: 'other'))
+      expect(store.record_coactivation(anchor, neighbor, context: 'extra')).to be(true)
+      db[:memory_traces].where(trace_id: neighbor).update(domain_tags: Legion::JSON.dump(['partner:private']))
+      invalid = store.write_trace(trace: episodic_trace.merge(trace_id: 'bad-tags'))
+      db[:memory_traces].where(trace_id: invalid).update(domain_tags: '{}')
+
+      [nil, 'missing', neighbor, foreign, other, invalid].each do |id|
+        expect(store.record_coactivation!(trace_id_a: anchor, trace_id_b: id)).to be(false)
+        expect(store.record_coactivation(id, anchor)).to be(false)
+      end
+      expect(db[:memory_associations].count).to eq(1)
+      expect(db[:memory_associations].first).to include(coactivation_count: 1, tenant_id: tenant_id)
+      expect(store.associations_for(anchor)).to be_empty
+      expect(store.associations_for(neighbor)).to be_empty
+    end
+
+    it 'leaves an existing foreign-tenant edge unchanged even when both endpoints are locally visible' do
+      a = semantic_trace[:trace_id]
+      b = episodic_trace[:trace_id]
+      db[:memory_associations].insert(trace_id_a: a, trace_id_b: b, tenant_id: 'foreign', coactivation_count: 7)
+      expect(store.record_coactivation(a, b)).to be(false)
+      expect(store.associations_for(a)).to be_empty
+      expect(db[:memory_associations].first).to include(coactivation_count: 7, tenant_id: 'foreign')
+    end
+
+    it 'does not claim a successful runner link if the database rejects it' do
+      client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store)
+      db.run("CREATE TRIGGER reject_link BEFORE INSERT ON memory_associations BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+      result = client.hebbian_link(trace_id_a: semantic_trace[:trace_id], trace_id_b: episodic_trace[:trace_id])
+      expect(result).to include(success: false, linked: false)
+      expect(db[:memory_associations].count).to eq(0)
+    end
+
     it 'creates an association row' do
       store.record_coactivation(semantic_trace[:trace_id], episodic_trace[:trace_id])
       row = db[:memory_associations].where(
@@ -485,6 +648,11 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
   # --- associations_for ---
 
   describe '#associations_for' do
+    before do
+      store.write_trace(trace: semantic_trace)
+      store.write_trace(trace: episodic_trace)
+    end
+
     it 'returns neighbor trace IDs (bidirectional)' do
       store.record_coactivation(semantic_trace[:trace_id], episodic_trace[:trace_id])
       neighbors = store.associations_for(semantic_trace[:trace_id])
@@ -569,6 +737,49 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
       found_ids = results.map { |r| r[:trace_id] }
       expect(found_ids).not_to include(trace_b[:trace_id])
       expect(found_ids).not_to include(trace_c[:trace_id])
+    end
+  end
+
+  describe 'shared quota' do
+    let(:client) { Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store) }
+    let(:policy) { :lru }
+    let(:older) { semantic_trace.merge(trace_id: 'older', confidence: 0.9, last_reinforced: Time.utc(2025, 4, 1)) }
+    let(:lower) { episodic_trace.merge(trace_id: 'lower', confidence: 0.2, last_reinforced: Time.utc(2025, 4, 2)) }
+
+    before do
+      quota = Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces: 2, eviction: policy)
+      allow(Legion::Extensions::Agentic::Memory::Trace::Quota).to receive(:new).and_return(quota)
+      earlier = semantic_trace.merge(confidence: 0.1, last_reinforced: Time.utc(2025, 3, 1))
+      [older, lower, earlier.merge(trace_id: 'private'), earlier.merge(trace_id: 'invalid'),
+       firmware_trace.merge(trace_id: 'pinned', confidence: 0.0, last_reinforced: Time.utc(2025, 1, 1))].each do |trace|
+        store.write_trace(trace: trace)
+      end
+      db[:memory_traces].where(trace_id: 'private').update(domain_tags: Legion::JSON.dump(['owner:hidden']))
+      db[:memory_traces].where(trace_id: 'invalid').update(domain_tags: '{}')
+      described_class.new(tenant_id: 'foreign').write_trace(trace: earlier.merge(trace_id: 'tenant'))
+      described_class.new(tenant_id: tenant_id, agent_id: 'other').write_trace(trace: earlier.merge(trace_id: 'other'))
+    end
+
+    it 'applies a single limit to public traces and evicts only the least recently used eligible trace' do
+      expect(store.count).to eq(3)
+      expect(client.enforce_quota).to include(success: true, within_limits: true)
+      expect(store.count).to eq(2)
+      expect(db[:memory_traces].select_map(:trace_id)).to contain_exactly('pinned', 'lower', 'private', 'invalid', 'tenant', 'other')
+      expect(client.enforce_quota).to include(within_limits: true)
+      expect(store.firmware_traces(request: 'context').map { |row| row[:trace_id] }).to eq(['pinned'])
+    end
+
+    context 'with lowest confidence eviction' do
+      let(:policy) { :lowest_confidence }
+
+      it 'skips ineligible records before applying the eviction count and respects explicit type filters' do
+        expect(store.delete_lowest_confidence(trace_type: :semantic, count: 0)).to be_empty
+        expect(store.delete_lowest_confidence(trace_type: :firmware, count: 1)).to be_empty
+        expect(client.enforce_quota).to include(within_limits: true)
+        expect(db[:memory_traces].select_map(:trace_id)).to contain_exactly('pinned', 'older', 'private', 'invalid', 'tenant', 'other')
+        expect(store.delete_lowest_confidence(trace_type: :episodic, count: 2)).to be_empty
+        expect(store.delete_lowest_confidence(trace_type: :semantic, count: 2)).to eq(['older'])
+      end
     end
   end
 

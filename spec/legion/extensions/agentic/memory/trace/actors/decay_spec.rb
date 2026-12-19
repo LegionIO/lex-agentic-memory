@@ -38,7 +38,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Actor::Decay do
 
   describe '#time' do
     it 'returns 60 seconds' do
-      expect(actor.time).to eq(60)
+      expect(Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay::TICK_INTERVAL).to eq(60)
+      expect(actor.time).to eq(Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay::TICK_INTERVAL)
+      expect(actor.time(context: 'extra')).to eq(60)
     end
   end
 

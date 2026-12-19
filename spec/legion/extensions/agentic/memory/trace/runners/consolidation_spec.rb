@@ -144,6 +144,20 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
       expect(client.get_trace(trace_id: id)[:trace][:strength]).to be_within(1e-12).of(reinforced * (2.0**-0.01))
     end
 
+    it 'uses elapsed intervals from persisted reinforcement and never increases strength during maintenance' do
+      now = Time.utc(2026, 1, 1, 12)
+      allow(Time).to receive(:now).and_return(now)
+      id = client.store_trace(type: :sensory, content_payload: {})[:trace_id]
+      trace = client.trace(trace_id: id)[:trace]
+      trace[:last_reinforced] = (now - 3600).iso8601
+      client.decay_cycle
+
+      expected = 0.4 * (61**-0.1)
+      expect(client.trace(trace_id: id)[:trace][:strength]).to be_within(0.000001).of(expected)
+      client.decay_cycle(tick_count: 1)
+      expect(client.trace(trace_id: id)[:trace][:strength]).to be_within(0.000001).of(expected)
+    end
+
     it 'prunes traces below threshold' do
       stored = client.store_trace(type: :sensory, content_payload: {})
       trace = client.get_trace(trace_id: stored[:trace_id])

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'legion/logging'
 require 'json'
 require 'securerandom'
 
@@ -50,6 +51,8 @@ module Legion
               MAX_ASSOCIATIONS        = 20    # max Hebbian links per trace
               COACTIVATION_THRESHOLD  = 3     # co-activations before Hebbian link forms
               VALENCE_SCALAR_KEYS     = %i[valence emotional_valence sentiment polarity score].freeze
+
+              extend Legion::Logging::Helper
 
               module_function
 
@@ -121,7 +124,8 @@ module Legion
 
               def default_partition_id
                 Legion::Settings.dig(:agent, :id) || 'default'
-              rescue StandardError => _e
+              rescue StandardError => e
+                log.warn("[memory] default_partition_id rescued: #{e.class}: #{e.message}")
                 'default'
               end
 
@@ -144,7 +148,7 @@ module Legion
 
                 Float(stripped).clamp(min, max)
               rescue ArgumentError, TypeError => e
-                Legion::Logging.debug("[memory][trace] normalize_string_scalar fallback: #{e.message}")
+                log.debug("[memory][trace] normalize_string_scalar fallback: #{e.message}")
                 parsed = parse_structured_scalar(stripped)
                 return normalize_scalar(parsed, min: min, max: max, hash_keys: hash_keys) if parsed
 
@@ -167,7 +171,7 @@ module Legion
 
                 ::JSON.parse(value)
               rescue ::JSON::ParserError => e
-                Legion::Logging.debug("[memory][trace] parse_structured_scalar ignored: #{e.message}")
+                log.debug("[memory][trace] parse_structured_scalar ignored: #{e.message}")
                 nil
               end
 

@@ -1,11 +1,14 @@
 # frozen_string_literal: true
 
+require 'legion/logging'
 module Legion
   module Extensions
     module Agentic
       module Memory
         module Trace
           class PersistentStore
+            include Legion::Logging::Helper
+
             TABLE = :memory_traces
 
             def initialize(agent_id:)
@@ -83,7 +86,8 @@ module Legion
 
             def db_ready?
               defined?(Legion::Data) && Legion::Data.connection&.table_exists?(TABLE)
-            rescue StandardError => _e
+            rescue StandardError => e
+              log.warn("[memory] db_ready? rescued: #{e.class}: #{e.message}")
               false
             end
           end

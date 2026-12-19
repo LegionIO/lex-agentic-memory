@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/agentic/memory/trace/client'
+require 'legion/extensions/agentic/memory/trace/sqlite_context'
 
 RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Traces do
   before(:each) { Legion::Extensions::Agentic::Memory::Trace.reset_store! }
@@ -59,70 +60,84 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Traces do
   end
 
   describe 'scoped retrieval' do
+    include_context 'with local memory SQLite'
+
+    let(:agent) { 'scoped-agent' }
+    let(:reader) { { agent_id: agent, identity: 'alice' } }
+    let(:other) { { agent_id: agent, identity: 'bob' } }
     let(:alice) do
-      client.store_trace(type: :semantic, content_payload: { fact: 'alice work' }, domain_tags: ['work', 'partner:alice'])
+      client.store_trace(**reader, type: :semantic, content_payload: { fact: 'alice work' }, domain_tags: ['work', 'partner:alice'])
     end
     let(:bob) do
-      client.store_trace(type: :identity, content_payload: { fact: 'bob work' }, domain_tags: ['work', 'owner:bob'])
+      client.store_trace(**other, type: :identity, content_payload: { fact: 'bob work' }, domain_tags: ['work', 'owner:bob'])
     end
     let(:unrelated) do
-      client.store_trace(type: :identity, content_payload: { fact: 'alice home' }, domain_tags: ['home', 'partner:alice'])
+      client.store_trace(**reader, type: :identity, content_payload: { fact: 'alice home' }, domain_tags: ['home', 'partner:alice'])
     end
-    let(:ids) { [alice, bob, unrelated].map { |trace| trace[:trace_id] } }
+    let(:ids) { [alice, bob, unrelated].map { |trace| trace.fetch(:trace_id) } }
 
     it 'filters ranked candidates by principal and domain without reinforcing them' do
-      before = client.get_trace(trace_id: alice[:trace_id])[:trace].dup
+      before = client.get_trace(**reader, trace_id: alice[:trace_id])[:trace].dup
 
-      result = client.retrieve_ranked(trace_ids: ids, domain_tag: 'work', identity: 'alice')
+      result = client.retrieve_ranked(trace_ids: ids, **reader, domain_tag: 'work')
 
       expect(result[:traces].map { |entry| entry[:trace][:trace_id] }).to eq([alice[:trace_id]])
       expect(result[:traces].first[:score]).to be > 0
-      expect(client.get_trace(trace_id: alice[:trace_id])[:trace]).to eq(before)
+      expect(client.get_trace(**reader, trace_id: alice[:trace_id])[:trace]).to eq(before)
     end
 
     it 'does not return private or conflicting-owner traces to an anonymous or different principal' do
-      shared = client.store_trace(type: :semantic, content_payload: { fact: 'public' }, domain_tags: ['work'])
-      mixed = client.store_trace(type: :semantic, content_payload: {},
-                                 domain_tags: ['work', 'partner:alice', 'owner:bob'])
-      candidates = ids + [shared[:trace_id], mixed[:trace_id]]
+      shared = client.store_trace(agent_id: agent, type: :semantic, content_payload: { fact: 'public' }, domain_tags: ['work'])
+      mixed = client.store_trace(**reader, type: :semantic, content_payload: {},
+                                           domain_tags: ['work', 'partner:alice', 'owner:bob'])
+      expect(mixed).to include(success: false, reason: :scope_mismatch)
+      # A conflicting row may predate the validation on new writes.
+      conflict = client.store_trace(**reader, type: :semantic, content_payload: {}, domain_tags: ['partner:alice'])
+      db[:memory_traces].where(trace_id: conflict.fetch(:trace_id)).update(domain_tags: Legion::JSON.dump(%w[work partner:alice owner:bob]))
+      candidates = ids + [shared.fetch(:trace_id), conflict.fetch(:trace_id)]
 
-      anonymous = client.retrieve_ranked(trace_ids: candidates, identity: nil)
-      scoped = client.retrieve_ranked(trace_ids: candidates, domain_tag: 'work', identity: 'alice')
+      anonymous = client.retrieve_ranked(agent_id: agent, trace_ids: candidates, identity: nil)
+      scoped = client.retrieve_ranked(trace_ids: candidates, **reader, domain_tag: 'work')
 
       expect(anonymous[:traces].map { |entry| entry[:trace][:trace_id] }).to eq([shared[:trace_id]])
-      expect(scoped[:traces].map { |entry| entry[:trace][:trace_id] }).to contain_exactly(alice[:trace_id], shared[:trace_id])
+      expect(scoped[:traces].map { |entry| entry[:trace][:trace_id] }).to eq([alice[:trace_id]])
     end
 
     it 'keeps unscoped explicit candidate ranking available to standalone callers' do
-      result = client.retrieve_ranked(trace_ids: ids)
+      public_ids = %i[semantic episodic identity].map do |type|
+        client.store_trace(type: type, content_payload: {}).fetch(:trace_id)
+      end
+      result = client.retrieve_ranked(trace_ids: public_ids + ids)
 
-      expect(result[:traces].map { |entry| entry[:trace][:trace_id] }).to contain_exactly(*ids)
+      expect(result[:traces].map { |entry| entry[:trace][:trace_id] }).to contain_exactly(*public_ids)
+      expect(client.retrieve_ranked(agent_id: agent, trace_ids: ids)[:traces]).to be_empty
       expect(client.retrieve_ranked[:traces]).to eq([])
     end
 
     it 'reinforces only authorized relevant candidates before applying the limit' do
-      result = client.retrieve_and_reinforce(trace_ids: ids + [alice[:trace_id]], domain_tag: 'work', identity: 'alice', limit: 1)
+      result = client.retrieve_and_reinforce(trace_ids: ids + [alice[:trace_id]], **reader, domain_tag: 'work', limit: 1)
 
       expect(result[:traces].map { |trace| trace[:trace_id] }).to eq([alice[:trace_id]])
-      expect(client.get_trace(trace_id: alice[:trace_id])[:trace][:reinforcement_count]).to eq(1)
-      expect(client.get_trace(trace_id: bob[:trace_id])[:trace][:reinforcement_count]).to eq(0)
-      expect(client.get_trace(trace_id: unrelated[:trace_id])[:trace][:reinforcement_count]).to eq(0)
+      expect(client.get_trace(**reader, trace_id: alice[:trace_id])[:trace][:reinforcement_count]).to eq(1)
+      expect(client.get_trace(**other, trace_id: bob[:trace_id])[:trace][:reinforcement_count]).to eq(0)
+      expect(client.get_trace(**reader, trace_id: unrelated[:trace_id])[:trace][:reinforcement_count]).to eq(0)
     end
 
     it 'does not fall back to global traces when an explicit candidate list is empty' do
       alice
 
       expect(client.retrieve_and_reinforce(trace_ids: [])).to eq(count: 0, traces: [])
-      expect(client.get_trace(trace_id: alice[:trace_id])[:trace][:reinforcement_count]).to eq(0)
+      expect(client.retrieve_and_reinforce(**reader, trace_ids: [])).to include(count: 0, traces: [], success: true)
+      expect(client.get_trace(**reader, trace_id: alice[:trace_id])[:trace][:reinforcement_count]).to eq(0)
     end
 
     it 'selects domain candidates from the store when no ids are supplied' do
       ids
 
-      result = client.retrieve_and_reinforce(domain_tag: 'work', identity: 'alice', limit: 1)
+      result = client.retrieve_and_reinforce(**reader, domain_tag: 'work', limit: 1)
 
       expect(result[:traces].map { |trace| trace[:trace_id] }).to eq([alice[:trace_id]])
-      expect(client.get_trace(trace_id: bob[:trace_id])[:trace][:reinforcement_count]).to eq(0)
+      expect(client.get_trace(**other, trace_id: bob[:trace_id])[:trace][:reinforcement_count]).to eq(0)
     end
   end
 
@@ -136,33 +151,37 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Traces do
   end
 
   describe '#erase_partner!' do
-    it 'erases all partner-tagged traces for the given identity' do
-      3.times { client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:alice']) }
-      2.times { client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:bob']) }
+    include_context 'with local memory SQLite'
 
-      result = client.erase_partner!(identity: 'alice')
+    let(:agent_id) { 'test-agent' }
+
+    it 'erases all partner-tagged traces for the given identity' do
+      3.times { client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:alice'], identity: 'alice', agent_id: agent_id) }
+      2.times { client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:bob'], identity: 'bob', agent_id: agent_id) }
+
+      result = client.erase_partner!(identity: 'alice', agent_id: agent_id)
 
       expect(result[:erased]).to be true
       expect(result[:identity]).to eq('alice')
       expect(result[:count]).to eq(3)
 
-      expect(client.retrieve_by_domain(domain_tag: 'partner:alice')[:count]).to eq(0)
-      expect(client.retrieve_by_domain(domain_tag: 'partner:bob')[:count]).to eq(2)
+      expect(client.retrieve_by_domain(domain_tag: 'partner:alice', identity: 'alice', agent_id: agent_id)[:count]).to eq(0)
+      expect(client.retrieve_by_domain(domain_tag: 'partner:bob', identity: 'bob', agent_id: agent_id)[:count]).to eq(2)
     end
 
     it 'erases owner-tagged traces for the given identity' do
-      2.times { client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['owner:alice']) }
-      client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:alice'])
+      2.times { client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['owner:alice'], identity: 'alice', agent_id: agent_id) }
+      client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:alice'], identity: 'alice', agent_id: agent_id)
 
-      result = client.erase_partner!(identity: 'alice')
+      result = client.erase_partner!(identity: 'alice', agent_id: agent_id)
 
       expect(result[:count]).to eq(3)
-      expect(client.retrieve_by_domain(domain_tag: 'owner:alice')[:count]).to eq(0)
-      expect(client.retrieve_by_domain(domain_tag: 'partner:alice')[:count]).to eq(0)
+      expect(client.retrieve_by_domain(domain_tag: 'owner:alice', identity: 'alice', agent_id: agent_id)[:count]).to eq(0)
+      expect(client.retrieve_by_domain(domain_tag: 'partner:alice', identity: 'alice', agent_id: agent_id)[:count]).to eq(0)
     end
 
     it 'returns count: 0 when no traces exist for the identity' do
-      result = client.erase_partner!(identity: 'ghost')
+      result = client.erase_partner!(identity: 'ghost', agent_id: agent_id)
 
       expect(result[:erased]).to be true
       expect(result[:identity]).to eq('ghost')
@@ -170,14 +189,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Traces do
     end
 
     it 'does not erase traces belonging to other identities' do
-      client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:alice'])
-      client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:bob'])
-      client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['owner:carol'])
+      client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:alice'], identity: 'alice', agent_id: agent_id)
+      client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['partner:bob'], identity: 'bob', agent_id: agent_id)
+      client.store_trace(type: :semantic, content_payload: {}, domain_tags: ['owner:carol'], identity: 'carol', agent_id: agent_id)
 
-      client.erase_partner!(identity: 'alice')
+      client.erase_partner!(identity: 'alice', agent_id: agent_id)
 
-      expect(client.retrieve_by_domain(domain_tag: 'partner:bob')[:count]).to eq(1)
-      expect(client.retrieve_by_domain(domain_tag: 'owner:carol')[:count]).to eq(1)
+      expect(client.retrieve_by_domain(domain_tag: 'partner:bob', identity: 'bob', agent_id: agent_id)[:count]).to eq(1)
+      expect(client.retrieve_by_domain(domain_tag: 'owner:carol', identity: 'carol', agent_id: agent_id)[:count]).to eq(1)
     end
   end
 end

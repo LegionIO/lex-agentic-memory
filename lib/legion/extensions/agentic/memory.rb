@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/agentic/memory/settings'
 require_relative 'memory/version'
 require_relative 'memory/archaeology'
 require_relative 'memory/paleontology'
@@ -16,6 +17,8 @@ require_relative 'memory/consolidation'
 require_relative 'memory/trace'
 require_relative 'memory/episodic'
 require_relative 'memory/semantic'
+require 'legion/extensions/agentic/memory/partner_knowledge'
+require 'legion/extensions/agentic/memory/work_repository'
 require_relative 'memory/semantic_priming'
 require_relative 'memory/semantic_satiation'
 require_relative 'memory/source_monitoring'
@@ -29,60 +32,39 @@ module Legion
       module Memory
         extend Legion::Extensions::Core if Legion::Extensions.const_defined? :Core, false
 
-        def self.remote_invocable?
-          false
-        end
+        def self.transport_required? = false
+        def self.skills_required? = false
+        def self.remote_invocable? = false
+        def self.mcp_tools? = false
+        def self.mcp_tools_deferred? = false
+        def self.sticky_tools? = false
 
-        def self.mcp_tools?
-          false
-        end
-
-        def self.mcp_tools_deferred?
-          false
-        end
-
-        def self.transport_required?
-          false
-        end
-
-        def self.handle_pre_compact_event(event)
+        def self.handle_pre_compact_event(event:, **)
           agent_id = event[:agent_id] || event[:agent]
           session = event[:session] || event[:transcript] || event[:messages]
-          Consolidation::PreCompact.before_compact(session: session, agent_id: agent_id)
+          Legion::Extensions::Agentic::Memory::Consolidation::PreCompact.before_compact(session: session, agent_id: agent_id)
         end
       end
     end
   end
 end
 
-# Snapshot lifecycle hooks
+# LegionIO supplies the optional event bus. Standalone clients do not load it.
 if defined?(Legion::Events)
-  settings_loaded = defined?(Legion::Settings)
-  snapshot_enabled = settings_loaded ? Legion::Settings.dig(:snapshot, :enabled) : true
-  if snapshot_enabled
+  # Extension discovery runs before Core builds its settings. Merge into a
+  # temporary copy so a late-loaded extension can bind an already running agent.
+  config = Legion::Settings::DeepMerge.merge_defaults(
+    defaults: Legion::Extensions::Agentic::Memory.default_settings, settings: Legion::Extensions::Agentic::Memory.settings
+  )
+  if config[:snapshot][:enabled]
     require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
 
-    Legion::Events.on('service.shutting_down') do
-      auto_save = settings_loaded ? Legion::Settings.dig(:snapshot, :auto_save_on_shutdown) : true
-      next unless auto_save
-
-      agent_id = (settings_loaded ? Legion::Settings.dig(:agent, :id) : nil) || 'default'
-      Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.save_snapshot(agent_id: agent_id)
-    end
-
-    Legion::Events.once('gaia.started') do
-      auto_restore = settings_loaded ? Legion::Settings.dig(:snapshot, :auto_restore_on_boot) : true
-      next unless auto_restore
-
-      agent_id = (settings_loaded ? Legion::Settings.dig(:agent, :id) : nil) || 'default'
-      Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.restore_snapshot(agent_id: agent_id)
-    end
+    Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.register_hooks(events: Legion::Events)
   end
 
-  pre_compact_enabled = settings_loaded ? Legion::Settings.dig(:memory, :pre_compact, :enabled) != false : true
-  if pre_compact_enabled
+  if config[:pre_compact][:enabled]
     %w[chat.pre_compact context.pre_compact conversation.pre_compact].each do |event_name|
-      Legion::Events.on(event_name) { |event| Legion::Extensions::Agentic::Memory.handle_pre_compact_event(event) }
+      Legion::Events.on(event_name) { |event| Legion::Extensions::Agentic::Memory.handle_pre_compact_event(event: event) }
     end
   end
 end
