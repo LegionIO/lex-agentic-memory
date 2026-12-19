@@ -24,7 +24,8 @@ module Legion
                     partition_id = backend.partition_id
                   end
 
-                  if local_view?(store: backend) || backend.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore)
+                  if local_view?(store: backend) || backend.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore) ||
+                     backend.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStore)
                     partition_id ||= backend.partition_id
                   end
                   trace = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(
@@ -50,7 +51,8 @@ module Legion
 
               alias get_trace trace
 
-              def retrieve_by_type(type:, store: nil, min_strength: 0.0, limit: 100, agent_id: nil, identity: nil, **)
+              def retrieve_by_type(type:, store: nil, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:type_limit],
+                                   agent_id: nil, identity: nil, **)
                 selection = { type: type, min_strength: min_strength, limit: limit }
                 with_trace_store(agent_id: agent_id, identity: identity, store: store, selection: selection) do |backend|
                   traces = backend.traces_by_type(type: type.to_sym, min_strength: min_strength, limit: limit)
@@ -58,8 +60,9 @@ module Legion
                 end
               end
 
-              def retrieve_by_domain(domain_tag:, store: nil, min_strength: 0.0, limit: 100, agent_id: nil, identity: nil, **)
-                limit = 100 if limit.nil? && identity.nil?
+              def retrieve_by_domain(domain_tag:, store: nil, min_strength: 0.0,
+                                     limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:domain_limit], agent_id: nil, identity: nil, **)
+                limit = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:domain_limit] if limit.nil? && identity.nil?
                 selection = { domain_tag: domain_tag, min_strength: min_strength, limit: limit }
                 with_trace_store(agent_id: agent_id, identity: identity, store: store, tags: [domain_tag], selection: selection) do |backend|
                   traces = backend.traces_by_domain(domain_tag: domain_tag, min_strength: min_strength, limit: limit)
@@ -67,7 +70,9 @@ module Legion
                 end
               end
 
-              def retrieve_associated(trace_id:, store: nil, min_strength: 0.0, limit: 20, agent_id: nil, identity: nil, **)
+              def retrieve_associated(trace_id:, store: nil, min_strength: 0.0,
+                                      limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:association_limit],
+                                      agent_id: nil, identity: nil, **)
                 with_trace_store(agent_id: agent_id, identity: identity, store: store) do |backend|
                   next { count: 0, traces: [] } unless visible_trace?(store: backend, trace: backend.trace(trace_id: trace_id))
 
@@ -76,7 +81,8 @@ module Legion
                 end
               end
 
-              def walk_associations(start_id:, max_hops: 12, min_strength: 0.1, agent_id: nil, identity: nil, store: nil, **)
+              def walk_associations(start_id:, max_hops: nil, min_strength: nil, agent_id: nil, identity: nil, store: nil, **)
+                max_hops, min_strength = Legion::Extensions::Agentic::Memory::Helpers::Policy.walk_limits(max_hops: max_hops, min_strength: min_strength)
                 with_trace_store(agent_id: agent_id, identity: identity, store: store) do |backend|
                   paths = backend.walk_associations(start_id: start_id, max_hops: max_hops, min_strength: min_strength)
                   paths.select! do |path|
@@ -91,10 +97,11 @@ module Legion
                 with_trace_store(agent_id: agent_id, identity: identity, store: store, tags: [domain_tag], selection: selection) do |backend|
                   traces = trace_candidates(store: backend, trace_ids: trace_ids, domain_tag: domain_tag)
                   associated = traces.flat_map { |trace| trace[:associated_traces] }.to_set
+                  policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace
                   query_time ||= Time.now.utc
                   scored = traces.map do |trace|
                     score = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_retrieval_score(
-                      trace: trace, query_time: query_time, associated: associated.include?(trace[:trace_id])
+                      trace: trace, query_time: query_time, associated: associated.include?(trace[:trace_id]), policy: policy
                     )
                     { trace: trace, score: score }
                   end
@@ -122,12 +129,15 @@ module Legion
                 end
               end
 
-              def retrieve_and_reinforce(limit: 10, store: nil, agent_id: nil, identity: nil, domain_tag: nil, trace_ids: nil, **)
-                selection = { trace_ids: trace_ids, domain_tag: domain_tag, min_strength: 0.1 }
+              def retrieve_and_reinforce(limit: :configured, store: nil, agent_id: nil, identity: nil, domain_tag: nil, trace_ids: nil, **)
+                query = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query
+                limit = query[:reinforcement_limit] if limit == :configured
+                min_strength = query[:min_strength]
+                selection = { trace_ids: trace_ids, domain_tag: domain_tag, min_strength: min_strength }
                 with_trace_store(agent_id: agent_id, identity: identity, store: store, tags: [domain_tag], selection: selection,
                                  write: true) do |backend|
-                  traces = trace_candidates(store: backend, trace_ids: trace_ids, domain_tag: domain_tag)
-                  top = traces.select { |trace| trace[:strength] >= 0.1 }.sort_by { |trace| -trace[:strength] }.first(limit)
+                  traces = trace_candidates(store: backend, trace_ids: trace_ids, domain_tag: domain_tag, min_strength: min_strength)
+                  top = traces.select { |trace| trace[:strength] >= min_strength }.sort_by { |trace| -trace[:strength] }.first(limit)
                   top.each do |trace|
                     next if trace[:base_decay_rate].zero?
 
@@ -142,8 +152,13 @@ module Legion
 
               private
 
-              def trace_candidates(store:, trace_ids:, domain_tag:)
-                traces = trace_ids ? trace_ids.uniq.filter_map { |id| store.trace(trace_id: id) } : store.all_traces(min_strength: 0.1)
+              def trace_candidates(store:, trace_ids:, domain_tag:, min_strength: nil)
+                traces = if trace_ids
+                           trace_ids.uniq.filter_map { |id| store.trace(trace_id: id) }
+                         else
+                           min_strength = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:min_strength] if min_strength.nil?
+                           store.all_traces(min_strength: min_strength)
+                         end
                 traces.select do |trace|
                   visible_trace?(store: store, trace: trace) && (!domain_tag || Array(trace[:domain_tags]).include?(domain_tag))
                 end
@@ -155,7 +170,7 @@ module Legion
               end
 
               def default_store
-                @default_store ||= Legion::Extensions::Agentic::Memory::Trace.shared_store
+                @default_store || Legion::Extensions::Agentic::Memory::Trace.shared_store
               end
 
               include Legion::Extensions::Helpers::Lex if defined?(Legion::Extensions::Helpers::Lex)

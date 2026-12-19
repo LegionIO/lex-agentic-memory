@@ -90,6 +90,40 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
     allow(db).to receive(:adapter_scheme).and_return(:sqlite)
   end
 
+  it 'distinguishes direct SQL domain defaults from runner limits while honoring overrides and ownership' do
+    policy = { domain_limit: 2, sql_domain_limit: 1, type_limit: 1, association_limit: 1, min_strength: 0.75, max_hops: 1 }
+    allow(Legion::Settings).to receive(:[]).and_call_original
+    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { trace_query: policy } })
+    client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store)
+    anchor, strong, weak, hidden = [0.5, 0.8, 0.4, 1.0].each_with_index.map do |strength, index|
+      store.write_trace(trace: semantic_trace.merge(trace_id: "entry-#{index}", strength: strength))
+    end
+    db[:memory_traces].where(trace_id: hidden).update(domain_tags: Legion::JSON.dump(%w[programming owner:hidden]))
+    [strong, weak].each { |id| store.record_coactivation!(trace_id_a: anchor, trace_id_b: id) }
+    expect(store.retrieve_by_type(:semantic)).to contain_exactly(include(trace_id: strong))
+    expect(store.retrieve_by_domain('programming')).to contain_exactly(include(trace_id: strong))
+    expect(store.traces_by_domain(domain_tag: 'programming', limit: 3).size).to eq(3)
+    expect(client.retrieve_by_domain(domain_tag: 'programming')[:count]).to eq(2)
+    expect(client.retrieve_by_domain(domain_tag: 'programming', limit: nil)[:count]).to eq(2)
+    expect(store.retrieve_associated(trace_id: anchor)).to contain_exactly(include(trace_id: strong))
+    expect(store.associated_traces(trace_id: anchor, limit: nil).size).to eq(2)
+    expect(store.walk_associations(start_id: anchor)).to contain_exactly(include(trace_id: strong))
+    expect(store.walk_associations(start_id: anchor, min_strength: 0).size).to eq(2)
+  end
+
+  it 'writes the same configured agent, tenant and partition through a directly loaded SQL client' do
+    allow(Legion::Settings).to receive(:[]).and_call_original
+    allow(Legion::Settings).to receive(:[]).with(:agent).and_return(id: 'old')
+    allow(Legion::Settings).to receive(:[]).with(:data).and_return(tenant_id: 'old-tenant')
+    settings = { agent_id: 'current', tenant_id: 'current-tenant' }
+    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: settings })
+    client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: described_class.new)
+    settings[:agent_id] = 'another'
+    result = client.store_trace(type: :semantic, content_payload: 'example')
+    expect(db[:memory_traces].where(trace_id: result[:trace_id]).first)
+      .to include(agent_id: 'current', partition_id: 'current', tenant_id: 'current-tenant')
+  end
+
   quota_cases = [[:semantic, 0.9], [:episodic, 0.1], [:procedural, 0.8]].freeze
   %i[lru lowest_confidence].each do |policy|
     it "enforces #{policy} quotas across types while preserving tenant and agent isolation" do

@@ -20,8 +20,9 @@ module Legion
           MAX_CUE_BYTES = 64
           MAX_TOPIC_BYTES = 120
           MAX_VALUE_BYTES = 320
-          DIRECT_THRESHOLD = 0.8
-          SUPPORT_THRESHOLD = 0.7
+          # Snapshot v1 encodes a reviewed approach only for explicit evidence.
+          # Tightening the live promotion policy cannot invalidate that record.
+          DIRECT_EVIDENCE_FLOOR = 0.8
           KINDS = %w[preference interest need opportunity].freeze
           SCOPES = %w[standing project].freeze
           SOURCES = %w[explicit inferred].freeze
@@ -150,7 +151,7 @@ module Legion
             end
 
             def direct?(row)
-              row[:source] == 'explicit' && row[:confidence] >= Legion::Extensions::Agentic::Memory::PartnerKnowledge::DIRECT_THRESHOLD
+              row[:source] == 'explicit' && row[:confidence] >= Legion::Extensions::Agentic::Memory::PartnerKnowledge::DIRECT_EVIDENCE_FLOOR
             end
 
             def explicit?(row)

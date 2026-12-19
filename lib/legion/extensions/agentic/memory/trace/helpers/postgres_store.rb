@@ -6,7 +6,7 @@ require 'legion/extensions/agentic/memory/trace/helpers/hot_tier'
 require 'legion/logging'
 require 'legion/json'
 require 'legion/data'
-require 'legion/extensions/agentic/memory/settings'
+require 'legion/extensions/agentic/memory/helpers/policy'
 require 'legion/extensions/agentic/memory/trace/helpers/trace'
 require 'legion/extensions/agentic/memory/trace/storage_error'
 
@@ -33,13 +33,12 @@ module Legion
                 parent_trace_id child_trace_ids encryption_key_id created_at accessed_at
               ].freeze
 
-              def initialize(tenant_id: nil, agent_id: nil, **)
-                config = Legion::Settings::DeepMerge.merge_defaults(
-                  defaults: Legion::Extensions::Agentic::Memory.default_settings, settings: Legion::Extensions::Agentic::Memory.settings
-                )
+              def initialize(tenant_id: Legion::Extensions::Agentic::Memory::Helpers::Policy.storage[:tenant_id], agent_id: nil, **)
                 @tenant_id = tenant_id
-                @agent_id = agent_id || config[:agent_id]
+                @agent_id = agent_id || Legion::Extensions::Agentic::Memory::Helpers::Policy.storage[:agent_id]
               end
+
+              def partition_id(**) = @agent_id.to_s
 
               # Store (upsert) a trace by trace_id.
               # Returns the trace_id on success, nil if the DB is not ready.
@@ -88,13 +87,14 @@ module Legion
 
               alias retrieve get
 
-              def traces_by_type(type:, limit: 100, min_strength: 0.0, **)
+              def traces_by_type(type:, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:type_limit], min_strength: 0.0, **)
                 return [] unless db_ready?
 
                 selected_traces(rows: traces_ds.where(trace_type: type.to_s), min_strength: min_strength, limit: limit)
               end
 
-              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: 50, **)
+              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:sql_domain_limit],
+                                   **)
                 return [] unless db_ready?
 
                 rows = traces_ds
@@ -104,7 +104,8 @@ module Legion
 
               # Read both directions of the link. Constrain the link and both
               # endpoints to this public view before selecting the strongest rows.
-              def associated_traces(trace_id:, min_strength: 0.0, limit: 20, **)
+              def associated_traces(trace_id:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:association_limit],
+                                    **)
                 return [] unless db_ready?
 
                 origin = traces_ds.where(trace_id: trace_id).select(:domain_tags).first
@@ -213,7 +214,8 @@ module Legion
 
               # BFS traversal starting from start_id.
               # Returns an array of { trace_id:, depth:, path: } hashes.
-              def walk_associations(start_id:, max_hops: 12, min_strength: 0.1, **)
+              def walk_associations(start_id:, max_hops: nil, min_strength: nil, **)
+                max_hops, min_strength = Legion::Extensions::Agentic::Memory::Helpers::Policy.walk_limits(max_hops: max_hops, min_strength: min_strength)
                 results = []
                 visited = Set.new([start_id])
                 frontier = [[start_id]]

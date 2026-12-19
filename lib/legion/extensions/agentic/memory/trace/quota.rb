@@ -1,21 +1,17 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/agentic/memory/helpers/policy'
+
 module Legion
   module Extensions
     module Agentic
       module Memory
         module Trace
           class Quota
-            DEFAULTS = {
-              max_traces: 10_000,
-              max_bytes:  52_428_800, # 50MB
-              eviction:   :lru
-            }.freeze
-
             attr_reader :max_traces, :max_bytes, :eviction
 
-            def initialize(**opts)
-              config = DEFAULTS.merge(opts)
+            def initialize(**)
+              config = Legion::Extensions::Agentic::Memory::Helpers::Policy.quota(**)
               @max_traces = config[:max_traces]
               @max_bytes = config[:max_bytes]
               @eviction = config[:eviction].to_sym

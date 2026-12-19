@@ -70,7 +70,10 @@ and snapshot validation. No job arguments, private content or claims are sent
 to a broker.
 
 Each `prepare_next` or `reserve_work(now:)` call handles at most one healthy
-owner. The reservation block records the lease or retry time in the snapshot.
+owner. The `work_repository.max_pending_scan` setting limits the rows checked
+per call when corrupt revisions need quarantine. The default and upper bound
+are eight. A later call can continue the scan. The reservation block records
+the lease or retry time in the snapshot.
 Run external work only after that transaction returns. Before applying a result,
 `finish_work(owner:, generation:)` reads current state in a new transaction.
 The caller checks the project, epoch and lease inside the block. Returning
@@ -94,7 +97,7 @@ related = Legion::Extensions::Agentic::Memory::PartnerKnowledge.recall(
 ```
 
 Topics and cues are Unicode text. Inputs contain short neutral descriptions
-of preferences, interests, needs or opportunities. One explicit observation
+of preferences, interests, needs or opportunities. By default one explicit observation
 with extraction confidence of at least 0.8 qualifies. Inference needs
 matching evidence at 0.7 or higher in two separate conversations.
 Conflicting values stay out of decisions until clarified. The scores
@@ -116,7 +119,7 @@ exact input and conversation. Standalone queries without those fields
 require a complete topic match, two distinct exact cues or an explicit
 follow-up to one recent referent. Description fragments cannot select facts.
 
-Each scope retains up to 48 claims, six independent observations per claim,
+By default each scope retains up to 48 claims, six independent observations per claim,
 24 episodes and 128 recent input hashes. Unsupported observations expire
 after 128 accepted updates without support. GAIA supplies the durable
 replay index, project routing, content filtering and permission checks.
@@ -187,22 +190,106 @@ options both default to `true` within that section. A disabled learning policy
 prevents automatic snapshots. Private sessions and owner-tagged traces are
 excluded. A restart restores public traces only into an empty public partition.
 
-LegionIO imports previous top-level `snapshot` settings, `agent.id`,
-`memory.trace_store` and `memory.pre_compact.enabled` when the corresponding
-extension settings are absent. Standalone callers use the nested settings
-directly. The native helper requires `legion-settings` 1.4.5 or later.
+Memory reads `extensions.agentic.memory` through `legion-settings` 1.4.5 or
+later. Both standalone clients and hosted extensions use the same defaults.
+Memory imports legacy values for missing keys before the host fills its
+defaults. Explicit nested settings win, including `false` and a null tenant.
+
+| Nested key | Legacy source | Default |
+| --- | --- | --- |
+| `agent_id` | `agent.id` | `default`, public storage only |
+| `tenant_id` | `data.tenant_id` | null |
+| `trace_store` | `memory.trace_store` | `local`, or select `shared` |
+| `pre_compact.enabled` | `memory.pre_compact.enabled` | true |
+| `snapshot` | Top-level `snapshot` directory and switches | See above |
+| `gaia` | Top-level `gaia.agent_id`, `gaia.enabled`, `gaia.learning.enabled` | Optional for event-only hosts |
+
+Changing the configured agent, tenant or backend selects a fresh default
+store on the next use. Pass a store explicitly to keep a client bound to that
+store. Save any in-memory work before switching. Hook registration uses the
+startup switches. Existing hooks check the current policy on each event.
+Set `snapshot.max_count` to a positive integer to change how many snapshots
+to keep per agent and snapshot kind. The default is 10.
+
+### Partner learning
+
+These keys are under `extensions.agentic.memory.partner_knowledge`.
+
+| Key | Default | Accepted values |
+| --- | --- | --- |
+| `direct_threshold` | 0.8 | 0.8 to 1 for explicit evidence |
+| `support_threshold` | 0.7 | 0.7 to 1 for each independent inference |
+| `support_count` | 2 | 2 to `max_evidence` separate conversations |
+| `topic_relevance`, `cue_relevance` | 0.95, 0.8 | Confirmation scores from 0 to less than 1. Cue relevance cannot exceed topic relevance. |
+| `max_entries` | 48 | 1 to 48 claims |
+| `max_evidence` | 6 | 2 to 6 observations per claim |
+| `max_episodes` | 24 | 1 to 24 episodes |
+| `inference_window` | 128 | 1 to 128 accepted inputs since last support |
+| `recall_limit`, `hypothesis_limit`, `recent_limit` | 3, 1, 5 | 1 to 8 per operation. Explicit `limit:` still wins within the eight-item protocol cap. |
+
+A grounded reference scores 1 for confirmation. Topic and multi-cue scores
+calibrate questions without changing the order of matches. One matching cue
+or a recent mention alone cannot turn a hypothesis into a question.
+
+Stricter confidence thresholds take effect at the next review. They preserve
+the stored record and the original rules for corrections, withdrawals and
+forgetting. Reduced retention limits apply at the next accepted update.
+Older valid snapshots remain readable. The 128-input replay check and veto
+history keep their full capacity. Invalid policy values raise `ArgumentError`.
+
+### Trace settings
+
+Use positive integer seconds for durations under `extensions.agentic.memory.trace`.
+
+| Keys | Defaults | Meaning |
+| --- | --- | --- |
+| `tick_interval`, `retrieval_recency_half` | 60, 3600 | Decay interval and retrieval half-life |
+| `hot_tier_window`, `warm_tier_window` | 86400, 7776000 | The warm window must be at least as long as the hot window |
+| `cache_ttl`, `hot_ttl` | 86400, 86400 | Shared cache and Redis hot tier lifetime |
+| `cache_batch_size`, `local_batch_size` | 500, 400 | Positive integers up to 500 and 400 respectively |
+| `coactivation_threshold`, `max_associations` | 3, 20 | Positive count to form a link and 1 to 20 links per local or cached trace |
+| `prune_threshold`, `association_bonus` | 0.01, 0.15 | Scores between 0 and 1 |
+| `emotional_weight`, `reinforcement_amount`, `imprint_multiplier` | 0.3, 0.1, 3 | The first two range from 0 to 1. The multiplier is at least 1. |
+
+The separate `batch_decay` section defaults to `rate` 0.999 and
+`min_confidence` 0.01, both between 0 and 1. A caller can override either
+per batch. `interval_hours` defaults to 1 and is metadata for callers that
+schedule batches. Memory starts no additional timer. `error_tracer` uses
+`debounce_window` 60 seconds and `cleanup_threshold` 500 entries by default.
+Both are positive integers.
 
 ## Scoped retrieval and decay
 
+The `extensions.agentic.memory.trace_query` section sets query defaults
+for clients, runners and direct store calls. Counts are positive integers.
+
+| Key | Default | Applies to |
+| --- | --- | --- |
+| `type_limit` | 100 | Type queries across all stores |
+| `domain_limit` | 100 | Runner domain queries and direct local or cache reads |
+| `sql_domain_limit` | 50 | Direct SQL domain reads, including positional calls |
+| `association_limit` | 20 | Direct neighbors |
+| `reinforcement_limit` | 10 | Strongest traces to reinforce |
+| `max_hops` | 12 | Depth of an association walk |
+| `min_strength` | 0.1 | Strength from 0 to 1 for walks, reinforcement and ranked scans without an explicit ID list |
+
+Explicit limits and walk arguments override their defaults. A public domain
+query with `limit: nil` uses the runner default. A private domain query with
+`limit: nil` returns all matching records in the authenticated local scope.
+Query settings leave erasure, maintenance and explicit ID ranking unchanged.
+
 Filtering by domain and identity happens before scoring or limiting candidates.
 An empty ID list selects nothing. Duplicate IDs are reinforced only once.
-Default decay derives cumulative age from persisted `last_reinforced` at the
-60-second tick interval. An explicit `tick_count:` overrides age. Maintenance
+Decay derives cumulative age from persisted `last_reinforced` at the
+configured tick interval, which defaults to 60 seconds. An explicit `tick_count:` overrides age. Maintenance
 never increases strength.
 
 ## Trace quotas
 
-The quota actor enforces the default 10,000-trace limit every 300 seconds. `Trace::Quota.new(max_traces:, eviction:)` supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible trace types in the selected store. Firmware is protected. Missing confidence sorts as zero, missing reinforcement time as the epoch, and ties sort by trace ID. Local and cache stores stay partition-scoped. SQL stores stay tenant- and agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
+Configure `extensions.agentic.memory.quota` with positive integer
+`max_traces` and `max_bytes` values and an `eviction` policy. Defaults are
+10,000 traces, 52,428,800 bytes and `lru`. The byte limit applies to stores that
+report their total size. The quota actor uses a 300-second interval. `Trace::Quota.new(max_traces:, eviction:)` supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible trace types in the selected store. Firmware is protected. Missing confidence sorts as zero, missing reinforcement time as the epoch, and ties sort by trace ID. Local and cache stores stay partition-scoped. SQL stores stay tenant- and agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
 
 `Runners::Consolidation#enforce_quota` flushes deletions and association changes before returning. Direct `Quota#enforce!(store)` callers must flush local/cache stores themselves. The SQL store is write-through. Byte quotas apply only to stores exposing `total_bytes`.
 

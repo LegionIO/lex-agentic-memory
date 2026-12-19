@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require 'legion/extensions/agentic/memory/settings'
+require 'legion/extensions/agentic/memory/helpers/policy'
 require 'legion/logging'
 require 'legion/cache'
 require 'legion/data'
@@ -17,6 +17,8 @@ module Legion
     module Agentic
       module Memory
         module Trace
+          @store_lock = Mutex.new
+
           class << self
             include Legion::Logging::Helper
             include Legion::Cache::Helper
@@ -28,13 +30,26 @@ module Legion
             # state and only falls back to shared stores when explicitly requested
             # or when local persistence is unavailable.
             def shared_store(**)
-              @shared_store ||= create_store
+              config = Legion::Extensions::Agentic::Memory::Helpers::Policy.storage
+              @store_lock.synchronize do
+                if @store_config != config
+                  @shared_store = create_store(config: config)
+                  @store_config = config
+                  @maintenance_summary = nil
+                end
+                @shared_store
+              end
+            end
+
+            def cached_store(**)
+              config = Legion::Extensions::Agentic::Memory::Helpers::Policy.storage
+              @store_lock.synchronize { @shared_store if @store_config == config }
             end
 
             # Scoped data is never delegated to the shared cache or SQL backend.
             def local_scope(agent_id:, identity:, **)
               Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(
-                agent_id: agent_id.nil? ? Legion::Extensions::Agentic::Memory.settings[:agent_id] : agent_id, identity: identity
+                agent_id: agent_id.nil? ? Legion::Extensions::Agentic::Memory::Helpers::Policy.storage[:agent_id] : agent_id, identity: identity
               )
             end
 
@@ -43,7 +58,7 @@ module Legion
             end
 
             def last_maintenance_summary(**)
-              @maintenance_summary
+              @maintenance_summary if !@store_config || cached_store
             end
 
             def record_maintenance_summary(summary:, **)
@@ -51,16 +66,16 @@ module Legion
             end
 
             def reset_store!(**)
-              @shared_store = nil
-              @maintenance_summary = nil
+              @store_lock.synchronize do
+                @store_config = nil
+                @shared_store = nil
+                @maintenance_summary = nil
+              end
             end
 
             private
 
-            def create_store
-              config = Legion::Settings::DeepMerge.merge_defaults(
-                defaults: Legion::Extensions::Agentic::Memory.default_settings, settings: Legion::Extensions::Agentic::Memory.settings
-              )
+            def create_store(config:)
               if local_store_available? && config[:trace_store].to_sym != :shared
                 log.debug '[memory] Using agent-local storage through Legion::Data::Local'
                 Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: config[:agent_id])

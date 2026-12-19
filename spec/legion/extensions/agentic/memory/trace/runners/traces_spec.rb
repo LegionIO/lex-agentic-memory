@@ -76,6 +76,35 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Traces do
     end
     let(:ids) { [alice, bob, unrelated].map { |trace| trace.fetch(:trace_id) } }
 
+    it 'applies configured limits after filtering the current owner and honors an explicit unbounded private domain query' do
+      query = { type_limit: 1, domain_limit: 1, association_limit: 1, max_hops: 1, min_strength: 0.4, reinforcement_limit: 1 }
+      allow(Legion::Settings).to receive(:[]).and_call_original
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { trace_query: query, trace: { coactivation_threshold: 1 } } })
+      primary = alice.fetch(:trace_id)
+      stronger = client.store_trace(**reader, type: :semantic, content_payload: {}, domain_tags: ['work', 'owner:alice']).fetch(:trace_id)
+      db[:memory_traces].where(trace_id: stronger).update(strength: 0.8)
+      foreign = bob.fetch(:trace_id)
+      home = unrelated.fetch(:trace_id)
+      [stronger, home].each { |id| client.hebbian_link(**reader, trace_id_a: primary, trace_id_b: id) }
+      expect(client.retrieve_by_type(**reader, type: :semantic)[:traces]).to contain_exactly(include(trace_id: stronger))
+      expect(client.retrieve_by_domain(**reader, domain_tag: 'work')[:traces]).to contain_exactly(include(trace_id: stronger))
+      expect(client.retrieve_by_domain(**reader, domain_tag: 'work', limit: nil)[:count]).to eq(2)
+      expect(client.retrieve_associated(**reader, trace_id: primary)[:count]).to eq(1)
+      expect(client.retrieve_associated(**reader, trace_id: primary, limit: 2)[:count]).to eq(2)
+      expect(client.walk_associations(**reader, start_id: stronger)[:count]).to eq(1)
+      expect(client.walk_associations(**reader, start_id: stronger, max_hops: 2)[:count]).to eq(2)
+
+      expect(client.retrieve_and_reinforce(**reader, domain_tag: 'work')[:traces]).to contain_exactly(include(trace_id: stronger))
+      query[:min_strength] = 0.7
+      expect(client.retrieve_and_reinforce(**reader, trace_ids: [primary, foreign], limit: 2)[:count]).to eq(0)
+      expect(client.retrieve_and_reinforce(**reader, domain_tag: 'work', limit: 2)[:count]).to eq(1)
+      expect(client.retrieve_ranked(**reader, trace_ids: [primary])[:traces].size).to eq(1)
+      expect(client.walk_associations(**reader, start_id: stronger)[:count]).to eq(0)
+      query[:min_strength] = 0.5
+      expect(client.retrieve_and_reinforce(**reader, domain_tag: 'work', limit: 2)[:count]).to eq(2)
+      expect(client.trace(**other, trace_id: foreign)[:trace][:reinforcement_count]).to eq(0)
+    end
+
     it 'filters ranked candidates by principal and domain without reinforcing them' do
       before = client.get_trace(**reader, trace_id: alice[:trace_id])[:trace].dup
 

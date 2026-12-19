@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/agentic/memory/helpers/policy'
+
 module Legion
   module Extensions
     module Agentic
@@ -7,8 +9,6 @@ module Legion
         module Trace
           module Helpers
             module HotTier
-              HOT_TTL = 86_400 # 24 hours
-
               def self.log
                 Legion::Logging
               end
@@ -19,11 +19,12 @@ module Legion
               def cache_trace(trace, tenant_id: nil, agent_id: nil)
                 return unless available?
 
+                ttl = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:hot_ttl]
                 scope = cache_scope_id(trace, tenant_id: tenant_id, agent_id: agent_id)
                 key = trace_key(scope, trace[:trace_id])
                 data = serialize_trace(trace)
                 Legion::Cache::RedisHash.hset(key, data)
-                Legion::Cache::RedisHash.expire(key, HOT_TTL)
+                Legion::Cache::RedisHash.expire(key, ttl)
 
                 index_key = "legion:tier:hot:#{scope}"
                 Legion::Cache::RedisHash.zadd(index_key, Time.now.to_f, trace[:trace_id])

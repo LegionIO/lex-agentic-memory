@@ -232,9 +232,16 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
         mod.cache_trace(trace, tenant_id: tenant_id)
       end
 
-      it 'calls expire with HOT_TTL' do
+      it 'uses a configured hot tier lifetime' do
+        allow(Legion::Settings).to receive(:[]).and_call_original
+        allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { trace: { hot_ttl: 900 } } })
+        expect(Legion::Cache::RedisHash).to receive(:expire).with(mod.trace_key(tenant_id, trace_id), 900)
+        mod.cache_trace(trace, tenant_id: tenant_id)
+      end
+
+      it 'calls expire with the default hot tier lifetime' do
         key = mod.trace_key(tenant_id, trace_id)
-        expect(Legion::Cache::RedisHash).to receive(:expire).with(key, described_class::HOT_TTL)
+        expect(Legion::Cache::RedisHash).to receive(:expire).with(key, 86_400)
         mod.cache_trace(trace, tenant_id: tenant_id)
       end
 
@@ -343,11 +350,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
     end
   end
 
-  # --- HOT_TTL constant ---
-
-  describe 'HOT_TTL' do
+  describe 'the default hot tier lifetime' do
     it 'is 86400 (24 hours in seconds)' do
-      expect(described_class::HOT_TTL).to eq(86_400)
+      expect(Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:hot_ttl]).to eq(86_400)
     end
   end
 end

@@ -112,7 +112,8 @@ module Legion
                   { success: true, snapshots: files }
                 end
 
-                def prune_snapshots(agent_id:, max_count: 10, runtime: false, **)
+                def prune_snapshots(agent_id:, max_count: Legion::Extensions::Agentic::Memory::Helpers::Policy.lifecycle[:snapshot][:max_count],
+                                    runtime: false, **)
                   unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: agent_id)
                     return { success: false, reason: :invalid_agent }
                   end
@@ -131,9 +132,7 @@ module Legion
                   @hook_lock.synchronize do
                     next unless @hooks.equal?(registration)
 
-                    config = Legion::Settings::DeepMerge.merge_defaults(
-                      defaults: Legion::Extensions::Agentic::Memory.default_settings, settings: Legion::Extensions::Agentic::Memory.settings
-                    )
+                    config = Legion::Extensions::Agentic::Memory::Helpers::Policy.lifecycle
                     yield config
                   end
                 end
@@ -227,9 +226,7 @@ module Legion
                 end
 
                 def snapshot_dir(agent_id)
-                  config = Legion::Settings::DeepMerge.merge_defaults(
-                    defaults: Legion::Extensions::Agentic::Memory.default_settings, settings: Legion::Extensions::Agentic::Memory.settings
-                  )
+                  config = Legion::Extensions::Agentic::Memory::Helpers::Policy.lifecycle
                   base = config[:snapshot][:directory]
                   path = File.join(File.expand_path(base), Digest::SHA256.hexdigest(agent_id.to_s))
                   raise IOError, 'snapshot directory must not be a symbolic link' if File.symlink?(path)

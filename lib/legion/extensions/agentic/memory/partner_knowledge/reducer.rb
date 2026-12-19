@@ -44,6 +44,7 @@ module Legion
               concepts = turn.fetch(:concepts, [])
               return state unless concepts.is_a?(Array) && concepts.size <= Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS
 
+              policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.partner_knowledge
               applied = concepts.filter_map do |concept|
                 next if copied_label?(concept, turn[:content])
 
@@ -57,9 +58,9 @@ module Legion
               state[:seen] = (state[:seen] << token).last(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_SEEN)
               if references.any?
                 episode = { id: token, conversation: conversation, fact_ids: references }
-                state[:episodes] = (state[:episodes] << episode).last(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EPISODES)
+                state[:episodes] << episode
               end
-              trim(state)
+              trim(state, policy: policy)
               state
             end
 
@@ -201,9 +202,6 @@ module Legion
               if !existing || weight(evidence) > weight(existing)
                 row[:evidence].delete(existing)
                 row[:evidence] << evidence
-                if row[:evidence].size > Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EVIDENCE
-                  row[:evidence].delete(row[:evidence].min_by { |item| weight(item) })
-                end
               end
               row[:last] = evidence[:id]
               row[:cues] = (row[:cues] + cues).uniq { |text| canonical(text) }.last(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUES)
@@ -229,11 +227,18 @@ module Legion
               state[:vetoes] = (state[:vetoes] | [veto_id(state, row)]).last(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_ENTRIES)
             end
 
-            def trim(state)
+            def trim(state, policy:)
+              # Apply a smaller retention budget on the next accepted update.
+              # Keep the full replay and veto ledgers even when inferences expire.
+              state[:episodes] = state[:episodes].last(policy[:max_episodes])
+              window = state[:seen].last(policy[:inference_window])
               state[:entries].dup.each do |row|
-                retire(state, row, veto: false) unless explicit?(row) || state[:seen].include?(row[:last])
+                [row[:evidence].size - policy[:max_evidence], 0].max.times do
+                  row[:evidence].delete(row[:evidence].min_by { |item| weight(item) })
+                end
+                retire(state, row, veto: false) unless explicit?(row) || window.include?(row[:last])
               end
-              [state[:entries].size - Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_ENTRIES, 0].max.times do
+              [state[:entries].size - policy[:max_entries], 0].max.times do
                 victim = state[:entries].find { |row| !explicit?(row) } || state[:entries].first
                 retire(state, victim, veto: false)
               end

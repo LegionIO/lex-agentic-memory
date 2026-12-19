@@ -40,6 +40,7 @@ module Legion
                 end
 
                 store ||= default_store
+                policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace
                 decayed = 0
                 pruned = 0
                 total = store.count
@@ -48,16 +49,17 @@ module Legion
                 store.all_traces.each do |trace|
                   next if trace[:base_decay_rate].zero?
 
-                  age = tick_count || elapsed_ticks(trace: trace, now: now)
+                  age = tick_count || elapsed_ticks(trace: trace, now: now, interval: policy[:tick_interval])
                   new_strength = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_decay(
                     peak_strength:       trace[:peak_strength],
                     base_decay_rate:     trace[:base_decay_rate],
                     ticks_since_access:  age,
-                    emotional_intensity: trace[:emotional_intensity]
+                    emotional_intensity: trace[:emotional_intensity],
+                    policy:              policy
                   )
 
                   new_strength = [new_strength, trace[:strength]].min
-                  if new_strength <= Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::PRUNE_THRESHOLD
+                  if new_strength <= policy[:prune_threshold]
                     store.delete_trace(trace_id: trace[:trace_id])
                     pruned += 1
                   else
@@ -86,11 +88,12 @@ module Legion
 
               def migrate_tier(store: nil, **)
                 store ||= default_store
+                policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace
                 migrated = 0
                 now = Time.now.utc
 
                 store.all_traces.each do |trace|
-                  new_tier = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_storage_tier(trace: trace, now: now)
+                  new_tier = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_storage_tier(trace: trace, now: now, policy: policy)
                   next if trace[:storage_tier] == new_tier
 
                   trace[:storage_tier] = new_tier
@@ -155,9 +158,9 @@ module Legion
 
               private
 
-              def elapsed_ticks(trace:, now:)
+              def elapsed_ticks(trace:, now:, interval:)
                 last = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.ensure_time(value: trace[:last_reinforced])
-                [(now - last) / Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay::TICK_INTERVAL, 0].max
+                [(now - last) / interval, 0].max
               end
 
               def delete_visible_traces(store:, traces:)
@@ -193,11 +196,11 @@ module Legion
               end
 
               def default_store
-                @default_store ||= Legion::Extensions::Agentic::Memory::Trace.shared_store
+                @default_store || Legion::Extensions::Agentic::Memory::Trace.shared_store
               end
 
               def cached_default_store
-                @default_store if instance_variable_defined?(:@default_store)
+                @default_store || Legion::Extensions::Agentic::Memory::Trace.cached_store
               end
 
               include Legion::Extensions::Helpers::Lex if defined?(Legion::Extensions::Helpers::Lex)

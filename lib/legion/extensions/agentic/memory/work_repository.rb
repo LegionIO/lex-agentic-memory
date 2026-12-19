@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'sequel'
+require 'legion/extensions/agentic/memory/helpers/policy'
 require 'legion/logging'
 require 'legion/extensions/agentic/memory/trace/storage_error'
 
@@ -15,8 +16,6 @@ module Legion
           include Legion::Logging::Helper
 
           class InvalidSnapshot < IOError; end
-
-          MAX_PENDING_SCAN = 8
 
           # Preparation and reservation each commit at most one owner. The
           # caller performs any external work after the reservation returns.
@@ -59,9 +58,10 @@ module Legion
           end
 
           def prepare_one(eligible:, queue:)
+            policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.work_repository
             return unless eligible.any?
 
-            MAX_PENDING_SCAN.times do
+            policy[:max_pending_scan].times do
               row = nil
               return write_transaction(savepoint: true) do
                 row = eligible.order(queue, :updated_at, :revision, :owner_key).first

@@ -21,13 +21,17 @@ module Legion
               def get(trace_id, **) = trace(trace_id: trace_id)
               def delete(trace_id, **) = delete_trace(trace_id: trace_id)
 
-              def retrieve_by_type(type, min_strength: 0.0, limit: 100, **)
-                traces_by_type(type: type, min_strength: min_strength, limit: limit)
+              def retrieve_by_type(type, **options)
+                traces_by_type(type: type, **options.slice(:min_strength, :limit))
               end
 
               def retrieve_by_domain(domain_tag, **options)
                 # SQL and local stores have different default limits.
                 traces_by_domain(domain_tag: domain_tag, **options.slice(:min_strength, :limit))
+              end
+
+              def retrieve_associated(trace_id, **options)
+                associated_traces(trace_id: trace_id, **options.slice(:min_strength, :limit))
               end
 
               def record_coactivation(trace_id_a, trace_id_b, **)

@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require 'legion/extensions/agentic/memory/settings'
+require 'legion/extensions/agentic/memory/helpers/policy'
 require_relative 'memory/version'
 require_relative 'memory/archaeology'
 require_relative 'memory/paleontology'
@@ -53,9 +53,7 @@ end
 if defined?(Legion::Events)
   # Extension discovery runs before Core builds its settings. Merge into a
   # temporary copy so a late-loaded extension can bind an already running agent.
-  config = Legion::Settings::DeepMerge.merge_defaults(
-    defaults: Legion::Extensions::Agentic::Memory.default_settings, settings: Legion::Extensions::Agentic::Memory.settings
-  )
+  config = Legion::Extensions::Agentic::Memory::Helpers::Policy.lifecycle
   if config[:snapshot][:enabled]
     require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
 

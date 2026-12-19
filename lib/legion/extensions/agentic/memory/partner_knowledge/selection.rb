@@ -10,7 +10,7 @@ module Legion
 
             private
 
-            def review_entries(state)
+            def review_entries(state, policy:)
               result = { facts: [], hypotheses: [], episodes: [] }
               return result unless state
 
@@ -18,8 +18,8 @@ module Legion
               groups = state[:entries].group_by { |row| topic_key(row) }
               state[:entries].reverse_each do |row|
                 siblings = groups.fetch(topic_key(row))
-                established = siblings.one? && (explicit?(row) || corroborated?(row))
-                item = describe_entry(row)
+                item = describe_entry(row, policy: policy)
+                established = siblings.one? && established?(row: row, policy: policy)
                 if established
                   item[:approach] = row[:approach] if row.key?(:approach)
                   result[:facts] << item
@@ -31,16 +31,24 @@ module Legion
               result
             end
 
-            def corroborated?(row)
-              support = row[:evidence].count do |item|
-                item[:source] == 'inferred' && item[:confidence] >= Legion::Extensions::Agentic::Memory::PartnerKnowledge::SUPPORT_THRESHOLD
-              end
-              support >= 2
+            def established?(row:, policy:)
+              # An inference must never override a direct statement, even if
+              # the operator requires stronger confidence to use it as a fact.
+              return corroborated?(row, policy: policy) unless explicit?(row)
+
+              row[:evidence].any? { |item| direct?(item) && item[:confidence] >= policy[:direct_threshold] }
             end
 
-            def describe_entry(row)
+            def corroborated?(row, policy:)
+              support = row[:evidence].count do |item|
+                item[:source] == 'inferred' && item[:confidence] >= policy[:support_threshold]
+              end
+              support >= policy[:support_count]
+            end
+
+            def describe_entry(row, policy:)
               evidence = row[:evidence]
-              evidence = evidence.select { |item| item[:source] == 'inferred' } if !explicit?(row) && corroborated?(row)
+              evidence = evidence.select { |item| item[:source] == 'inferred' } if !explicit?(row) && corroborated?(row, policy: policy)
               strongest = evidence.max_by { |item| weight(item) }
               row.slice(:id, :kind, :scope, :topic, :value, :cues).merge(
                 source: strongest[:source], confidence: strongest[:confidence],
@@ -55,15 +63,15 @@ module Legion
               ids.first(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS).select { |id| digest?(id) }.uniq
             end
 
-            def select_entries(state, turn, conversation, limit, mode:)
+            def select_entries(state, turn, conversation, limit, mode:, policy:)
               return [] unless state && digest?(conversation) && usable_turn?(turn) && limit.is_a?(Integer) && limit.positive?
 
-              grouped = review_entries(state)
+              grouped = review_entries(state, policy: policy)
               candidates = mode == :prior ? state[:entries].reverse : grouped.fetch(mode)
               episodes = grouped[:episodes].select { |event| event[:conversation] == conversation }
               recent = episodes.flat_map { |episode| episode[:fact_ids] }.uniq
               scores = query_context(state, turn, episodes.first, recent)
-              ranked = rank(candidates, state[:scope], turn, scores, mode)
+              ranked = rank(candidates, state[:scope], turn, scores, mode, policy: policy)
               ranked.sort_by { |item| item.drop(1) }.first([limit, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS].min).map(&:first)
             end
 
@@ -96,7 +104,7 @@ module Legion
               end
             end
 
-            def rank(candidates, scope, turn, scores, mode)
+            def rank(candidates, scope, turn, scores, mode, policy:)
               recent = scores[:recent]
               candidates.each_with_index.filter_map do |row, index|
                 next if mode != :prior && overridden?(row, turn)
@@ -104,18 +112,19 @@ module Legion
                 score = relevance(row, scores, mode)
                 next unless score.positive?
 
-                row = for_confirmation(row, scope, score) if mode == :hypotheses
+                row = for_confirmation(row, scope, score, policy: policy) if mode == :hypotheses
 
                 [row, -score, recent.index(row[:id]) || recent.size, index]
               end
             end
 
-            def for_confirmation(row, scope, score)
+            def for_confirmation(row, scope, score, policy:)
               match = case score
                       when 900.. then 1.0
-                      when 100.. then 0.95
-                      when 10.. then 0.8
-                      else 0.55
+                      when 100.. then policy[:topic_relevance]
+                      # Only multi-cue matches reach this branch. Recency and
+                      # single cues are restricted to :prior, never a prompt.
+                      else policy[:cue_relevance]
                       end
               row.merge(domain: digest([scope, *topic_key(row)]), relevance: match, evidence_count: row[:evidence_ids].size)
             end

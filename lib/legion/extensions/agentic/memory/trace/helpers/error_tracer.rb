@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'legion/logging'
+require 'legion/extensions/agentic/memory/helpers/policy'
+
 module Legion
   module Extensions
     module Agentic
@@ -8,7 +10,6 @@ module Legion
         module Trace
           module Helpers
             module ErrorTracer
-              DEBOUNCE_WINDOW = 60 # seconds
               ERROR_VALENCE   = -0.6
               ERROR_INTENSITY = 0.7
               FATAL_VALENCE   = -0.8
@@ -19,6 +20,8 @@ module Legion
 
                 def setup
                   return if @active
+
+                  Legion::Extensions::Agentic::Memory::Helpers::Policy.error_tracer
 
                   @recent       = {}
                   @recent_mutex = ::Mutex.new
@@ -98,14 +101,15 @@ module Legion
 
                   Thread.current[:error_tracer_active] = true
                   begin
+                    policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.error_tracer
                     now = Time.now.utc
                     key = "#{level}:#{message[0..100]}"
 
                     @recent_mutex.synchronize do
-                      return if @recent[key] && (now - @recent[key]) < DEBOUNCE_WINDOW
+                      return if @recent[key] && (now - @recent[key]) < policy[:debounce_window]
 
                       @recent[key] = now
-                      @recent.delete_if { |_, t| (now - t) > DEBOUNCE_WINDOW } if @recent.size > 500
+                      @recent.delete_if { |_, t| (now - t) > policy[:debounce_window] } if @recent.size > policy[:cleanup_threshold]
                     end
 
                     component = message.match(/\A\[([^\]]+)\]/)&.captures&.first || 'unknown'

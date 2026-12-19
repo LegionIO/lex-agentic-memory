@@ -35,6 +35,91 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
 
   private :token, :observe, :review, :recall, :round_trip
 
+  describe 'live learning policy' do
+    let(:settings) { {} }
+
+    before do
+      allow(Legion::Settings).to receive(:[]).and_call_original
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: settings })
+    end
+
+    it 'keeps a reviewed approach readable under stricter thresholds and honors direct withdrawal' do
+      original = round_trip(observe(nil, claim.merge(approach: 'comparison')))
+      expect(review(original)[:facts]).to contain_exactly(include(approach: 'comparison'))
+      settings[:partner_knowledge] = { direct_threshold: 0.95 }
+      expect(described_class.valid?(state: original, scope: scope)).to be(true)
+      expect(review(original)[:facts]).to be_empty
+      expect(review(original)[:hypotheses]).to contain_exactly(include(reason: 'needs_confirmation'))
+      expect(recall(original, topic: claim[:topic])).to be_empty
+      removed = observe(original, claim.merge(action: 'forget'), event: 2)
+      expect(removed[:entries]).to be_empty
+      settings[:partner_knowledge][:direct_threshold] = 0.9
+      expect(review(original)[:facts]).to contain_exactly(include(approach: 'comparison'))
+    end
+
+    it 'counts independent evidence using the configured confidence and minimum support' do
+      inference = claim.merge(source: 'inferred', confidence: 0.82)
+      twice = observe(observe(nil, inference), inference, event: 2, chat: other)
+      expect(review(twice)[:facts].size).to eq(1)
+      settings[:partner_knowledge] = { support_threshold: 0.83 }
+      expect(review(twice)[:facts]).to be_empty
+      settings[:partner_knowledge] = { support_threshold: 0.8, support_count: 3 }
+      expect(review(twice)[:facts]).to be_empty
+      repeated = observe(twice, inference, event: 3, chat: other)
+      expect(review(repeated)[:facts]).to be_empty
+      third = observe(repeated, inference, event: 4, chat: token('third chat'))
+      expect(review(round_trip(third))[:facts].size).to eq(1)
+    end
+
+    it 'applies smaller retention limits on accepted writes without weakening the replay check' do
+      original = observe(nil, claim.merge(topic: 'tentative', source: 'inferred'))
+      4.times { |i| original = observe(original, claim, event: i + 2, chat: token("chat #{i}")) }
+      original = round_trip(observe(original, claim.merge(topic: 'alternative'), event: 6))
+      expect(original[:episodes].size).to eq(6)
+      expect(original[:entries].size).to eq(3)
+
+      settings[:partner_knowledge] = { max_entries: 2, max_evidence: 2, max_episodes: 1, inference_window: 1 }
+      expect(described_class.valid?(state: original, scope: scope)).to be(true)
+      expect(review(original)[:facts].size).to eq(2)
+      expect(observe(original, claim, event: 3)).to eq(original)
+      updated = observe(original, claim, event: 7)
+      expect(updated[:episodes].size).to eq(1)
+      expect(updated[:entries].size).to eq(2)
+      expect(updated[:entries].last[:evidence].size).to eq(2)
+      expect(updated[:seen].size).to eq(7)
+      expect(review(updated)[:hypotheses]).to be_empty
+      expect(observe(updated, claim, event: 1)).to eq(updated)
+      expect(described_class.valid?(state: round_trip(updated), scope: scope)).to be(true)
+    end
+
+    it 'calibrates topic and multi-cue questions without changing grounding or admitting a weak match' do
+      input = { state: observe(nil, claim.merge(source: 'inferred')), scope: scope, conversation: conversation }
+      topic = { topic: claim[:topic] }
+      cues = { cues: claim[:cues] }
+      first = described_class.hypotheses(**input, turn: topic).first
+      expect(first.fetch(:relevance)).to eq(0.95)
+      expect(described_class.hypotheses(**input, turn: cues).first.fetch(:relevance)).to eq(0.8)
+      settings[:partner_knowledge] = { topic_relevance: 0.7, cue_relevance: 0.4 }
+      expect(described_class.hypotheses(**input, turn: topic)).to contain_exactly(include(id: first[:id], relevance: 0.7))
+      expect(described_class.hypotheses(**input, turn: cues)).to contain_exactly(include(id: first[:id], relevance: 0.4))
+      expect(described_class.hypotheses(**input, turn: { relevant_ids: [first[:id]] })).to contain_exactly(include(relevance: 1.0))
+      expect(described_class.hypotheses(**input, turn: { cues: claim[:cues].first(1) })).to be_empty
+      expect(described_class.hypotheses(**input, turn: {})).to be_empty
+      expect(described_class.hypotheses(**input, turn: topic.merge(relevant_ids: []))).to be_empty
+    end
+
+    it 'reads separate defaults for recall, confirmation and conversational context' do
+      items = [claim, claim.merge(topic: 'batch'), claim.merge(topic: 'third', source: 'inferred'),
+               claim.merge(topic: 'fourth', source: 'inferred')]
+      input = { state: observe(nil, *items), scope: scope, conversation: conversation, turn: { cues: claim[:cues] } }
+      settings[:partner_knowledge] = { recall_limit: 1, hypothesis_limit: 2, recent_limit: 3 }
+      expect(described_class.recall(**input).size).to eq(1)
+      expect(described_class.recall(**input, limit: 2).size).to eq(2)
+      expect(described_class.hypotheses(**input).size).to eq(2)
+      expect(described_class.recent(**input).size).to eq(3)
+    end
+  end
+
   it 'normalizes open Unicode cues and ranks older matching evidence ahead of newer unrelated facts' do
     newer = claim.merge(topic: '発電量', value: '季節別に比較', cues: %w[太陽光])
     updated = round_trip(observe(state, newer, event: 2, chat: other))

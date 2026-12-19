@@ -105,7 +105,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
       store.store(semantic_trace)
       store.store(episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
+      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
       threshold.times { store.record_coactivation(semantic_trace[:trace_id], episodic_trace[:trace_id]) }
 
       associated = store.retrieve_associated(semantic_trace[:trace_id])
@@ -339,8 +339,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
     quota_cases = [[:semantic, 0.9], [:episodic, 0.1], [:procedural, 0.8]].freeze
     %i[lru lowest_confidence].each do |policy|
       it "persists #{policy} quota eviction across trace types without touching another partition" do
-        defaults = Legion::Extensions::Agentic::Memory::Trace::Quota::DEFAULTS.merge(max_traces: 2, eviction: policy)
-        stub_const('Legion::Extensions::Agentic::Memory::Trace::Quota::DEFAULTS', defaults)
+        allow(Legion::Settings).to receive(:[]).and_call_original
+        allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { quota: { max_traces: 2, eviction: policy } } })
         scoped = described_class.new(partition_id: 'quota')
         other = described_class.new(partition_id: 'other')
         traces = quota_cases.map.with_index do |(type, confidence), index|
@@ -350,7 +350,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
         traces.each { |trace| scoped.store(trace) }
         foreign = trace_helper.new_trace(type: :semantic, content_payload: { private: 'other' }, partition_id: 'other')
         other.store(foreign)
-        trace_helper::COACTIVATION_THRESHOLD.times do
+        Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold].times do
           scoped.record_coactivation(traces[0][:trace_id], traces[2][:trace_id])
           scoped.record_coactivation(traces[1][:trace_id], traces[2][:trace_id])
         end
@@ -424,7 +424,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
     it 'does not resurrect deleted association references after a restart' do
       store.store(semantic_trace)
       store.store(episodic_trace)
-      trace_helper::COACTIVATION_THRESHOLD.times do
+      Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold].times do
         store.record_coactivation(semantic_trace[:trace_id], episodic_trace[:trace_id])
       end
       store.flush
@@ -444,7 +444,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
       store.store(semantic_trace)
       store.store(episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
+      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
       threshold.times { store.record_coactivation(semantic_trace[:trace_id], episodic_trace[:trace_id]) }
 
       replacement = trace_helper.new_trace(type: :semantic, content_payload: { fact: 'replacement' })

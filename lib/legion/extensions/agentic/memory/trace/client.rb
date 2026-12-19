@@ -25,7 +25,7 @@ module Legion
             private
 
             def default_store
-              @default_store ||= Legion::Extensions::Agentic::Memory::Trace.shared_store
+              @default_store || Legion::Extensions::Agentic::Memory::Trace.shared_store
             end
           end
         end

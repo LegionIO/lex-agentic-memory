@@ -18,8 +18,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
   quota_cases = [[:semantic, 0.9], [:episodic, 0.1], [:procedural, 0.8]].freeze
   %i[lru lowest_confidence].each do |policy|
     it "persists #{policy} quota eviction across trace types without touching another partition" do
-      defaults = Legion::Extensions::Agentic::Memory::Trace::Quota::DEFAULTS.merge(max_traces: 2, eviction: policy)
-      stub_const('Legion::Extensions::Agentic::Memory::Trace::Quota::DEFAULTS', defaults)
+      allow(Legion::Settings).to receive(:[]).and_call_original
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { quota: { max_traces: 2, eviction: policy } } })
       scoped = described_class.new(partition_id: 'quota')
       other = described_class.new(partition_id: 'other')
       traces = quota_cases.map.with_index do |(type, confidence), index|
@@ -29,7 +29,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
       traces.each { |trace| scoped.store(trace) }
       foreign = trace_helper.new_trace(type: :semantic, content_payload: { private: 'other' }, partition_id: 'other')
       other.store(foreign)
-      trace_helper::COACTIVATION_THRESHOLD.times do
+      Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold].times do
         scoped.record_coactivation(traces[0][:trace_id], traces[2][:trace_id])
         scoped.record_coactivation(traces[1][:trace_id], traces[2][:trace_id])
       end
@@ -129,7 +129,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
     store.flush
 
     restarted = described_class.new(partition_id: 'alice')
-    (trace_helper::COACTIVATION_THRESHOLD - 1).times do
+    (Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold] - 1).times do
       restarted.record_coactivation(first[:trace_id], second[:trace_id])
     end
     restarted.flush
@@ -182,6 +182,19 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
   end
 
   describe '#flush' do
+    it 'applies a single retention policy to records, links and their index' do
+      policy = { cache_ttl: 120, cache_batch_size: 1, coactivation_threshold: 1 }
+      allow(Legion::Settings).to receive(:[]).and_call_original
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { trace: policy } })
+      store = described_class.new
+      ids = Array.new(2) { store.write_trace(trace: trace_helper.new_trace(type: :semantic, content_payload: {})) }
+      store.record_coactivation!(trace_id_a: ids.first, trace_id_b: ids.last)
+      store.flush
+      expect(Legion::Cache).to have_received(:set).with(anything, anything, ttl: 120, async: false, phi: false).exactly(4).times
+      restarted = described_class.new
+      expect(restarted.associated_traces(trace_id: ids.first)).to contain_exactly(include(trace_id: ids.last))
+    end
+
     it 'passes cache TTL as a keyword argument' do
       allow(Legion::Cache).to receive(:get).and_return(nil)
       allow(Legion::Cache).to receive(:set).and_return(true)
@@ -197,7 +210,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
       expect(Legion::Cache).to have_received(:set).with(
         a_string_including(trace[:trace_id]),
         trace,
-        ttl:   described_class::TTL,
+        ttl:   86_400,
         async: false,
         phi:   false
       )

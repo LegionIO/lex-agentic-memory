@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/actors/every'
-require 'legion/extensions/agentic/memory/trace/helpers/decay'
+require 'legion/extensions/agentic/memory/helpers/policy'
 
 module Legion
   module Extensions
@@ -23,7 +23,7 @@ module Legion
               end
 
               def time(**)
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay::TICK_INTERVAL
+                Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:tick_interval]
               end
 
               def run_now?

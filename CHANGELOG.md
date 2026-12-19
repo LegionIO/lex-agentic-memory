@@ -5,6 +5,11 @@
 - Move private preparation, due-work reservation and completion into `Legion::Extensions::Agentic::Memory::WorkRepository`. It uses the existing local SQLite schema and introduces no actor, broker subscription or HTTP route.
 - Recheck ownership, generation and revision before storing results. Persist the earliest lease or retry time with its snapshot. Quarantine only the failed revision and queue after rollback.
 
+### Changed
+- Configure evidence thresholds, retention, recall defaults, work scans, trace scoring, decay, link budgets, cache lifetimes, quota and snapshot retention under `extensions.agentic.memory`. Existing snapshots keep their schema and replay protections.
+- Configure trace query limits, walk depth and minimum strength across scoped runners, backends and positional readers. Direct SQL domain reads keep their separate default. Topic and cue relevance are configurable without weakening confirmation eligibility.
+- Resolve agent, tenant, storage and lifecycle defaults consistently for hosted and standalone clients. Explicit nested settings take precedence over legacy values. Changing the active configuration rebinds the default store while explicitly supplied stores remain bound.
+
 ## [0.2.3] - 2026-12-18
 ### Added
 - Add scoped, serializable partner knowledge over open Unicode topics, supporting independent evidence, relevant recall and bounded recent conversational references.

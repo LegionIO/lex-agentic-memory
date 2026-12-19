@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/agentic/memory/helpers/policy'
 require 'legion/logging'
 require 'json'
 require 'securerandom'
@@ -37,19 +38,8 @@ module Legion
                 sensory:    0.400
               }.freeze
 
-              # Tuning constants from spec Section 4.5
-              E_WEIGHT                = 0.3   # emotional intensity weight on decay
-              R_AMOUNT                = 0.10  # base reinforcement amount
-              IMPRINT_MULTIPLIER      = 3.0   # reinforcement boost during imprint window
               AUTO_FIRE_THRESHOLD     = 0.85  # procedural auto-fire strength threshold
               ARCHIVE_THRESHOLD       = 0.05  # below this, trace moves to cold storage
-              PRUNE_THRESHOLD         = 0.01  # below this, trace eligible for removal
-              HOT_TIER_WINDOW         = 86_400    # 24 hours in seconds
-              WARM_TIER_WINDOW        = 7_776_000 # 90 days in seconds
-              RETRIEVAL_RECENCY_HALF  = 3600      # half-life for recency scoring (1 hour)
-              ASSOCIATION_BONUS       = 0.15  # bonus for Hebbian-associated traces
-              MAX_ASSOCIATIONS        = 20    # max Hebbian links per trace
-              COACTIVATION_THRESHOLD  = 3     # co-activations before Hebbian link forms
               VALENCE_SCALAR_KEYS     = %i[valence emotional_valence sentiment polarity score].freeze
 
               extend Legion::Logging::Helper
@@ -122,11 +112,8 @@ module Legion
                 normalize_scalar(value, min: 0.0, max: 1.0)
               end
 
-              def default_partition_id
-                Legion::Settings.dig(:agent, :id) || 'default'
-              rescue StandardError => e
-                log.warn("[memory] default_partition_id rescued: #{e.class}: #{e.message}")
-                'default'
+              def default_partition_id(**)
+                Legion::Extensions::Agentic::Memory::Helpers::Policy.storage[:agent_id]
               end
 
               def normalize_scalar(value, min:, max:, hash_keys: [])

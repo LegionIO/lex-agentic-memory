@@ -107,6 +107,21 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
       )
     end
 
+    it 'applies a changed debounce window to the next message' do
+      live = { debounce_window: 60 }
+      allow(Legion::Settings).to receive(:[]).and_call_original
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { error_tracer: live } })
+      now = Time.utc(2026, 12, 19)
+      allow(Time).to receive(:now).and_return(now)
+      described_class.send(:record_trace, 'same', :error)
+      allow(Time).to receive(:now).and_return(now + 2)
+      described_class.send(:record_trace, 'same', :error)
+      expect(write_queue.size).to eq(1)
+      live[:debounce_window] = 1
+      described_class.send(:record_trace, 'same', :error)
+      expect(write_queue.size).to eq(2)
+    end
+
     it 'does not enqueue (debounced) when same message is within the window' do
       described_class.send(:record_trace, 'repeated error', :error)
       described_class.send(:record_trace, 'repeated error', :error)

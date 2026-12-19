@@ -19,7 +19,6 @@ module Legion
 
               class WriteConflict < StandardError; end
 
-              BATCH_SIZE = 400
               TIMESTAMPS = %i[created_at last_reinforced last_decayed].freeze
 
               def save_to_local(**)
@@ -33,6 +32,7 @@ module Legion
                 @mutex.synchronize do
                   return true if @dirty_trace_ids.empty? && @deleted_trace_ids.empty? && @pending_links.empty?
 
+                  policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace
                   rows = @scope.rows(db: db)
                   changes = {}
                   counts = {}
@@ -40,12 +40,12 @@ module Legion
                     @dirty_trace_ids.each do |id|
                       changes[id] = persist_trace(rows: rows, id: id)
                     end
-                    persist_deletes(db: db, rows: rows)
+                    persist_deletes(db: db, rows: rows, batch_size: policy[:local_batch_size])
                     @pending_links.each do |pair, delta|
-                      counts[pair] = persist_link(db: db, rows: rows, pair: pair, delta: delta)
+                      counts[pair] = persist_link(db: db, rows: rows, pair: pair, delta: delta, policy: policy)
                     end
                   end
-                  acknowledge_changes(changes: changes, counts: counts)
+                  acknowledge_changes(changes: changes, counts: counts, policy: policy)
                 end
                 true
               end
@@ -54,6 +54,8 @@ module Legion
                 @local_db = local_connection
                 return unless @local_db
                 return if @selection[:trace_ids] == []
+
+                batch_size = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:local_batch_size]
 
                 @mutex.synchronize do
                   rows = @scope.rows(db: @local_db)
@@ -65,8 +67,8 @@ module Legion
                       TIMESTAMPS.each { |field| row[field] = row.delete(:"raw_#{field}") }
                       @persisted_trace_rows[row[:trace_id]] = row
                     end
-                    restrict_links(rows: rows)
-                    load_local_associations(db: @local_db) if @selection.empty? || @selection[:links]
+                    restrict_links(rows: rows, batch_size: batch_size)
+                    load_local_associations(db: @local_db, batch_size: batch_size) if @selection.empty? || @selection[:links]
                   end
                 end
               end
@@ -108,13 +110,13 @@ module Legion
 
               # An older store may have linked owners. Do not expose even the
               # identifiers of those neighbors, including on a single-row read.
-              def restrict_links(rows:)
+              def restrict_links(rows:, batch_size:)
                 visible = @traces.keys.to_set
                 if @selection.any?
                   referenced = @traces.values.flat_map do |trace|
                     [*trace[:associated_traces], *trace[:child_trace_ids], trace[:parent_trace_id]]
                   end
-                  (referenced.compact.uniq - @traces.keys).each_slice(BATCH_SIZE) do |ids|
+                  (referenced.compact.uniq - @traces.keys).each_slice(batch_size) do |ids|
                     visible.merge(rows.where(trace_id: ids).select_map(:trace_id))
                   end
                 end
@@ -130,12 +132,12 @@ module Legion
                 rows.columns.include?(:partition_id) ? rows.where(partition_id: @partition_id) : rows
               end
 
-              def load_local_associations(db:)
+              def load_local_associations(db:, batch_size:)
                 rows = association_rows(db: db)
                 if rows.columns.include?(:partition_id) && @selection.empty?
                   rows.each { |row| load_association_row(row: row) }
                 else
-                  @traces.keys.each_slice(BATCH_SIZE) do |ids|
+                  @traces.keys.each_slice(batch_size) do |ids|
                     rows.where(trace_id_a: ids).each { |row| load_association_row(row: row) }
                   end
                 end
@@ -178,11 +180,11 @@ module Legion
                 prior.merge(changes)
               end
 
-              def persist_deletes(db:, rows:)
+              def persist_deletes(db:, rows:, batch_size:)
                 return if @deleted_trace_ids.empty?
 
                 links = association_rows(db: db)
-                @deleted_trace_ids.each_slice(BATCH_SIZE) do |batch|
+                @deleted_trace_ids.each_slice(batch_size) do |batch|
                   ids = rows.where(trace_id: batch).select_map(:trace_id)
                   next if ids.empty?
 
@@ -207,7 +209,7 @@ module Legion
                 rows.where(parent_id: ids).update(parent_id: nil)
               end
 
-              def persist_link(db:, rows:, pair:, delta:)
+              def persist_link(db:, rows:, pair:, delta:, policy:)
                 endpoints = rows.where(trace_id: pair).select_hash(:trace_id, :associated_traces)
                 unless endpoints.size == 2
                   raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,
@@ -225,27 +227,27 @@ module Legion
                   else
                     links.where(key).update(coactivation_count: total)
                   end
-                  if total >= Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
-                    add_neighbor(rows: rows, source: source, target: target, raw: endpoints[source])
+                  if total >= policy[:coactivation_threshold]
+                    add_neighbor(rows: rows, source: source, target: target, raw: endpoints[source], max: policy[:max_associations])
                   end
                   total
                 end
                 counts.first
               end
 
-              def add_neighbor(rows:, source:, target:, raw:)
+              def add_neighbor(rows:, source:, target:, raw:, max:)
                 neighbors = raw ? Legion::JSON.load(raw) : []
-                return if neighbors.include?(target) || neighbors.size >= Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::MAX_ASSOCIATIONS
+                return if neighbors.include?(target) || neighbors.size >= max
 
                 rows.where(trace_id: source).update(associated_traces: Legion::JSON.dump(neighbors + [target]))
               end
 
-              def acknowledge_changes(changes:, counts:)
+              def acknowledge_changes(changes:, counts:, policy:)
                 @persisted_trace_rows.merge!(changes)
                 @deleted_trace_ids.each { |id| @persisted_trace_rows.delete(id) }
                 counts.each do |(a, b), count|
                   @associations[a][b] = @associations[b][a] = count
-                  link_traces(a, b) if count >= Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
+                  link_traces(id_a: a, id_b: b, max: policy[:max_associations]) if count >= policy[:coactivation_threshold]
                 end
                 @dirty_trace_ids.clear
                 @deleted_trace_ids.clear

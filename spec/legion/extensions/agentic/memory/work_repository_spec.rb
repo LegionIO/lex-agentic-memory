@@ -226,6 +226,20 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     expect(row.first).to include(revision: 2, pending: false)
   end
 
+  it 'applies the current scan budget to both work queues and ignores caller overrides' do
+    settings = { work_repository: { max_pending_scan: 1 } }
+    allow(Legion::Settings).to receive(:[]).and_call_original
+    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: settings })
+    seed(key: 'a' * 64, contexts: [{ pending: true, work_due: 0 }]).update(snapshot: '{broken', updated_at: 0)
+    healthy = seed(contexts: [{ pending: true, work_due: 1 }])
+    expect(store).to receive(:handle_exception).twice
+    expect(store.prepare_next(max_pending_scan: 8) { raise 'scan exceeded' }).to be_nil
+    expect(healthy.get(:pending)).to be(true)
+    settings[:work_repository][:max_pending_scan] = 2
+    expect(store.reserve_work(now: 2) { :reserved }).to eq(:reserved)
+    expect(healthy.get(:revision)).to eq(1)
+  end
+
   it 'caps the number of corrupt rows scanned per attempt and resumes on the next call' do
     8.times { |index| seed(key: index.to_s * 64).update(updated_at: 0, snapshot: '{broken') }
     healthy = seed

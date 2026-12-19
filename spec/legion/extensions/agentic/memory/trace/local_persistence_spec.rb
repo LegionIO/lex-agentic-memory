@@ -30,6 +30,21 @@ RSpec.describe 'lex-memory local SQLite persistence' do
   include_context 'with local memory SQLite'
 
   describe '#save_to_local' do
+    it 'honors small persistence batches and link budgets without truncating existing associations' do
+      policy = { local_batch_size: 1, coactivation_threshold: 1, max_associations: 2 }
+      allow(Legion::Settings).to receive(:[]).and_call_original
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { trace: policy } })
+      ids = Array.new(4) { store.write_trace(trace: trace_helper.new_trace(type: :semantic, content_payload: {})) }
+      ids.drop(1).each { |id| store.record_coactivation!(trace_id_a: ids.first, trace_id_b: id) }
+      expect(store.save_to_local).to be(true)
+      policy[:max_associations] = 1
+      restored = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new
+      expect(restored.trace(trace_id: ids.first)[:associated_traces]).to eq(ids[1, 2])
+      restored.delete_many(trace_ids: ids.drop(1))
+      expect(restored.save_to_local).to be(true)
+      expect(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new.all_traces).to contain_exactly(include(trace_id: ids.first, associated_traces: []))
+    end
+
     it 'persists traces to the SQLite database' do
       store.write_trace(trace: semantic_trace)
       store.write_trace(trace: episodic_trace)
@@ -54,7 +69,7 @@ RSpec.describe 'lex-memory local SQLite persistence' do
       store.write_trace(trace: semantic_trace)
       store.write_trace(trace: episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
+      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
       threshold.times { store.record_coactivation!(trace_id_a: semantic_trace[:trace_id], trace_id_b: episodic_trace[:trace_id]) }
       store.save_to_local
 
@@ -118,7 +133,7 @@ RSpec.describe 'lex-memory local SQLite persistence' do
       store.write_trace(trace: semantic_trace)
       store.write_trace(trace: episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
+      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
       threshold.times { store.record_coactivation!(trace_id_a: semantic_trace[:trace_id], trace_id_b: episodic_trace[:trace_id]) }
       store.save_to_local
 
@@ -134,7 +149,7 @@ RSpec.describe 'lex-memory local SQLite persistence' do
       store.write_trace(trace: semantic_trace)
       store.write_trace(trace: episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
+      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
       threshold.times { store.record_coactivation!(trace_id_a: semantic_trace[:trace_id], trace_id_b: episodic_trace[:trace_id]) }
       store.save_to_local
 
@@ -324,7 +339,7 @@ RSpec.describe 'lex-memory local SQLite persistence' do
       store.write_trace(trace: semantic_trace)
       store.write_trace(trace: episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
+      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
       threshold.times { store.record_coactivation!(trace_id_a: semantic_trace[:trace_id], trace_id_b: episodic_trace[:trace_id]) }
       store.save_to_local
 
@@ -409,7 +424,7 @@ RSpec.describe 'lex-memory local SQLite persistence' do
       store.write_trace(trace: semantic_trace)
       store.write_trace(trace: episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
+      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
       threshold.times { store.record_coactivation!(trace_id_a: semantic_trace[:trace_id], trace_id_b: episodic_trace[:trace_id]) }
       store.save_to_local
 
@@ -422,7 +437,7 @@ RSpec.describe 'lex-memory local SQLite persistence' do
       store.write_trace(trace: semantic_trace)
       store.write_trace(trace: episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace::COACTIVATION_THRESHOLD
+      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
       threshold.times { store.record_coactivation!(trace_id_a: semantic_trace[:trace_id], trace_id_b: episodic_trace[:trace_id]) }
       store.save_to_local
 
