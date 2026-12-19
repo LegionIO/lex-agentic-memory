@@ -1,0 +1,156 @@
+# frozen_string_literal: true
+
+module Legion
+  module Extensions
+    module Agentic
+      module Memory
+        class PartnerKnowledge
+          module Selection
+            REMOVALS = %w[forget reject resolved correct].freeze
+
+            private
+
+            def review_entries(state)
+              result = { facts: [], hypotheses: [], episodes: [] }
+              return result unless state
+
+              result[:episodes] = state[:episodes].reverse
+              groups = state[:entries].group_by { |row| topic_key(row) }
+              state[:entries].reverse_each do |row|
+                siblings = groups.fetch(topic_key(row))
+                established = siblings.one? && (explicit?(row) || corroborated?(row))
+                item = describe_entry(row)
+                if established
+                  item[:approach] = row[:approach] if row.key?(:approach)
+                  result[:facts] << item
+                else
+                  item[:reason] = siblings.one? ? 'needs_confirmation' : 'conflicting_values'
+                  result[:hypotheses] << item
+                end
+              end
+              result
+            end
+
+            def corroborated?(row)
+              support = row[:evidence].count do |item|
+                item[:source] == 'inferred' && item[:confidence] >= Legion::Extensions::Agentic::Memory::PartnerKnowledge::SUPPORT_THRESHOLD
+              end
+              support >= 2
+            end
+
+            def describe_entry(row)
+              evidence = row[:evidence]
+              evidence = evidence.select { |item| item[:source] == 'inferred' } if !explicit?(row) && corroborated?(row)
+              strongest = evidence.max_by { |item| weight(item) }
+              row.slice(:id, :kind, :scope, :topic, :value, :cues).merge(
+                source: strongest[:source], confidence: strongest[:confidence],
+                evidence_ids: row[:evidence].map { |item| item[:id] }
+              )
+            end
+
+            def mentioned_ids(turn)
+              ids = turn[:relevant_ids]
+              return [] unless ids.is_a?(Array)
+
+              ids.first(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS).select { |id| digest?(id) }.uniq
+            end
+
+            def select_entries(state, turn, conversation, limit, mode:)
+              return [] unless state && digest?(conversation) && usable_turn?(turn) && limit.is_a?(Integer) && limit.positive?
+
+              grouped = review_entries(state)
+              candidates = mode == :prior ? state[:entries].reverse : grouped.fetch(mode)
+              episodes = grouped[:episodes].select { |event| event[:conversation] == conversation }
+              recent = episodes.flat_map { |episode| episode[:fact_ids] }.uniq
+              scores = query_context(state, turn, episodes.first, recent)
+              ranked = rank(candidates, state[:scope], turn, scores, mode)
+              ranked.sort_by { |item| item.drop(1) }.first([limit, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS].min).map(&:first)
+            end
+
+            # A reviewed turn has already selected its grounded references.
+            # An empty selection is meaningful. Do not infer a second set from
+            # fragments in stored descriptions, cue text or the recent thread.
+            def query_context(state, turn, episode, recent)
+              if turn.key?(:relevant_ids) || turn.key?(:input_id)
+                ids = mentioned_ids(turn) | fresh_ids(state, episode, turn[:input_id])
+                return { recent: recent, mentions: ids, reviewed: true }
+              end
+
+              follow_up = turn[:follow_up] == true && episode&.dig(:fact_ids)&.one?
+              topic = canonical(turn[:topic]) if label?(turn[:topic], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES)
+              cues = cues?(turn[:cues]) ? turn[:cues].map { |cue| canonical(cue) }.uniq : []
+              { recent: recent, mentions: follow_up ? recent.first(1) : [], topic: topic, cues: cues }
+            end
+
+            # GAIA supplies the authenticated input ID, never the interpreter.
+            # An episode can also mention old facts. Only evidence attributable
+            # to this exact input and conversation qualifies as a new fact.
+            def fresh_ids(state, episode, token)
+              return [] unless digest?(token) && episode && episode[:id] == token
+
+              state[:entries].filter_map do |row|
+                next unless row[:last] == token && episode[:fact_ids].include?(row[:id])
+
+                supported = row[:evidence].any? { |event| event[:id] == token && event[:conversation] == episode[:conversation] }
+                row[:id] if supported
+              end
+            end
+
+            def rank(candidates, scope, turn, scores, mode)
+              recent = scores[:recent]
+              candidates.each_with_index.filter_map do |row, index|
+                next if mode != :prior && overridden?(row, turn)
+
+                score = relevance(row, scores, mode)
+                next unless score.positive?
+
+                row = for_confirmation(row, scope, score) if mode == :hypotheses
+
+                [row, -score, recent.index(row[:id]) || recent.size, index]
+              end
+            end
+
+            def for_confirmation(row, scope, score)
+              match = case score
+                      when 900.. then 1.0
+                      when 100.. then 0.95
+                      when 10.. then 0.8
+                      else 0.55
+                      end
+              row.merge(domain: digest([scope, *topic_key(row)]), relevance: match, evidence_count: row[:evidence_ids].size)
+            end
+
+            def overridden?(row, turn)
+              return false unless turn[:concepts].is_a?(Array)
+
+              turn[:concepts].first(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS).any? do |concept|
+                next false unless concept.is_a?(Hash) && concept[:kind].to_s == row[:kind]
+
+                removes = REMOVALS.include?(concept[:action].to_s)
+                next (removes || concept[:scope].to_s == 'turn') && concept[:ref] == row[:id] if concept[:ref]
+                next false unless label?(concept[:topic], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES)
+                next false unless canonical(concept[:topic]) == canonical(row[:topic])
+
+                concept[:scope].to_s == 'turn' || (removes && concept[:action].to_s != 'correct')
+              end
+            end
+
+            def relevance(row, scores, mode)
+              rank = scores[:mentions].index(row[:id])
+              return 1000 - rank if rank
+              return 0 if scores[:reviewed]
+              return 100 if scores[:topic] == canonical(row[:topic])
+
+              matches = (row[:cues].map { |cue| canonical(cue) } & scores[:cues]).size
+              return matches * 10 if matches >= 2
+              return 0 unless mode == :prior
+              return 10 if matches == 1
+
+              scores[:recent].include?(row[:id]) ? 1 : 0
+            end
+          end
+        end
+      end
+    end
+  end
+end

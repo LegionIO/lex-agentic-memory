@@ -1,17 +1,19 @@
 # lex-agentic-memory
 
-Domain consolidation gem for memory storage, retrieval, and consolidation. Bundles 19 sub-modules into one loadable unit under `Legion::Extensions::Agentic::Memory`.
+Domain consolidation gem for memory storage, retrieval, and consolidation. Bundles 21 sub-modules into one loadable unit under `Legion::Extensions::Agentic::Memory`.
 
 ## Overview
 
 **Gem**: `lex-agentic-memory`
-**Version**: 0.2.1
+**Version**: 0.2.4
 **Namespace**: `Legion::Extensions::Agentic::Memory`
 
 ## Sub-Modules
 
 | Sub-Module | Purpose |
 |---|---|
+| `Legion::Extensions::Agentic::Memory::PartnerKnowledge` | Reversible multilingual partner facts, hypotheses, and conversation references |
+| `Legion::Extensions::Agentic::Memory::WorkRepository` | Private local preparation, reservations and revision-checked completion |
 | `Memory::Trace` | Memory trace storage, power-law decay, Hebbian association, tiered retrieval |
 | `Memory::Episodic` | Baddeley & Hitch episodic buffer — integrates working memory channels |
 | `Memory::Semantic` | Long-term conceptual knowledge — spreading activation |
@@ -59,30 +61,150 @@ Domain consolidation gem for memory storage, retrieval, and consolidation. Bundl
 gem 'lex-agentic-memory'
 ```
 
-## Scoped retrieval
+## Private work storage
 
-`Trace::Client#retrieve_ranked(trace_ids:, domain_tag:, identity:)` filters
-explicit candidates before ranking and returns the existing
-`{ trace:, score: }` entries without reinforcing them.
-`retrieve_and_reinforce` accepts optional `trace_ids:`, `domain_tag:`, and
-`identity:` selectors before its limit is applied. An explicit empty ID list
-selects nothing; duplicate IDs cannot reinforce twice.
+`Legion::Extensions::Agentic::Memory::WorkRepository` is an in-process mixin for
+the trusted local store. It reads the existing `gaia_minds` table. The store
+supplies its SQLite connection, scoped agent key, immediate write transaction
+and snapshot validation. No job arguments, private content or claims are sent
+to a broker.
 
-Omitting `identity:` retains legacy unscoped retrieval. Explicit `identity: nil`
-or a blank identity selects only traces without partner/owner tags. A supplied
-identity excludes other or conflicting `partner:`/`owner:` tags. Callers must
-derive identity and candidates from authorized input; retrieval is not proof
-of usefulness or consent.
+Each `prepare_next` or `reserve_work(now:)` call handles at most one healthy
+owner. The reservation block records the lease or retry time in the snapshot.
+Run external work only after that transaction returns. Before applying a result,
+`finish_work(owner:, generation:)` reads current state in a new transaction.
+The caller checks the project, epoch and lease inside the block. Returning
+`nil` leaves stale work uncommitted.
 
+## Semantic partner memory
+
+`Legion::Extensions::Agentic::Memory::PartnerKnowledge` reduces structured
+Language observations to a serializable Hash. GAIA owns the transaction and
+supplies SHA-256 digests for the agent/person/context scope, the conversation
+and the authenticated input event. The reducer has no global store or model calls.
+
+```ruby
+context[:knowledge] = Legion::Extensions::Agentic::Memory::PartnerKnowledge.observe(
+  state: context[:knowledge], turn: interpreted_turn,
+  scope: scope, evidence_id: event_digest, conversation: conversation_digest
+)
+related = Legion::Extensions::Agentic::Memory::PartnerKnowledge.recall(
+  state: context[:knowledge], scope: scope, turn: next_turn, conversation: conversation_digest
+)
+```
+
+Topics and cues are Unicode text. Inputs contain short neutral descriptions
+of preferences, interests, needs or opportunities. One explicit observation
+with extraction confidence of at least 0.8 qualifies. Inference needs
+matching evidence at 0.7 or higher in two separate conversations.
+Conflicting values stay out of decisions until clarified. The scores
+describe extraction confidence, without granting permission to act.
+
+Only a reviewed explicit preference may carry an optional work approach
+(`checklist`, `draft`, `comparison` or `diagnostic_questions`). Missing
+labels and tentative claims do not select an approach. A correction replaces
+the old label only when the new claim independently supplies one.
+
+- `review` separates usable facts, hypotheses and recent references.
+- `recent` supplies a bounded list for follow-up interpretation. `hypotheses` ranks questions for confirmation.
+- `feedback` accepts explicit confirmation, correction, rejection, resolution or forgetting by exact scoped ID. Corrections invalidate old IDs.
+- `forget` removes a fact, supporting labels and its links to episodes. Event hashes can remain to prevent replay.
+
+A reviewed turn's `relevant_ids` are an allowlist, even when empty. The
+trusted caller can supply `input_id` to include fresh evidence from that
+exact input and conversation. Standalone queries without those fields
+require a complete topic match, two distinct exact cues or an explicit
+follow-up to one recent referent. Description fragments cannot select facts.
+
+Each scope retains up to 48 claims, six independent observations per claim,
+24 episodes and 128 recent input hashes. Unsupported observations expire
+after 128 accepted updates without support. GAIA supplies the durable
+replay index, project routing, content filtering and permission checks.
+Use the facts as contextual evidence. The current human request takes precedence.
+
+## Private partner traces
+
+The caller must authenticate the human and supply a stable agent ID. Use the
+same `agent_id:` and `identity:` for writes, reads, reinforcement, associations
+and deletion. A configured non-default `extensions.agentic.memory.agent_id`
+can supply an omitted `agent_id:`. An owner tag alone never authenticates a caller.
+
+```ruby
+require 'legion/extensions/agentic/memory/trace/client'
+
+client = Legion::Extensions::Agentic::Memory::Trace::Client.new
+agent_id = 'agent-a'
+identity = 'principal-a'
+
+saved = client.store_trace(
+  agent_id: agent_id, identity: identity, type: :semantic, domain_tags: %w[preference owner:principal-a],
+  content_payload: { domain: 'format', value: 'plain', source: 'explicit' }
+)
+if saved[:stored]
+  client.retrieve_ranked(agent_id: agent_id, identity: identity, trace_ids: [saved[:trace_id]])
+end
+```
+
+`trace(trace_id:, agent_id:, identity:)` looks up one record in the authenticated partition.
+The original `get_trace` name remains available to existing callers.
+
+Private writes require one or more exact, case-sensitive `owner:<identity>`
+or `partner:<identity>` tags. Every such tag must match. Private reads return
+only the same owner's rows in that agent's partition. Calls with neither
+scope key use the configured public store and omit owned traces. Passing
+only an agent ID selects unowned local rows for that partition.
+
+Private operations require the migrated Data Local SQLite database. A
+missing database, invalid scope, or failed transaction returns
+`success: false` and a reason. No private write falls back to a shared cache,
+PostgreSQL, or an in-memory receipt. Legacy records in the `default`
+partition are never assigned to a new agent automatically. A verified
+identity mapping is required before any deliberate migration.
+
+`retrieve_by_domain` accepts `limit: nil` for a scoped owner.
+`retrieve_ranked` returns scored `{ trace:, score: }` entries without
+reinforcement. `retrieve_and_reinforce` can restrict reinforcement to
+explicit trace IDs and a domain tag. `erase_partner!` removes every
+matching row and its links in one transaction, including records tagged
+with both prefixes. A successful erase acknowledges this local partition.
+Historical backups and records already written to other systems are outside
+that acknowledgment.
+
+### Store clients
+
+The local, cache and SQL backends accept `write_trace(trace:)`, `trace(trace_id:)`,
+`delete_trace(trace_id:)`, `traces_by_domain(domain_tag:)`, `traces_by_type(type:)`,
+`record_coactivation!(trace_id_a:, trace_id_b:)` and `associated_traces(trace_id:)`.
+Older applications can continue using the existing positional store methods.
+Use the trace client above for authenticated partner operations.
+
+## Settings
+
+Set `extensions.agentic.memory.snapshot.enabled` to `true` to opt into public
+snapshots for a ready GAIA agent. The default directory is
+`~/.legionio/snapshots`. The `auto_restore_on_boot` and `auto_save_on_shutdown`
+options both default to `true` within that section. A disabled learning policy
+prevents automatic snapshots. Private sessions and owner-tagged traces are
+excluded. A restart restores public traces only into an empty public partition.
+
+LegionIO imports previous top-level `snapshot` settings, `agent.id`,
+`memory.trace_store` and `memory.pre_compact.enabled` when the corresponding
+extension settings are absent. Standalone callers use the nested settings
+directly. The native helper requires `legion-settings` 1.4.5 or later.
+
+## Scoped retrieval and decay
+
+Filtering by domain and identity happens before scoring or limiting candidates.
+An empty ID list selects nothing. Duplicate IDs are reinforced only once.
 Default decay derives cumulative age from persisted `last_reinforced` at the
-existing 60-second tick interval. Explicit `tick_count:` remains an absolute
-age override. Maintenance never raises strength; reinforcement remains explicit.
+60-second tick interval. An explicit `tick_count:` overrides age. Maintenance
+never increases strength.
 
 ## Trace quotas
 
-The quota actor enforces the default 10,000-trace limit every 300 seconds. `Trace::Quota.new(max_traces:, eviction:)` supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across all trace types in the selected store. Local and cache stores stay partition-scoped; the SQL store stays tenant/agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
+The quota actor enforces the default 10,000-trace limit every 300 seconds. `Trace::Quota.new(max_traces:, eviction:)` supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible trace types in the selected store. Firmware is protected. Missing confidence sorts as zero, missing reinforcement time as the epoch, and ties sort by trace ID. Local and cache stores stay partition-scoped. SQL stores stay tenant- and agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
 
-`Runners::Consolidation#enforce_quota` flushes deletions and association changes before returning. Direct `Quota#enforce!(store)` callers must flush local/cache stores themselves; the SQL store is write-through. Byte quotas apply only to stores exposing `total_bytes`.
+`Runners::Consolidation#enforce_quota` flushes deletions and association changes before returning. Direct `Quota#enforce!(store)` callers must flush local/cache stores themselves. The SQL store is write-through. Byte quotas apply only to stores exposing `total_bytes`.
 
 ## Cache upgrade and rollback
 
@@ -94,9 +216,8 @@ warning when legacy global history is present. Preserve any required history
 through controlled, ownership-verified recovery before adopting this release.
 Agent-local database storage and its schema are unchanged.
 
-Rollback to an unpartitioned cache reader is not safe: it cannot read new
-scoped writes and can resurrect old global history. Use a forward fix or a
-controlled cache purge/recovery with verified ownership; do not restore stale
+An unpartitioned cache reader cannot read new scoped writes and can resurrect old global history. Use a forward fix or a
+controlled cache purge/recovery with verified ownership. Avoid restoring stale
 shared cache data after selective erasure. No dual-write compatibility mode
 or automatic migration is provided.
 

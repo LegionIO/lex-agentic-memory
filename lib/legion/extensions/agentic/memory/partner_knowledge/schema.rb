@@ -1,0 +1,173 @@
+# frozen_string_literal: true
+
+require 'digest/sha2'
+require 'legion/json'
+
+module Legion
+  module Extensions
+    module Agentic
+      module Memory
+        class PartnerKnowledge
+          # A scope is supplied by the trusted caller. It binds one agent, one
+          # verified person and one context. No profile is kept by this class.
+          SCHEMA = 1
+          MAX_ENTRIES = 48
+          MAX_EVIDENCE = 6
+          MAX_EPISODES = 24
+          MAX_SEEN = 128
+          MAX_CONCEPTS = 8
+          MAX_CUES = 6
+          MAX_CUE_BYTES = 64
+          MAX_TOPIC_BYTES = 120
+          MAX_VALUE_BYTES = 320
+          DIRECT_THRESHOLD = 0.8
+          SUPPORT_THRESHOLD = 0.7
+          KINDS = %w[preference interest need opportunity].freeze
+          SCOPES = %w[standing project].freeze
+          SOURCES = %w[explicit inferred].freeze
+          APPROACHES = %w[checklist draft comparison diagnostic_questions].freeze
+          ENTRY_FIELDS = %i[id kind scope topic value cues first last evidence].freeze
+
+          module Schema
+            private
+
+            def digest?(value)
+              value.is_a?(String) && value.bytesize == 64 && value.ascii_only? && value.match?(/\A[0-9a-f]{64}\z/)
+            end
+
+            def digest(parts)
+              Digest::SHA256.hexdigest(Legion::JSON.dump(parts))
+            end
+
+            def canonical(text)
+              text.encode(Encoding::UTF_8).unicode_normalize(:nfkc).downcase(:fold).gsub(/[[:space:]]+/, ' ').strip
+            end
+
+            def label?(text, limit)
+              return false unless text.is_a?(String) && text.bytesize.between?(1, limit) && text.valid_encoding?
+              return false unless text.encoding == Encoding::UTF_8 || text.ascii_only?
+
+              value = canonical(text)
+              return false if value.empty? || text.match?(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/)
+              return false if value.match?(/["“”„«»「」『』\x60<>{}]|\A['‘].*['’]\z/)
+              return false if value.match?(%r{://|www\.|[^\s]+@[^\s]+|-----begin |(?:secret|password|api[_ -]?key|token)\s*[:=]})
+              return false if value.match?(/\b(?:system|developer|assistant|tool)\s*:|\bbearer\s+\S+|\b(?:sk|ghp|ghs|github_pat)[-_]\w{8,}/)
+
+              value.match?(/[\p{L}\p{N}]/)
+            end
+
+            def cues?(values)
+              values.is_a?(Array) && values.size <= Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUES &&
+                values.all? { |cue| label?(cue, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUE_BYTES) }
+            end
+
+            def confidence?(value)
+              (value.is_a?(Float) || value.is_a?(Integer)) && value.finite? && value.between?(0, 1)
+            end
+
+            def fields?(row, fields)
+              row.is_a?(Hash) && row.size == fields.size && fields.all? { |field| row.key?(field) }
+            end
+
+            def bounded?(list, max, &)
+              list.is_a?(Array) && list.size <= max && list.all?(&)
+            end
+
+            def digests?(list, max)
+              bounded?(list, max) { |id| digest?(id) } && list.uniq == list
+            end
+
+            def valid_snapshot?(state, scope)
+              return false unless digest?(scope)
+              return true if state.nil?
+              return false unless fields?(state, %i[schema scope entries episodes seen vetoes])
+              return false unless state[:schema].eql?(Legion::Extensions::Agentic::Memory::PartnerKnowledge::SCHEMA) && state[:scope] == scope
+              return false unless digests?(state[:seen], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_SEEN)
+
+              max_entries = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_ENTRIES
+              return false unless digests?(state[:vetoes], max_entries)
+              return false unless bounded?(state[:entries], max_entries) { |row| valid_entry?(row, scope) }
+
+              ids = state[:entries].map { |row| row[:id] }
+              return false unless ids.uniq == ids
+              return false unless state[:entries].uniq { |row| [topic_key(row), canonical(row[:value])] }.size == ids.size
+
+              max_episodes = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EPISODES
+              return false unless bounded?(state[:episodes], max_episodes) { |event| valid_episode?(event, ids) }
+
+              digests?(state[:episodes].map { |event| event[:id] }, max_episodes)
+            end
+
+            def valid_episode?(episode, ids)
+              fields?(episode, %i[id conversation fact_ids]) && digest?(episode[:id]) && digest?(episode[:conversation]) &&
+                digests?(episode[:fact_ids], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS) &&
+                !episode[:fact_ids].empty? && (episode[:fact_ids] - ids).empty?
+            end
+
+            def entry_fields?(row)
+              return false unless row.is_a?(Hash)
+              return fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS) unless row.key?(:approach)
+
+              row[:kind] == 'preference' && Legion::Extensions::Agentic::Memory::PartnerKnowledge::APPROACHES.include?(row[:approach]) &&
+                fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS + [:approach])
+            end
+
+            def valid_entry?(row, scope)
+              return false unless entry_fields?(row)
+              return false unless Legion::Extensions::Agentic::Memory::PartnerKnowledge::KINDS.include?(row[:kind])
+              return false unless Legion::Extensions::Agentic::Memory::PartnerKnowledge::SCOPES.include?(row[:scope])
+              return false unless label?(row[:topic], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES)
+              return false unless label?(row[:value], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES) && cues?(row[:cues])
+              return false unless digest?(row[:first]) && digest?(row[:last]) && row[:id] == fact_id(row, scope)
+
+              supported_entry?(row)
+            end
+
+            def supported_entry?(row)
+              max_evidence = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EVIDENCE
+              return false unless bounded?(row[:evidence], max_evidence) { |evidence| valid_evidence?(evidence) }
+              return false if row.key?(:approach) && !explicit?(row)
+
+              !row[:evidence].empty? &&
+                digests?(row[:evidence].map { |item| item[:id] }, max_evidence) &&
+                digests?(row[:evidence].map { |item| item[:conversation] }, max_evidence)
+            end
+
+            def valid_evidence?(evidence)
+              fields?(evidence, %i[id conversation source confidence]) &&
+                digest?(evidence[:id]) && digest?(evidence[:conversation]) &&
+                Legion::Extensions::Agentic::Memory::PartnerKnowledge::SOURCES.include?(evidence[:source]) && confidence?(evidence[:confidence])
+            end
+
+            def topic_key(row)
+              [row[:kind], row[:scope], canonical(row[:topic])]
+            end
+
+            def fact_id(row, scope)
+              fields = [scope, *topic_key(row), canonical(row[:value]), row[:first]]
+              fields << row[:approach] if row.key?(:approach)
+              digest(fields)
+            end
+
+            def direct?(row)
+              row[:source] == 'explicit' && row[:confidence] >= Legion::Extensions::Agentic::Memory::PartnerKnowledge::DIRECT_THRESHOLD
+            end
+
+            def explicit?(row)
+              row[:evidence].any? { |item| direct?(item) }
+            end
+
+            def copy(value)
+              case value
+              when Hash then value.transform_values { |item| copy(item) }
+              when Array then value.map { |item| copy(item) }
+              when String then value.dup
+              else value
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end

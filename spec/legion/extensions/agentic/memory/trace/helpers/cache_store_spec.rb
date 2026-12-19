@@ -49,6 +49,19 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
       expect(described_class.new(partition_id: 'other').get(foreign[:trace_id])[:content_payload]).to eq(private: 'other')
     end
 
+    it "preserves firmware even when it ranks first for #{policy} eviction" do
+      scoped = described_class.new(partition_id: 'protected')
+      firmware = trace_helper.new_trace(type: :firmware, content_payload: {}, partition_id: 'protected')
+      firmware[:last_reinforced] = Time.at(0).utc
+      firmware[:confidence] = 0.0
+      scoped.store(firmware)
+      scoped.store(trace_helper.new_trace(type: :semantic, content_payload: {}, partition_id: 'protected'))
+
+      Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces: 1, eviction: policy).enforce!(scoped)
+      scoped.flush
+      expect(described_class.new(partition_id: 'protected').all_traces.map { |trace| trace[:trace_id] }).to eq([firmware[:trace_id]])
+    end
+
     it "uses deterministic #{policy} ordering for missing metadata and explicit fallback values" do
       scoped = described_class.new(partition_id: 'quota-null')
       explicit = trace_helper.new_trace(type: :semantic, content_payload: {}, partition_id: 'quota-null').merge(
@@ -131,5 +144,63 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
     expect(restarted.get(second[:trace_id])).to be_nil
     expect(restarted.get(first[:trace_id])[:associated_traces]).to eq([])
     expect(restarted.associations.fetch(first[:trace_id], {})).to eq({})
+  end
+
+  describe '#initialize' do
+    it 'has logging and cache helpers when loaded directly' do
+      allow(Legion::Cache).to receive(:get).and_return(nil)
+
+      store = described_class.new
+
+      expect(store).to respond_to(:log)
+      expect(store).to respond_to(:cache_get)
+    end
+  end
+
+  it 'supports both keyword and existing positional clients without exposing invalid cached rows' do
+    rows = {
+      'visible' => { trace_id: 'visible', domain_tags: ['public'], trace_type: :semantic, strength: 0.5 },
+      'owned'   => { trace_id: 'owned', domain_tags: ['owner:reader'] },
+      'foreign' => { trace_id: 'foreign', domain_tags: ['public'], partition_id: 'other' },
+      'wrong'   => { trace_id: 'other', domain_tags: ['public'] },
+      'invalid' => { trace_id: 'invalid', domain_tags: 'malformed' }
+    }
+    allow(Legion::Cache).to receive(:get) do |key, **|
+      key.end_with?(':index') ? rows.keys : rows[key.split(':').last]
+    end
+
+    store = described_class.new
+    expect(store.count).to eq(1)
+    expect(store.get('visible')).to eq(rows['visible'])
+    expect(store.trace(trace_id: 'visible', request: 'extra')).to eq(rows['visible'])
+    expect(store.retrieve_by_type(:semantic)).to eq(store.traces_by_domain(domain_tag: 'public'))
+    expect(store.write_trace(trace: rows['owned'])).to be_nil
+    expect(store.write_trace(trace: rows['foreign'])).to be_nil
+    expect(store.write_trace(trace: rows['invalid'])).to be_nil
+    store.delete('visible')
+    expect(store.count).to eq(0)
+  end
+
+  describe '#flush' do
+    it 'passes cache TTL as a keyword argument' do
+      allow(Legion::Cache).to receive(:get).and_return(nil)
+      allow(Legion::Cache).to receive(:set).and_return(true)
+      store = described_class.new
+      trace = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(
+        type:            :semantic,
+        content_payload: { fact: 'cache flush' }
+      )
+
+      store.store(trace)
+      store.flush
+
+      expect(Legion::Cache).to have_received(:set).with(
+        a_string_including(trace[:trace_id]),
+        trace,
+        ttl:   described_class::TTL,
+        async: false,
+        phi:   false
+      )
+    end
   end
 end

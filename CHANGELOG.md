@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.2.4] - 2026-12-18
+### Added
+- Move private preparation, due-work reservation and completion into `Legion::Extensions::Agentic::Memory::WorkRepository`. It uses the existing local SQLite schema and introduces no actor, broker subscription or HTTP route.
+- Recheck ownership, generation and revision before storing results. Persist the earliest lease or retry time with its snapshot. Quarantine only the failed revision and queue after rollback.
+
+## [0.2.3] - 2026-12-18
+### Added
+- Add scoped, serializable partner knowledge over open Unicode topics, supporting independent evidence, relevant recall and bounded recent conversational references.
+- Restrict reviewed recall to explicitly grounded references and new evidence bound to the exact input and conversation. Exclude incidental word or substring overlap from independent retrieval.
+- Preserve a reviewed work approach only for explicit preferences. Older snapshots remain readable, and corrections or withdrawal clear the previous approach.
+- Separate tentative and contradictory hypotheses from facts. Support explicit confirmation, supersession, rejection and forgetting without retaining input transcripts or raw evidence spans.
+
+### Changed
+- Use the native nested extension settings in standalone and hosted memory clients. The required helpers are available in `legion-settings` 1.4.5, `legion-cache` 1.3.18, `legion-logging` 1.5.0 and `legion-data` 1.6.15 or later.
+- The scoped `trace` lookup accepts keyword arguments and retains `get_trace` for existing callers. Direct client and runner imports load their storage dependencies.
+- Store operations accept named arguments. The existing positional store protocol remains available to independently released clients.
+
+### Fixed
+- Report storage failures through the framework exception handler without publishing database text or private payloads. Programming errors propagate.
+- Check the authoritative shared SQL row before trusting a cached trace. Restrict updates by tenant, agent and current owner tags. Read associations in both directions and apply result limits only to visible rows.
+- Check both public endpoints before writing a shared link. Exclude hidden records from quota counts and protect firmware from automatic eviction. Legacy storage calls still accept positional trace hashes and optional context.
+- Preserve child IDs in existing metadata when a shared table lacks the dedicated column. Older optional GAIA hosts without a scoped mind or learning policy skip lifecycle snapshots.
+- Reject placeholder owners, malformed identifiers and nested private session data in snapshots. Restore optional Self state with explicit `data:` arguments.
+
+## [0.2.2] - 2026-12-18
+### Fixed
+- Keep private memory operations in local SQLite under a stable agent and a verified human. Match every owner tag exactly before ranking, linking, reinforcing, or erasing. Missing ownership or local storage fails closed.
+- Persist only dirty fields, explicit deletions and coactivation increments. Independent stores no longer replace an entire partition or resurrect a deleted trace on flush.
+- Bind startup and shutdown snapshots to the active GAIA agent even when extension discovery follows boot. Restore only public traces once per ready agent runtime, into an empty matching partition. Private sessions stay in GAIA storage.
+- Preserve the published 60-second decay interval for the actor and cumulative age calculations. Maintenance cannot increase trace strength.
+- Preserve Unicode and timestamp offsets through local restart. Run the SQLite persistence coverage as part of the full suite.
+
+### Compatibility
+- Private trace callers must supply `identity:` and `agent_id:` or a configured non-default agent ID. Unscoped reads omit private traces. Existing public trace callers keep their default storage behavior.
+
 ## [0.2.1] - 2026-12-16
 ### Fixed
 - Enforce trace-count quotas across mixed trace types in local, cache-backed, and SQL stores with least-recently-used or lowest-confidence eviction. Preserve optional type-restricted SQL eviction and tenant/agent isolation (#46).

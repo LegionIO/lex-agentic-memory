@@ -10,6 +10,31 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
   let(:episodic_trace) { trace_helper.new_trace(type: :episodic, content_payload: { event: 'meeting' }, domain_tags: ['work']) }
   let(:firmware_trace) { trace_helper.new_trace(type: :firmware, content_payload: { directive_text: 'protect' }) }
 
+  describe 'legacy storage arguments' do
+    it 'accepts implicit trace hashes and ignores unrelated context on positional calls' do
+      first = store.store(**semantic_trace)
+      second = store.store(episodic_trace, trace_id: 'replace', domain_tags: ['owner:hidden'])
+      expect(first).to eq(semantic_trace[:trace_id])
+      expect(second).to eq(episodic_trace[:trace_id])
+      expect(store.get(first, trace_id: second)).to include(trace_id: first)
+      expect(store.retrieve_by_domain('work', domain_tag: 'programming', limit: 1)).to contain_exactly(include(trace_id: second))
+      expect(store.retrieve_by_type(:semantic, type: :episodic, limit: 1)).to contain_exactly(include(trace_id: first))
+      3.times { store.record_coactivation(first, second, trace_id_a: second) }
+      expect(store.retrieve_associated(first, trace_id: second)).to contain_exactly(include(trace_id: second))
+      store.delete(second, trace_id: first)
+      expect(store.get(first)).not_to be_nil
+      expect(store.get(second)).to be_nil
+    end
+
+    it 'forwards only the supported domain query options and preserves backend defaults' do
+      expect(store).to receive(:traces_by_domain).with(domain_tag: 'work', min_strength: 0.3)
+      store.retrieve_by_domain('work', min_strength: 0.3, context: 'extra')
+      expect(store).to receive(:restore_traces!).with(traces: [semantic_trace])
+      store.restore_traces([semantic_trace], traces: [])
+      expect(store.firmware_traces(context: 'extra')).to eq([])
+    end
+  end
+
   describe '#store and #get' do
     it 'stores and retrieves a trace' do
       store.store(semantic_trace)
@@ -343,6 +368,19 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
         expect(restarted.retrieve_associated(traces[2][:trace_id]).map { |trace| trace[:trace_id] })
           .to match_array(survivors - [traces[2][:trace_id]])
         expect(described_class.new(partition_id: 'other').get(foreign[:trace_id])[:content_payload]).to eq(private: 'other')
+      end
+
+      it "preserves firmware even when it ranks first for #{policy} eviction" do
+        scoped = described_class.new(partition_id: 'protected')
+        firmware = trace_helper.new_trace(type: :firmware, content_payload: {}, partition_id: 'protected')
+        firmware[:last_reinforced] = Time.at(0).utc
+        firmware[:confidence] = 0.0
+        scoped.store(firmware)
+        scoped.store(trace_helper.new_trace(type: :semantic, content_payload: {}, partition_id: 'protected'))
+
+        Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces: 1, eviction: policy).enforce!(scoped)
+        scoped.flush
+        expect(described_class.new(partition_id: 'protected').all_traces.map { |trace| trace[:trace_id] }).to eq([firmware[:trace_id]])
       end
 
       it "uses deterministic #{policy} ordering for missing metadata and explicit fallback values" do

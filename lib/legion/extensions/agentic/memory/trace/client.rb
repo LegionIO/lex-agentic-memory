@@ -18,6 +18,7 @@ module Legion
             attr_reader :store
 
             def initialize(store: nil, **)
+              @client_store = store
               @default_store = store if store
             end
 

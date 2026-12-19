@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'legion/logging'
 module Legion
   module Extensions
     module Agentic
@@ -14,6 +15,8 @@ module Legion
               FATAL_INTENSITY = 0.9
 
               class << self
+                include Legion::Logging::Helper
+
                 def setup
                   return if @active
 
@@ -26,7 +29,7 @@ module Legion
                   wrap_logging_methods
                   @active = true
                   register_shutdown_hook
-                  Legion::Logging.info '[memory] ErrorTracer active — errors/fatals will become episodic traces'
+                  log.info '[memory] ErrorTracer active — errors/fatals will become episodic traces'
                 end
 
                 def active?
@@ -40,8 +43,9 @@ module Legion
                   @write_queue&.push(:stop)
                   @worker&.join(5) # wait up to 5 seconds for clean exit
                   @active = false
-                  Legion::Logging.info '[memory] ErrorTracer shut down'
-                rescue StandardError
+                  log.info '[memory] ErrorTracer shut down'
+                rescue StandardError => e
+                  log.warn "[memory] ErrorTracer shutdown failed: #{e.class}: #{e.message}"
                   @active = false
                 end
 
@@ -60,8 +64,8 @@ module Legion
                     @runner.store_trace(**payload)
                     store = @runner.send(:default_store)
                     store.flush if store.respond_to?(:flush)
-                  rescue StandardError
-                    nil
+                  rescue StandardError => e
+                    log.warn "[memory] ErrorTracer drain_queue write failed: #{e.class}: #{e.message}"
                   end
                 end
 
@@ -121,8 +125,8 @@ module Legion
                   ensure
                     Thread.current[:error_tracer_active] = false
                   end
-                rescue StandardError
-                  nil
+                rescue StandardError => e
+                  log.warn "[memory] ErrorTracer record_trace failed: #{e.class}: #{e.message}"
                 end
               end
             end

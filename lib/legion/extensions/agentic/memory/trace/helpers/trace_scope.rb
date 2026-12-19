@@ -1,0 +1,80 @@
+# frozen_string_literal: true
+
+require 'sequel'
+
+module Legion
+  module Extensions
+    module Agentic
+      module Memory
+        module Trace
+          module Helpers
+            # The caller authenticates the principal. Tags are evidence of ownership,
+            # never a way to infer the reader's identity.
+            class TraceScope
+              attr_reader :agent_id, :identity
+
+              def initialize(agent_id:, identity: nil, **)
+                @agent_id = identifier(agent_id)
+                @identity = identifier(identity) unless identity.nil?
+                @owner_tags = @identity ? ["owner:#{@identity}", "partner:#{@identity}"] : []
+              end
+
+              def valid?(**)
+                self.class.valid_identifier?(value: agent_id) && (identity.nil? || self.class.valid_identifier?(value: identity))
+              end
+
+              def self.valid_identifier?(value:, **)
+                return false unless value.is_a?(String) || value.is_a?(Symbol) || value.is_a?(Integer)
+
+                text = value.to_s
+                text.bytesize.between?(1, 512) && text.valid_encoding? && (text.encoding == Encoding::UTF_8 || text.ascii_only?) &&
+                  !text.include?("\0") && !text.strip.empty? && !%w[default anonymous unknown].include?(text.strip.downcase)
+              end
+
+              def self.public_tags?(tags:, **)
+                return true if tags.nil?
+                return false unless tags.is_a?(Array)
+
+                tags.all? do |tag|
+                  next true if tag.is_a?(Symbol)
+
+                  tag.is_a?(String) && tag.valid_encoding? && (tag.encoding == Encoding::UTF_8 || tag.ascii_only?)
+                end && !private_tags?(tags: tags)
+              end
+
+              def self.private_tags?(tags:, **)
+                Array(tags).any? { |tag| tag.to_s.match?(/\A(?:partner|owner):/i) }
+              end
+
+              def permits?(tags:, **)
+                owners = Array(tags).map(&:to_s).grep(/\A(?:partner|owner):/i)
+                return owners.empty? if identity.nil?
+
+                !owners.empty? && (owners - @owner_tags).empty?
+              end
+
+              # Apply all ownership checks before sorting, limiting, or loading content.
+              # SQLite's LIKE is case insensitive; compare exact tag values instead.
+              def rows(db:, **)
+                rows = db[:memory_traces].where(partition_id: agent_id)
+                rows = rows.where(Sequel.lit("CASE WHEN json_valid(domain_tags) THEN json_type(domain_tags) = 'array' ELSE domain_tags IS NULL END"))
+                rows = rows.where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value IN (?, ?))', *@owner_tags)) if identity
+                forbidden = "lower(substr(value, 1, 6)) = 'owner:' OR lower(substr(value, 1, 8)) = 'partner:'"
+                allowed = identity ? ' AND value NOT IN (?, ?)' : ''
+                rows.where(Sequel.lit("NOT EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE (#{forbidden})#{allowed})", *@owner_tags))
+              end
+
+              private
+
+              def identifier(value)
+                return '' unless value.is_a?(String) || value.is_a?(Symbol) || value.is_a?(Integer)
+
+                value.to_s.dup.freeze
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end

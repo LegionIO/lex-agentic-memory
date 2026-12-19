@@ -150,7 +150,7 @@ module Legion
                 parsed = Legion::JSON.load(raw)
                 parsed.is_a?(Array) ? parsed : []
               rescue StandardError => e
-                log.debug "[trace_persistence] parse_json_array: #{e.message}"
+                log.warn "[trace_persistence] parse_json_array: #{e.message}"
                 []
               end
 
@@ -165,7 +165,7 @@ module Legion
                 parsed = Legion::JSON.load(stripped)
                 parsed.is_a?(Hash) || parsed.is_a?(Array) ? parsed : raw
               rescue StandardError => e
-                log.debug "[trace_persistence] parse_json_or_string: #{e.message}"
+                log.warn "[trace_persistence] parse_json_or_string: #{e.message}"
                 raw
               end
 

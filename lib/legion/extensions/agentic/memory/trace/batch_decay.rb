@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'legion/logging'
 module Legion
   module Extensions
     module Agentic
@@ -13,6 +14,8 @@ module Legion
             }.freeze
 
             class << self
+              include Legion::Logging::Helper
+
               def apply!(agent_id: nil, rate: DEFAULTS[:rate], min_confidence: DEFAULTS[:min_confidence])
                 return { updated: 0, evicted: 0 } unless db_ready?
 
@@ -32,7 +35,8 @@ module Legion
 
               def db_ready?
                 defined?(Legion::Data) && Legion::Data.connection&.table_exists?(PersistentStore::TABLE)
-              rescue StandardError => _e
+              rescue StandardError => e
+                log.warn("[memory] db_ready? rescued: #{e.class}: #{e.message}")
                 false
               end
             end

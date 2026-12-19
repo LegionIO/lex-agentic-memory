@@ -1,5 +1,9 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/agentic/memory/trace/storage'
+require 'digest/sha2'
+require 'time'
+require 'monitor'
 require 'msgpack'
 require 'fileutils'
 require 'securerandom'
@@ -11,26 +15,64 @@ module Legion
         module Trace
           module Helpers
             module Snapshot
+              SCHEMA_VERSION = 2
+              RUNTIME_KEYS = %i[agent_id schema_version timestamp memory_traces].freeze
+              PRIVATE_FIELDS = %w[self_session scope identity principal_id owner_id partner_id].freeze
+
+              @hook_lock = Monitor.new
+
               class << self
-                include Legion::Logging::Helper if defined?(Legion::Logging::Helper)
+                include Legion::Logging::Helper
 
-                def save_snapshot(agent_id:)
-                  state = gather_state(agent_id)
-                  packed = MessagePack.pack(state)
-                  signed = sign_data(packed, agent_id)
-
-                  dir = snapshot_dir(agent_id)
-                  FileUtils.mkdir_p(dir)
-                  filename = "#{Time.now.utc.strftime('%Y%m%d%H%M%S%L')}_#{SecureRandom.hex(4)}.snapshot"
-                  path = File.join(dir, filename)
-                  File.binwrite(path, signed)
-
-                  prune_snapshots(agent_id: agent_id)
-                  { success: true, path: path, size: signed.bytesize }
+                # GAIA can boot before extension discovery. Subscribe first, then
+                # inspect the live runtime, sharing the same once-per-boot guard.
+                def register_hooks(events:, **)
+                  @hook_lock.synchronize do
+                    same_bus = @event_bus.equal?(events)
+                    @hooks&.each { |name, callback| events.off(name, callback) } if same_bus
+                    @active_boot = nil unless same_bus && gaia_loaded?
+                    @event_bus = events
+                    registration = {}
+                    @hooks = registration
+                    registration['gaia.started'] = events.on('gaia.started') do |event|
+                      dispatch_hook(registration: registration) { |config| bind_agent(event: event, config: config) }
+                    end
+                    registration['service.shutting_down'] = events.on('service.shutting_down') do |event|
+                      dispatch_hook(registration: registration) { |config| save_bound_agent(event: event, config: config) }
+                    end
+                    dispatch_hook(registration: registration) { |config| bind_agent(event: nil, config: config) } if gaia_loaded?
+                  end
                 end
 
-                def restore_snapshot(agent_id:)
-                  path = latest_snapshot_path(agent_id)
+                def save_snapshot(agent_id:, runtime: false, **)
+                  unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: agent_id)
+                    return { success: false, reason: :invalid_agent }
+                  end
+
+                  state = runtime ? runtime_state(agent_id: agent_id) : gather_state(agent_id)
+                  return { success: false, reason: :local_store_unavailable } unless state
+
+                  signed = sign_data(::MessagePack.pack(serializable(state)), agent_id)
+                  dir = snapshot_dir(agent_id)
+                  FileUtils.mkdir_p(dir, mode: 0o700)
+                  filename = "#{'gaia-' if runtime}#{Time.now.utc.strftime('%Y%m%d%H%M%S%6N')}_#{SecureRandom.hex(4)}.snapshot"
+                  path = File.join(dir, filename)
+                  File.open(path, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.binmode.write(signed) }
+
+                  prune_snapshots(agent_id: agent_id, runtime: runtime)
+                  { success: true, path: path, size: signed.bytesize }
+                rescue SystemCallError, IOError, Sequel::Error, Legion::JSON::ParseError => e
+                  handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                   level: :warn, operation: :memory_snapshot_save)
+                  { success: false, reason: :storage_error }
+                end
+
+                def restore_snapshot(agent_id:, runtime: false, **)
+                  unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: agent_id)
+                    return { success: false, reason: :invalid_agent }
+                  end
+
+                  path = latest_snapshot_path(agent_id, runtime: runtime)
                   return { success: false, reason: :no_snapshot } unless path
 
                   raw = File.binread(path)
@@ -41,67 +83,233 @@ module Legion
 
                   return { success: false, reason: :invalid_signature } unless verify_data(packed, signature, agent_id)
 
-                  state = MessagePack.unpack(packed, symbolize_keys: true)
-                  distribute_state(state)
+                  state = ::MessagePack.unpack(packed, symbolize_keys: true)
+                  reason = invalid_snapshot_reason(state: state, agent_id: agent_id, runtime: runtime)
+                  return { success: false, reason: reason } if reason
+
+                  if runtime
+                    result = restore_runtime_state(agent_id: agent_id, traces: state[:memory_traces])
+                    return result unless result[:success]
+                  elsif !distribute_state(state)
+                    return { success: false, reason: :restore_failed }
+                  end
                   { success: true, agent_id: agent_id, timestamp: state[:timestamp] }
-                rescue StandardError => e
-                  log.error(e.message)
-                  { success: false, reason: :error, message: e.message }
+                rescue SystemCallError, IOError, Sequel::Error, ::MessagePack::UnpackError, Legion::JSON::ParseError,
+                       Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
+                  handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                   level: :warn, operation: :memory_snapshot_restore)
+                  { success: false, reason: :error }
                 end
 
-                def list_snapshots(agent_id:)
-                  dir = snapshot_dir(agent_id)
-                  return { success: true, snapshots: [] } unless Dir.exist?(dir)
+                def list_snapshots(agent_id:, runtime: false, **)
+                  unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: agent_id)
+                    return { success: false, reason: :invalid_agent }
+                  end
 
-                  files = Dir.glob(File.join(dir, '*.snapshot')).map do |f|
-                    { filename: File.basename(f), size: File.size(f), mtime: File.mtime(f) }
+                  files = snapshot_paths(agent_id: agent_id, runtime: runtime).map do |file|
+                    { filename: File.basename(file), size: File.size(file), mtime: File.mtime(file) }
                   end
                   { success: true, snapshots: files }
                 end
 
-                def prune_snapshots(agent_id:, max_count: 10)
-                  dir = snapshot_dir(agent_id)
-                  return { success: true, pruned: 0 } unless Dir.exist?(dir)
+                def prune_snapshots(agent_id:, max_count: 10, runtime: false, **)
+                  unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: agent_id)
+                    return { success: false, reason: :invalid_agent }
+                  end
 
-                  files = Dir.glob(File.join(dir, '*.snapshot'))
+                  files = snapshot_paths(agent_id: agent_id, runtime: runtime)
                   excess = files.size - max_count
                   return { success: true, pruned: 0 } if excess <= 0
 
-                  files.first(excess).each { |f| File.delete(f) }
+                  files.first(excess).each { |file| File.delete(file) }
                   { success: true, pruned: excess }
                 end
 
                 private
 
-                def snapshot_dir(agent_id)
-                  base = Legion::Settings.dig(:snapshot, :directory) if defined?(Legion::Settings)
-                  File.join(base || File.expand_path('~/.legionio/snapshots'), agent_id.to_s)
+                def dispatch_hook(registration:)
+                  @hook_lock.synchronize do
+                    next unless @hooks.equal?(registration)
+
+                    config = Legion::Settings::DeepMerge.merge_defaults(
+                      defaults: Legion::Extensions::Agentic::Memory.default_settings, settings: Legion::Extensions::Agentic::Memory.settings
+                    )
+                    yield config
+                  end
                 end
 
-                def latest_snapshot_path(agent_id)
-                  dir = snapshot_dir(agent_id)
-                  return nil unless Dir.exist?(dir)
+                def bind_agent(event:, config:)
+                  boot = snapshot_boot(event: event, config: config)
+                  return { success: false, reason: :already_bound } if boot && boot == @active_boot
 
-                  Dir.glob(File.join(dir, '*.snapshot')).max
+                  @active_boot = boot
+                  return unless boot && config[:snapshot][:auto_restore_on_boot]
+
+                  restore_snapshot(agent_id: boot[:agent_id], runtime: true)
+                end
+
+                def save_bound_agent(event:, config:)
+                  boot = @active_boot
+                  @active_boot = nil
+                  return unless boot && config[:snapshot][:auto_save_on_shutdown]
+                  return unless snapshots_enabled?(config: config)
+                  return if event[:agent_id] && event[:agent_id].to_s != boot[:agent_id]
+                  return if (boot[:instance] || gaia_loaded?) && live_boot != boot
+
+                  save_snapshot(agent_id: boot[:agent_id], runtime: true)
+                end
+
+                # GAIA is an optional host. Standalone memory clients and older
+                # event-only integrations do not load the runtime.
+                def gaia_loaded?
+                  defined?(Legion::Gaia)
+                end
+
+                def snapshots_enabled?(config:)
+                  return false unless config[:snapshot][:enabled] == true
+
+                  if gaia_loaded?
+                    # GAIA 0.9.69 and settings-only hosts lack a scoped mind.
+                    # This feature gate can go when every supported host
+                    # supplies the GAIA 0.12.0 mind and learning policy.
+                    return false unless defined?(Legion::Gaia.mind) && defined?(Legion::Gaia.agent_id)
+
+                    policy = Legion::Gaia.settings
+                    return policy.is_a?(Hash) && policy[:enabled] == true &&
+                           policy[:learning].is_a?(Hash) && policy[:learning][:enabled] == true
+                  end
+
+                  policy = config[:gaia]
+                  policy.nil? || (policy[:enabled] != false && policy.dig(:learning, :enabled) != false)
+                end
+
+                def snapshot_boot(event:, config:)
+                  return unless snapshots_enabled?(config: config)
+
+                  if gaia_loaded?
+                    boot = live_boot
+                    return if event && event[:agent_id] && event[:agent_id].to_s != boot&.dig(:agent_id)
+
+                    return boot
+                  end
+
+                  # An authenticated startup event is required even when an
+                  # agent ID is configured for this event-only host.
+                  return unless event
+
+                  id = event[:agent_id] || config.dig(:gaia, :agent_id) || config[:agent_id]
+                  { agent_id: id.to_s.dup.freeze } if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: id)
+                end
+
+                def live_boot
+                  return unless gaia_loaded? && ready_agent?
+
+                  id = Legion::Gaia.agent_id
+                  return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: id)
+
+                  # A new mind for the same stable agent is a new boot. Keep
+                  # only the process-local generation, never the session object.
+                  instance = Legion::Gaia.mind
+                  { agent_id: id.to_s.dup.freeze, instance: instance.object_id } if instance
+                end
+
+                def ready_agent?
+                  return false unless Legion::Gaia.started?
+                  return false if Legion::Gaia.router_mode? || Legion::Gaia.shutting_down?
+
+                  status = Legion::Gaia.status
+                  status.is_a?(Hash) && status[:started] == true && status[:mode].to_s == 'agent' &&
+                    status[:persistence_ready] == true && status[:learning_ready] == true
+                rescue IOError, Sequel::Error, ThreadError => e
+                  handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                   level: :warn, operation: :memory_snapshot_readiness)
+                  false
+                end
+
+                def snapshot_dir(agent_id)
+                  config = Legion::Settings::DeepMerge.merge_defaults(
+                    defaults: Legion::Extensions::Agentic::Memory.default_settings, settings: Legion::Extensions::Agentic::Memory.settings
+                  )
+                  base = config[:snapshot][:directory]
+                  path = File.join(File.expand_path(base), Digest::SHA256.hexdigest(agent_id.to_s))
+                  raise IOError, 'snapshot directory must not be a symbolic link' if File.symlink?(path)
+
+                  path
+                end
+
+                def snapshot_paths(agent_id:, runtime:)
+                  dir = snapshot_dir(agent_id)
+                  return [] unless Dir.exist?(dir)
+
+                  pattern = runtime ? 'gaia-*.snapshot' : '[0-9]*.snapshot'
+                  Dir.glob(pattern, base: dir).filter_map do |name|
+                    path = File.join(dir, name)
+                    path if !File.symlink?(path) && File.file?(path)
+                  end
+                end
+
+                def latest_snapshot_path(agent_id, runtime:)
+                  snapshot_paths(agent_id: agent_id, runtime: runtime).last
+                end
+
+                def serializable(value)
+                  case value
+                  when Time then value.getutc.iso8601(6)
+                  when Hash then value.transform_values { |entry| serializable(entry) }
+                  when Array then value.map { |entry| serializable(entry) }
+                  else value
+                  end
+                end
+
+                def invalid_snapshot_reason(state:, agent_id:, runtime:)
+                  return :invalid_state unless state.is_a?(Hash) && state[:memory_traces].is_a?(Array)
+                  return :agent_mismatch unless state[:agent_id].to_s == agent_id.to_s
+                  return :private_trace if state[:memory_traces].any? { |trace| private_trace?(trace: trace) }
+                  return :unsupported_schema unless state[:schema_version] == SCHEMA_VERSION
+                  return unless runtime
+                  return :unscoped_state unless (state.keys - RUNTIME_KEYS).empty?
+                  return :agent_mismatch unless state[:memory_traces].all? { |trace| trace[:partition_id] == agent_id.to_s }
+
+                  nil
+                end
+
+                # The standalone Self, mood and trust bridges have no principal
+                # argument. They cannot participate in GAIA lifecycle recovery.
+                def runtime_state(agent_id:)
+                  return unless Legion::Extensions::Agentic::Memory::Trace.local_database
+
+                  store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: agent_id)
+                  traces = store.all_traces.reject { |trace| private_trace?(trace: trace) }
+                  { agent_id: agent_id, schema_version: SCHEMA_VERSION, timestamp: Time.now.utc.iso8601, memory_traces: traces }
+                end
+
+                def restore_runtime_state(agent_id:, traces:)
+                  db = Legion::Extensions::Agentic::Memory::Trace.local_database
+                  return { success: false, reason: :local_store_unavailable } unless db
+
+                  db.transaction(mode: :immediate) do
+                    store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: agent_id)
+                    next { success: false, reason: :existing_state } unless store.traces.empty?
+                    next { success: false, reason: :restore_failed } unless store.restore_traces!(traces: traces)
+
+                    { success: true }
+                  end
                 end
 
                 def gather_state(agent_id)
-                  state = { agent_id: agent_id, schema_version: 1, timestamp: Time.now.utc.iso8601 }
+                  state = { agent_id: agent_id, schema_version: SCHEMA_VERSION, timestamp: Time.now.utc.iso8601 }
 
                   store = Legion::Extensions::Agentic::Memory::Trace.shared_store
-                  state[:memory_traces] = if store.respond_to?(:all_traces)
-                                            traces = store.all_traces
-                                            traces.is_a?(Array) ? traces : traces.values
-                                          else
-                                            []
-                                          end
+                  traces = store.all_traces
+                  traces = traces.values if traces.is_a?(Hash)
+                  state[:memory_traces] = traces.reject { |trace| private_trace?(trace: trace) }
 
                   # NOTE: lex-agentic-self must implement these module-level methods for
                   # personality and reflection state to be included in snapshots:
                   #   Legion::Extensions::Agentic::Self.personality_snapshot => Hash
                   #   Legion::Extensions::Agentic::Self.reflection_snapshot  => Array
-                  #   Legion::Extensions::Agentic::Self.restore_personality(state)
-                  #   Legion::Extensions::Agentic::Self.restore_reflections(history)
+                  #   Legion::Extensions::Agentic::Self.restore_personality(data: state)
+                  #   Legion::Extensions::Agentic::Self.restore_reflections(data: history)
                   state[:personality_state] =
                     if defined?(Legion::Extensions::Agentic::Self) &&
                        Legion::Extensions::Agentic::Self.respond_to?(:personality_snapshot)
@@ -143,22 +351,46 @@ module Legion
                   state
                 end
 
+                def private_trace?(trace:)
+                  return true unless trace.is_a?(Hash)
+                  return true if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.private_tags?(tags: trace[:domain_tags])
+
+                  private_fields?(value: trace, depth: 0)
+                end
+
+                def private_fields?(value:, depth:)
+                  # Skip cyclic or excessively nested records when ownership is unclear.
+                  return true if depth >= 64
+
+                  case value
+                  when Hash
+                    value.any? do |key, item|
+                      PRIVATE_FIELDS.include?(key.to_s) || private_fields?(value: item, depth: depth + 1)
+                    end
+                  when Array
+                    value.any? { |item| private_fields?(value: item, depth: depth + 1) }
+                  else
+                    false
+                  end
+                end
+
                 def distribute_state(state)
                   restore_memory_traces(state[:memory_traces])
-                  restore_personality(state[:personality_state])
+                  return false if restore_personality(state[:personality_state]) == false
+
                   restore_mood(state[:mood_state])
                   restore_trust_scores(state[:trust_scores])
-                  restore_reflections(state[:reflection_history])
+                  restore_reflections(state[:reflection_history]) != false
                 end
 
                 def restore_memory_traces(traces)
                   return unless traces
 
                   store = Legion::Extensions::Agentic::Memory::Trace.shared_store
-                  if store.respond_to?(:restore_traces)
-                    store.restore_traces(traces)
-                  elsif store.respond_to?(:store)
-                    traces.each { |t| store.store(t) }
+                  if store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
+                    store.restore_traces!(traces: traces)
+                  else
+                    traces.each { |trace| store.write_trace(trace: trace) }
                   end
                 end
 
@@ -171,7 +403,7 @@ module Legion
                     return
                   end
 
-                  Legion::Extensions::Agentic::Self.restore_personality(personality_state)
+                  Legion::Extensions::Agentic::Self.restore_personality(data: personality_state)
                 end
 
                 def restore_mood(mood_state)
@@ -202,7 +434,7 @@ module Legion
                     return
                   end
 
-                  Legion::Extensions::Agentic::Self.restore_reflections(reflection_history)
+                  Legion::Extensions::Agentic::Self.restore_reflections(data: reflection_history)
                 end
 
                 def sign_data(data, _agent_id)
