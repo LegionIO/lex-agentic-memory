@@ -9,7 +9,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
   let(:agent) { 'a' * 64 }
   let(:owner) { 'b' * 64 }
   let(:generation) { 'c' * 64 }
-  let(:table) { db[:gaia_minds] }
+  let(:table) { MemoryWorkHost::Mind.on(database: db) }
   let(:store) { store_class.new(database: db, agent_key: agent) }
 
   # Minimal host with a real immediate transaction and a checked codec. The
@@ -20,6 +20,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
 
       def initialize(database:, agent_key:, **)
         @db = database
+        @minds = MemoryWorkHost::Mind
         @agent_key = agent_key
       end
 
@@ -62,6 +63,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
       Integer :work_due
       primary_key %i[agent_key owner_key]
     end
+    allow(Legion::Data::Local).to receive(:connection).and_return(db)
+    require 'legion/extensions/agentic/memory/fixtures/work_host'
   end
 
   after { db.disconnect }

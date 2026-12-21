@@ -16,6 +16,10 @@ module Legion
 
               private
 
+              def default_store
+                @default_store || Legion::Extensions::Agentic::Memory::Trace.shared_store
+              end
+
               def with_trace_store(agent_id:, identity:, store:, tags: [], selection: {}, write: false, failure: EMPTY_RESULT, &operation)
                 tagged = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.private_tags?(tags: tags)
                 return failure.merge(success: false, reason: :identity_required) if identity.nil? && tagged
@@ -29,7 +33,7 @@ module Legion
 
                 scope = Legion::Extensions::Agentic::Memory::Trace.local_scope(agent_id: agent_id, identity: identity)
                 return failure.merge(success: false, reason: :invalid_scope) unless scope.valid?
-                if (tagged && !scope.permits?(tags: tags)) || !store_matches?(store: store || @client_store, scope: scope)
+                if (tagged && !scope.permits?(tags: tags)) || !store_matches?(store: store || @default_store, scope: scope)
                   return failure.merge(success: false, reason: :scope_mismatch)
                 end
 

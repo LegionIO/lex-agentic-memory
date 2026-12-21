@@ -10,6 +10,7 @@ module Legion
         module Trace
           module Runners
             module Consolidation
+              extend self
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::ScopedAccess
 
               def reinforce(trace_id:, store: nil, imprint_active: false, agent_id: nil, identity: nil, **)
@@ -27,7 +28,8 @@ module Legion
                   trace[:last_reinforced] = Time.now.utc
                   trace[:reinforcement_count] += 1
 
-                  backend.write_trace(trace: trace)
+                  next { success: false, found: true, reinforced: false, reason: :persistence_failed } unless backend.write_trace(trace: trace) == trace_id
+
                   flush_public_store(store: backend, identity: identity, agent_id: agent_id)
                   { found: true, reinforced: true, trace_id: trace_id, new_strength: new_strength }
                 end
@@ -40,7 +42,8 @@ module Legion
                 end
 
                 store ||= default_store
-                policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace
+                policy = Legion::Extensions::Agentic::Memory.settings[:trace]
+                Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
                 decayed = 0
                 pruned = 0
                 total = store.count
@@ -54,8 +57,7 @@ module Legion
                     peak_strength:       trace[:peak_strength],
                     base_decay_rate:     trace[:base_decay_rate],
                     ticks_since_access:  age,
-                    emotional_intensity: trace[:emotional_intensity],
-                    policy:              policy
+                    emotional_intensity: trace[:emotional_intensity]
                   )
 
                   new_strength = [new_strength, trace[:strength]].min
@@ -88,12 +90,13 @@ module Legion
 
               def migrate_tier(store: nil, **)
                 store ||= default_store
-                policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace
+                policy = Legion::Extensions::Agentic::Memory.settings[:trace]
+                Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
                 migrated = 0
                 now = Time.now.utc
 
                 store.all_traces.each do |trace|
-                  new_tier = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_storage_tier(trace: trace, now: now, policy: policy)
+                  new_tier = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_storage_tier(trace: trace, now: now)
                   next if trace[:storage_tier] == new_tier
 
                   trace[:storage_tier] = new_tier
@@ -139,7 +142,7 @@ module Legion
                     ids = backend.all_traces.select { |trace| trace[:trace_type] == type.to_sym }.map { |trace| trace[:trace_id] }
                     count = backend.delete_many(trace_ids: ids)
                   else
-                    traces = backend.traces_by_type(type: type.to_sym, min_strength: 0.0, limit: 100_000)
+                    traces = backend.all_traces.select { |trace| trace[:trace_type] == type.to_sym }
                     count = delete_visible_traces(store: backend, traces: traces)
                   end
                   flush_public_store(store: backend, agent_id: agent_id, identity: identity) if count.positive?
@@ -168,8 +171,7 @@ module Legion
                 if local_view?(store: store)
                   store.delete_many(trace_ids: ids)
                 else
-                  ids.each { |id| store.delete_trace(trace_id: id) }
-                  ids.size
+                  ids.count { |id| store.delete_trace(trace_id: id) == 1 }
                 end
               end
 
@@ -195,15 +197,9 @@ module Legion
                                  level: :warn, operation: :memory_maintenance_flush)
               end
 
-              def default_store
-                @default_store || Legion::Extensions::Agentic::Memory::Trace.shared_store
-              end
-
               def cached_default_store
                 @default_store || Legion::Extensions::Agentic::Memory::Trace.cached_store
               end
-
-              include Legion::Extensions::Helpers::Lex if defined?(Legion::Extensions::Helpers::Lex)
             end
           end
         end

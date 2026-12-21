@@ -105,7 +105,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
       store.store(semantic_trace)
       store.store(episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
+      threshold = Legion::Extensions::Agentic::Memory.settings[:trace][:coactivation_threshold]
       threshold.times { store.record_coactivation(semantic_trace[:trace_id], episodic_trace[:trace_id]) }
 
       associated = store.retrieve_associated(semantic_trace[:trace_id])
@@ -325,22 +325,22 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
       d
     end
 
-    let(:data_local_stub) do
-      conn = local_db
-      Module.new do
-        define_singleton_method(:connected?) { true }
-        define_singleton_method(:connection) { conn }
-        define_singleton_method(:table_exists?) { |name| conn.table_exists?(name) }
-      end
+    before do
+      allow(Legion::Data::Local).to receive(:connected?).and_return(true)
+      allow(Legion::Data::Local).to receive(:connection).and_return(local_db)
+      require 'legion/extensions/agentic/memory/trace/models/trace'
+      require 'legion/extensions/agentic/memory/trace/models/association'
     end
 
-    before { stub_const('Legion::Data::Local', data_local_stub) }
+    after { local_db.disconnect }
 
     quota_cases = [[:semantic, 0.9], [:episodic, 0.1], [:procedural, 0.8]].freeze
     %i[lru lowest_confidence].each do |policy|
       it "persists #{policy} quota eviction across trace types without touching another partition" do
         allow(Legion::Settings).to receive(:[]).and_call_original
-        allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { quota: { max_traces: 2, eviction: policy } } })
+        config = Legion::Extensions::Agentic::Memory.default_settings
+        config[:quota].merge!(max_traces: 2, eviction: policy)
+        allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: config })
         scoped = described_class.new(partition_id: 'quota')
         other = described_class.new(partition_id: 'other')
         traces = quota_cases.map.with_index do |(type, confidence), index|
@@ -350,7 +350,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
         traces.each { |trace| scoped.store(trace) }
         foreign = trace_helper.new_trace(type: :semantic, content_payload: { private: 'other' }, partition_id: 'other')
         other.store(foreign)
-        Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold].times do
+        Legion::Extensions::Agentic::Memory.settings[:trace][:coactivation_threshold].times do
           scoped.record_coactivation(traces[0][:trace_id], traces[2][:trace_id])
           scoped.record_coactivation(traces[1][:trace_id], traces[2][:trace_id])
         end
@@ -401,7 +401,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
     end
 
     it 'does not log errors when nil optional columns are deserialized on load' do
-      local_db[:memory_traces].insert(
+      Legion::Data::Model::Local::Memory::Trace.on(database: local_db).insert(
         trace_id:          SecureRandom.uuid,
         trace_type:        'episodic',
         content:           'plain text content',
@@ -424,7 +424,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
     it 'does not resurrect deleted association references after a restart' do
       store.store(semantic_trace)
       store.store(episodic_trace)
-      Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold].times do
+      Legion::Extensions::Agentic::Memory.settings[:trace][:coactivation_threshold].times do
         store.record_coactivation(semantic_trace[:trace_id], episodic_trace[:trace_id])
       end
       store.flush
@@ -444,7 +444,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
       store.store(semantic_trace)
       store.store(episodic_trace)
 
-      threshold = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:coactivation_threshold]
+      threshold = Legion::Extensions::Agentic::Memory.settings[:trace][:coactivation_threshold]
       threshold.times { store.record_coactivation(semantic_trace[:trace_id], episodic_trace[:trace_id]) }
 
       replacement = trace_helper.new_trace(type: :semantic, content_payload: { fact: 'replacement' })

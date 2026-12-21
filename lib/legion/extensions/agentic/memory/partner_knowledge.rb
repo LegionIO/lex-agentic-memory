@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/agentic/memory/partner_knowledge/schema'
-require 'legion/extensions/agentic/memory/helpers/policy'
+require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/partner_knowledge/reducer'
 require 'legion/extensions/agentic/memory/partner_knowledge/selection'
 
@@ -24,7 +24,7 @@ module Legion
             end
 
             def valid_value?(value:, **)
-              label?(value, MAX_VALUE_BYTES)
+              label?(value, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES)
             end
 
             def observe(state:, turn:, evidence_id:, conversation:, scope:, **)
@@ -54,33 +54,37 @@ module Legion
             end
 
             def review(state:, scope:, **)
-              policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.partner_knowledge
+              policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
+              Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
               copy(review_entries(valid_snapshot?(state, scope) ? state : nil, policy: policy))
             end
 
-            def recall(state:, turn:, conversation:, scope:, limit: :configured, **)
+            def recall(state:, turn:, conversation:, scope:, limit: Legion::Extensions::Agentic::Memory.settings[:partner_knowledge][:recall_limit], **)
               return [] unless valid_snapshot?(state, scope)
 
-              policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.partner_knowledge
-              limit = policy[:recall_limit] if limit == :configured
+              policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
+
+              Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
               copy(select_entries(state, turn, conversation, limit, mode: :facts, policy: policy))
             end
 
-            def hypotheses(state:, turn:, conversation:, scope:, limit: :configured, **)
+            def hypotheses(state:, turn:, conversation:, scope:, limit: Legion::Extensions::Agentic::Memory.settings[:partner_knowledge][:hypothesis_limit], **)
               return [] unless valid_snapshot?(state, scope)
 
-              policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.partner_knowledge
-              limit = policy[:hypothesis_limit] if limit == :configured
+              policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
+
+              Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
               copy(select_entries(state, turn, conversation, limit, mode: :hypotheses, policy: policy))
             end
 
             # The interpreter can resolve a follow-up against a hypothesis.
             # Only recall and review[:facts] are eligible for later decisions.
-            def recent(state:, scope:, conversation:, limit: :configured, turn: {}, **)
+            def recent(state:, scope:, conversation:, limit: Legion::Extensions::Agentic::Memory.settings[:partner_knowledge][:recent_limit], turn: {}, **)
               return [] unless valid_snapshot?(state, scope)
 
-              policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.partner_knowledge
-              limit = policy[:recent_limit] if limit == :configured
+              policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
+
+              Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
               prior = select_entries(state, turn, conversation, limit, mode: :prior, policy: policy)
               copy(prior.map { |row| describe_entry(row, policy: policy).slice(:id, :kind, :scope, :topic, :value, :source) })
             end

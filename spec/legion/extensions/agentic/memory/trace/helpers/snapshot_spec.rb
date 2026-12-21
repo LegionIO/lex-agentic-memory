@@ -138,7 +138,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot do
   describe '.prune_snapshots' do
     it 'honors the configured retention count when saving snapshots' do
       allow(Legion::Settings).to receive(:[]).and_call_original
-      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { snapshot: { max_count: 2 } } })
+      config = Legion::Extensions::Agentic::Memory.default_settings
+      config[:snapshot][:max_count] = 2
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: config })
       3.times { described_class.save_snapshot(agent_id: agent_id) }
       expect(described_class.list_snapshots(agent_id: agent_id)[:snapshots].size).to eq(2)
     end

@@ -8,7 +8,12 @@
 ### Changed
 - Configure evidence thresholds, retention, recall defaults, work scans, trace scoring, decay, link budgets, cache lifetimes, quota and snapshot retention under `extensions.agentic.memory`. Existing snapshots keep their schema and replay protections.
 - Configure trace query limits, walk depth and minimum strength across scoped runners, backends and positional readers. Direct SQL domain reads keep their separate default. Topic and cue relevance are configurable without weakening confirmation eligibility.
-- Resolve agent, tenant, storage and lifecycle defaults consistently for hosted and standalone clients. Explicit nested settings take precedence over legacy values. Changing the active configuration rebinds the default store while explicitly supplied stores remain bound.
+- Read all Memory settings from `extensions.agentic.memory` for hosted and standalone clients. Move existing agent, tenant, storage, snapshot and pre-compaction settings to that namespace before upgrading. Changing the active configuration rebinds the default store while explicitly supplied stores remain bound.
+- Require `legion-data` 1.11.12 for shared Memory models and connection-bound local models, plus `legion-cache` 1.3.19 for Redis helpers. GAIA supplies its own named mind model to the work repository.
+
+### Fixed
+- Use the native settings helper, Redis operations, logging hooks and exception handling. Keep the logger intact across error tracer restarts and flush each recorded trace once.
+- Bind local traces, associations and diary entries to the active SQLite connection. Read learning readiness directly from the running GAIA agent. Preserve the public storage API and report failed SQL deletions and reinforcement writes.
 
 ## [0.2.3] - 2026-12-18
 ### Added
@@ -18,7 +23,7 @@
 - Separate tentative and contradictory hypotheses from facts. Support explicit confirmation, supersession, rejection and forgetting without retaining input transcripts or raw evidence spans.
 
 ### Changed
-- Use the native nested extension settings in standalone and hosted memory clients. The required helpers are available in `legion-settings` 1.4.5, `legion-cache` 1.3.18, `legion-logging` 1.5.0 and `legion-data` 1.6.15 or later.
+- Use the native nested extension settings in standalone and hosted memory clients. The native settings and logging helpers require `legion-settings` 1.4.5 and `legion-logging` 1.5.0 or later.
 - The scoped `trace` lookup accepts keyword arguments and retains `get_trace` for existing callers. Direct client and runner imports load their storage dependencies.
 - Store operations accept named arguments. The existing positional store protocol remains available to independently released clients.
 

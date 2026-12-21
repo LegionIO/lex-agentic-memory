@@ -6,7 +6,7 @@ require 'legion/extensions/agentic/memory/trace/helpers/hot_tier'
 require 'legion/logging'
 require 'legion/json'
 require 'legion/data'
-require 'legion/extensions/agentic/memory/helpers/policy'
+require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/trace/helpers/trace'
 require 'legion/extensions/agentic/memory/trace/storage_error'
 
@@ -24,8 +24,6 @@ module Legion
               include Legion::Logging::Helper
               include Legion::Data::Helper
 
-              TRACES_TABLE = :memory_traces
-              ASSOCIATIONS_TABLE = :memory_associations
               MUTABLE_FIELDS = %i[
                 trace_type content content_payload significance confidence associations associated_traces domain_tags
                 strength peak_strength base_decay_rate emotional_valence emotional_intensity origin source_agent_id
@@ -33,9 +31,12 @@ module Legion
                 parent_trace_id child_trace_ids encryption_key_id created_at accessed_at
               ].freeze
 
-              def initialize(tenant_id: Legion::Extensions::Agentic::Memory::Helpers::Policy.storage[:tenant_id], agent_id: nil, **)
-                @tenant_id = tenant_id
-                @agent_id = agent_id || Legion::Extensions::Agentic::Memory::Helpers::Policy.storage[:agent_id]
+              def initialize(tenant_id: Legion::Extensions::Agentic::Memory.settings[:tenant_id], agent_id: nil, **)
+                agent_id = Legion::Extensions::Agentic::Memory.settings[:agent_id] if agent_id.nil?
+                Legion::Extensions::Agentic::Memory::Validation.identifier!(value: agent_id, name: :agent_id)
+                Legion::Extensions::Agentic::Memory::Validation.identifier!(value: tenant_id, name: :tenant_id) unless tenant_id.nil?
+                @tenant_id = tenant_id.to_s.dup.freeze unless tenant_id.nil?
+                @agent_id = agent_id.to_s.dup.freeze
               end
 
               def partition_id(**) = @agent_id.to_s
@@ -43,6 +44,7 @@ module Legion
               # Store (upsert) a trace by trace_id.
               # Returns the trace_id on success, nil if the DB is not ready.
               def write_trace(trace:, **)
+                return if trace[:trace_id].nil?
                 return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
 
                 return nil unless db_ready?
@@ -64,9 +66,10 @@ module Legion
               # The SQL row remains authoritative even when an old cache entry
               # exists for an erased trace or was decoded with missing tags.
               def trace(trace_id:, **)
+                return if trace_id.nil?
                 return unless db_ready?
 
-                row = traces_ds.where(trace_id: trace_id).first
+                row = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: trace_id).first
                 return unless row && public_tags?(row: row)
 
                 result = deserialize_trace(row)
@@ -87,34 +90,37 @@ module Legion
 
               alias retrieve get
 
-              def traces_by_type(type:, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:type_limit], min_strength: 0.0, **)
+              def traces_by_type(type:, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit], min_strength: 0.0, **)
                 return [] unless db_ready?
 
-                selected_traces(rows: traces_ds.where(trace_type: type.to_s), min_strength: min_strength, limit: limit)
+                selected_traces(rows: Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id).where(trace_type: type.to_s),
+                                min_strength: min_strength, limit: limit)
               end
 
-              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:sql_domain_limit],
+              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:sql_domain_limit],
                                    **)
                 return [] unless db_ready?
 
-                rows = traces_ds
-                rows = rows.where(Sequel.lit('domain_tags::jsonb @> ?::jsonb', Legion::JSON.dump([domain_tag]))) if db.adapter_scheme == :postgres
+                rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id)
+                # A malformed legacy tag must not prevent valid neighbors from
+                # being returned. Filter before limiting on every SQL adapter.
                 selected_traces(rows: rows, min_strength: min_strength, limit: limit, domain_tag: domain_tag.to_s)
               end
 
               # Read both directions of the link. Constrain the link and both
               # endpoints to this public view before selecting the strongest rows.
-              def associated_traces(trace_id:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:association_limit],
+              def associated_traces(trace_id:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:association_limit],
                                     **)
                 return [] unless db_ready?
 
-                origin = traces_ds.where(trace_id: trace_id).select(:domain_tags).first
+                origin = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: trace_id).select(:domain_tags).first
                 return [] unless origin && public_tags?(row: origin)
 
-                links = db[ASSOCIATIONS_TABLE].where(tenant_id: @tenant_id)
+                links = Legion::Data::Model::Memory::Association.where(tenant_id: @tenant_id)
                 outgoing = links.where(trace_id_a: trace_id).select(:trace_id_b)
                 incoming = links.where(trace_id_b: trace_id).select(:trace_id_a)
-                rows = traces_ds.exclude(trace_id: trace_id).where(Sequel.|({ trace_id: outgoing }, { trace_id: incoming }))
+                rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id)
+                rows = rows.exclude(trace_id: trace_id).where(Sequel.|({ trace_id: outgoing }, { trace_id: incoming }))
                 selected_traces(rows: rows, min_strength: min_strength, limit: limit)
               rescue IOError, Sequel::Error, SystemCallError => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
@@ -127,19 +133,21 @@ module Legion
               def all_traces(min_strength: 0.0, **)
                 return [] unless db_ready?
 
-                selected_traces(rows: traces_ds, min_strength: min_strength, limit: nil)
+                selected_traces(rows: Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id), min_strength: min_strength,
+                                limit: nil)
               end
 
               def delete_trace(trace_id:, **)
+                return if trace_id.nil?
                 return unless db_ready?
 
-                deleted = db.transaction do
-                  rows = traces_ds.where(trace_id: trace_id)
+                deleted = Legion::Data::Model::Memory::Trace.db.transaction do
+                  rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: trace_id)
                   row = rows.for_update.select(:id, :domain_tags).first
                   next unless row && public_tags?(row: row)
                   next unless rows.where(id: row[:id], domain_tags: row[:domain_tags]).delete == 1
 
-                  links = db[ASSOCIATIONS_TABLE].where(tenant_id: @tenant_id)
+                  links = Legion::Data::Model::Memory::Association.where(tenant_id: @tenant_id)
                   links.where(Sequel.|({ trace_id_a: trace_id }, { trace_id_b: trace_id })).delete
                   1
                 end
@@ -158,12 +166,13 @@ module Legion
               def update(trace_id, **fields) = update_trace(trace_id: trace_id, fields: fields)
 
               def update_trace(trace_id:, fields:, **)
+                return if trace_id.nil?
                 return unless db_ready?
                 return unless fields.is_a?(Hash) && !fields.empty? && (fields.keys - MUTABLE_FIELDS).empty?
                 return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: fields[:domain_tags])
 
-                updated = db.transaction do
-                  rows = traces_ds.where(trace_id: trace_id)
+                updated = Legion::Data::Model::Memory::Trace.db.transaction do
+                  rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: trace_id)
                   prior = rows.for_update.first
                   next unless prior && public_tags?(row: prior)
 
@@ -186,19 +195,19 @@ module Legion
                 return false if ids.any?(&:nil?) || trace_id_a == trace_id_b
                 return false unless db_ready?
 
-                db.transaction do
+                Legion::Data::Model::Memory::Trace.db.transaction do
                   # Lock in a stable order. A caller using the old positional
                   # protocol must pass the same ownership checks as a runner.
-                  endpoints = traces_ds.where(trace_id: ids).select(:trace_id, :domain_tags).order(:trace_id).for_update.all
+                  rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: ids)
+                  endpoints = rows.select(:trace_id, :domain_tags).order(:trace_id).for_update.all
                   next false unless endpoints.size == 2 && endpoints.all? { |row| public_tags?(row: row) }
 
                   now = Time.now.utc
-                  links = db[ASSOCIATIONS_TABLE]
                   key = { trace_id_a: trace_id_a, trace_id_b: trace_id_b, tenant_id: @tenant_id }
-                  updated = links.where(key).update(coactivation_count: Sequel[:coactivation_count] + 1, updated_at: now)
+                  updated = Legion::Data::Model::Memory::Association.where(key).update(coactivation_count: Sequel[:coactivation_count] + 1, updated_at: now)
                   next true if updated.positive?
 
-                  links.insert(key.merge(coactivation_count: 1, linked: false, created_at: now, updated_at: now))
+                  Legion::Data::Model::Memory::Association.insert(key.merge(coactivation_count: 1, linked: false, created_at: now, updated_at: now))
                   true
                 end
               rescue IOError, Sequel::Error, SystemCallError => e
@@ -215,7 +224,10 @@ module Legion
               # BFS traversal starting from start_id.
               # Returns an array of { trace_id:, depth:, path: } hashes.
               def walk_associations(start_id:, max_hops: nil, min_strength: nil, **)
-                max_hops, min_strength = Legion::Extensions::Agentic::Memory::Helpers::Policy.walk_limits(max_hops: max_hops, min_strength: min_strength)
+                query = Legion::Extensions::Agentic::Memory.settings[:trace_query]
+                Legion::Extensions::Agentic::Memory::Validation.trace_query!(trace_query: query)
+                max_hops = query[:max_hops] if max_hops.nil?
+                min_strength = query[:min_strength] if min_strength.nil?
                 results = []
                 visited = Set.new([start_id])
                 frontier = [[start_id]]
@@ -256,7 +268,10 @@ module Legion
                 return 0 unless db_ready?
 
                 visible = 0
-                traces_ds.exclude(trace_id: nil).select(:domain_tags).each { |row| visible += 1 if public_tags?(row: row) }
+                Legion::Data::Model::Memory::Trace.where(agent_id:  @agent_id,
+                                                         tenant_id: @tenant_id).exclude(trace_id: nil).select(:domain_tags).each do |row|
+                  visible += 1 if public_tags?(row: row)
+                end
                 visible
               rescue IOError, Sequel::Error, SystemCallError => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
@@ -265,13 +280,17 @@ module Legion
               end
 
               # No-op — this store is write-through; nothing to flush.
-              def flush; end
+              def flush(**); end
 
               # Returns true when both required tables exist and the user has INSERT privilege on both.
               def db_ready?(**)
                 connection = data_connection
-                connection&.table_exists?(TRACES_TABLE) && connection.table_exists?(ASSOCIATIONS_TABLE) &&
-                  data_can_write?(TRACES_TABLE) && data_can_write?(ASSOCIATIONS_TABLE)
+                return false unless connection&.table_exists?(:memory_traces) && connection.table_exists?(:memory_associations)
+                return false unless data_can_write?(:memory_traces) && data_can_write?(:memory_associations)
+
+                require 'legion/data/models/memory/trace'
+                require 'legion/data/models/memory/association'
+                Legion::Data::Model::Memory::Trace.db.equal?(connection) && Legion::Data::Model::Memory::Association.db.equal?(connection)
               rescue IOError, Sequel::Error, SystemCallError => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                  level: :warn, operation: :memory_shared_readiness)
@@ -280,18 +299,11 @@ module Legion
 
               private
 
-              def db
-                data_connection
-              end
-
-              def traces_ds
-                db[TRACES_TABLE].where(agent_id: @agent_id, tenant_id: @tenant_id)
-              end
-
               def evict_traces(order:, count:, trace_type:)
                 return [] unless count.is_a?(Integer) && count.positive? && db_ready?
 
-                rows = traces_ds.exclude(trace_type: 'firmware').exclude(trace_id: nil)
+                rows = Legion::Data::Model::Memory::Trace.where(agent_id:  @agent_id,
+                                                                tenant_id: @tenant_id).exclude(trace_type: 'firmware').exclude(trace_id: nil)
                 rows = rows.where(trace_type: trace_type.to_s) unless trace_type.nil?
                 ids = []
                 fallback = order == :confidence ? 0.0 : Time.at(0).utc
@@ -311,8 +323,10 @@ module Legion
               # A conflict with a different owner must not become an update.
               # The unique index also arbitrates concurrent first writes.
               def persist_public_trace(row:)
-                db.transaction do
-                  target = traces_ds.where(trace_id: row[:trace_id], partition_id: row[:partition_id])
+                Legion::Data::Model::Memory::Trace.db.transaction do
+                  target = Legion::Data::Model::Memory::Trace.where(
+                    agent_id: @agent_id, tenant_id: @tenant_id, trace_id: row[:trace_id], partition_id: row[:partition_id]
+                  )
                   prior = target.for_update.first
                   next false if prior && !public_tags?(row: prior)
 
@@ -322,13 +336,12 @@ module Legion
                     next target.where(id: prior[:id], domain_tags: prior[:domain_tags]).update(changes) == 1
                   end
 
-                  table = db[TRACES_TABLE]
-                  if db.adapter_scheme == :mysql2
-                    table.insert(row)
+                  if Legion::Data::Model::Memory::Trace.db.adapter_scheme == :mysql2
+                    Legion::Data::Model::Memory::Trace.insert(row)
                     next true
                   end
 
-                  inserted = table.insert_conflict(target: :trace_id).returning(:trace_id).insert(row)
+                  inserted = target.insert_conflict(target: :trace_id).returning(:trace_id).insert(row)
                   inserted.one? && inserted.first[:trace_id] == row[:trace_id]
                 end
               end
@@ -349,7 +362,7 @@ module Legion
               def selected_traces(rows:, min_strength:, limit:, domain_tag: nil)
                 return [] if limit && limit <= 0
 
-                ordered = rows.where { strength >= min_strength }.order(Sequel.desc(:strength), :trace_id)
+                ordered = rows.exclude(trace_id: nil).where { strength >= min_strength }.order(Sequel.desc(:strength), :trace_id)
                 traces = []
                 ordered.each do |row|
                   next unless public_tags?(row: row, domain_tag: domain_tag)
@@ -367,9 +380,9 @@ module Legion
               # Published shared schemas have a metadata column. Retain the
               # dedicated child-ID column where deployments already provide it.
               def store_children_in_metadata(row:, prior:)
-                return if db.schema(TRACES_TABLE).to_h.key?(:child_trace_ids)
+                return if Legion::Data::Model::Memory::Trace.columns.include?(:child_trace_ids)
 
-                raw = prior&.dig(:metadata)
+                raw = prior && prior[:metadata]
                 metadata = raw.nil? ? {} : Legion::JSON.load(raw)
                 raise IOError, 'invalid trace metadata' unless metadata.is_a?(Hash)
 
@@ -378,7 +391,7 @@ module Legion
               end
 
               def child_ids(row:)
-                return parse_json_array(row[:child_trace_ids]) if row.key?(:child_trace_ids)
+                return parse_json_array(row[:child_trace_ids]) if row.values.key?(:child_trace_ids)
 
                 metadata = parse_json_or_raw(row[:metadata])
                 return [] unless metadata.is_a?(Hash) && metadata[:child_trace_ids].is_a?(Array)
@@ -399,7 +412,7 @@ module Legion
                   agent_id:                @agent_id,
                   tenant_id:               @tenant_id,
                   trace_type:              sanitize_pg_string(trace[:trace_type].to_s),
-                  content:                 sanitize_pg_string(payload.is_a?(Hash) ? Legion::JSON.dump(payload) : payload.to_s),
+                  content:                 sanitize_pg_string(payload.is_a?(Hash) || payload.is_a?(Array) ? Legion::JSON.dump(payload) : payload.to_s),
                   significance:            conf,
                   confidence:              conf,
                   associations:            sanitize_pg_string(assocs.is_a?(Array) ? Legion::JSON.dump(assocs) : '[]'),
@@ -472,7 +485,7 @@ module Legion
 
                   row[col] = case col
                              when :content
-                               sanitize_pg_string(v.is_a?(Hash) ? Legion::JSON.dump(v) : v.to_s)
+                               sanitize_pg_string(v.is_a?(Hash) || v.is_a?(Array) ? Legion::JSON.dump(v) : v.to_s)
                              when :associations, :child_trace_ids
                                sanitize_pg_string(v.is_a?(Array) ? Legion::JSON.dump(v) : '[]')
                              when :domain_tags
@@ -483,18 +496,6 @@ module Legion
                                v
                              end
                 end
-              end
-
-              def batch_delete_by_type(trace_type:)
-                return 0 unless db_ready?
-
-                rows = traces_ds.where(trace_type: trace_type.to_s).select(:trace_id, :domain_tags)
-                ids = rows.filter_map { |row| row[:trace_id] if public_tags?(row: row) }
-                ids.count { |id| delete_trace(trace_id: id) == 1 }
-              rescue IOError, Sequel::Error, SystemCallError => e
-                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
-                                 level: :warn, operation: :memory_shared_type_delete)
-                0
               end
 
               def parse_json_or_raw(raw)

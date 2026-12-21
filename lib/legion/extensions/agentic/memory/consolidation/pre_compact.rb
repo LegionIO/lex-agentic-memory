@@ -3,8 +3,8 @@
 require 'securerandom'
 require 'time'
 require 'legion/logging'
-require_relative '../trace'
-require_relative 'helpers/extractor'
+require 'legion/extensions/agentic/memory/trace'
+require 'legion/extensions/agentic/memory/consolidation/helpers/extractor'
 
 module Legion
   module Extensions
@@ -13,33 +13,36 @@ module Legion
         module Consolidation
           module PreCompact
             class << self
-              include Legion::Logging::Helper if defined?(Legion::Logging::Helper)
+              include Legion::Logging::Helper
 
-              def before_compact(session:, agent_id: nil, store: nil, apollo: nil)
-                summary = Helpers::Extractor.extract(session)
+              def before_compact(session:, agent_id: nil, store: nil, apollo: nil, **)
+                agent_id = Legion::Extensions::Agentic::Memory.settings[:agent_id] if agent_id.nil?
+                Legion::Extensions::Agentic::Memory::Validation.identifier!(value: agent_id, name: :agent_id)
+                summary = Legion::Extensions::Agentic::Memory::Consolidation::Helpers::Extractor.extract(session)
                 saved = persist_summary(summary, session: session, agent_id: agent_id, store: store)
                 promote_summary(summary, agent_id: agent_id, apollo: apollo)
 
-                { success: true, agent_id: resolved_agent_id(agent_id), saved: saved, summary: summary }
-              rescue StandardError => e
-                log.warn("[memory] pre_compact save failed: #{e.message}")
-                { success: false, reason: :error, message: e.message }
+                { success: true, agent_id: agent_id, saved: saved, summary: summary }
+              rescue IOError, Sequel::Error, SystemCallError, Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_pre_compact)
+                { success: false, reason: :error }
               end
 
               private
 
               def persist_summary(summary, session:, agent_id:, store:)
-                memory_store = store || Trace.shared_store
-                return 0 unless memory_store.respond_to?(:store)
+                memory_store = store || Legion::Extensions::Agentic::Memory::Trace.shared_store
+                return 0 unless store || memory_store.partition_id == agent_id.to_s
 
                 saved = 0
                 summary.each do |category, entries|
                   entries.each do |entry|
-                    memory_store.store(trace_for(category, entry, session: session, agent_id: agent_id))
-                    saved += 1
+                    trace = trace_for(category, entry, session: session, agent_id: agent_id)
+                    saved += 1 if memory_store.write_trace(trace: trace) == trace[:trace_id]
                   end
                 end
-                memory_store.flush if memory_store.respond_to?(:flush)
+                memory_store.flush
                 saved
               end
 
@@ -51,17 +54,18 @@ module Legion
                   entries.each do |entry|
                     writer.ingest(
                       content:        entry,
-                      tags:           ['pre_compact', category.to_s, "agent:#{resolved_agent_id(agent_id)}"],
+                      tags:           ['pre_compact', category.to_s, "agent:#{agent_id}"],
                       source_channel: 'memory_pre_compact'
                     )
                   end
                 end
-              rescue StandardError => e
-                log.warn("[memory] pre_compact Apollo promotion failed: #{e.message}")
+              rescue IOError, Sequel::Error, SystemCallError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_pre_compact_apollo)
               end
 
               def trace_for(category, entry, session:, agent_id:)
-                Trace::Helpers::Trace.new_trace(
+                Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(
                   type:            :semantic,
                   content_payload: {
                     category:   category,
@@ -70,8 +74,8 @@ module Legion
                     saved_at:   Time.now.utc.iso8601
                   },
                   domain_tags:     ['pre_compact', category.to_s],
-                  source_agent_id: resolved_agent_id(agent_id),
-                  partition_id:    resolved_agent_id(agent_id)
+                  source_agent_id: agent_id,
+                  partition_id:    agent_id
                 )
               end
 
@@ -81,13 +85,6 @@ module Legion
                 return session['id'] if session.is_a?(Hash)
 
                 SecureRandom.uuid
-              end
-
-              def resolved_agent_id(agent_id)
-                agent_id || (Legion::Settings.dig(:agent, :id) if defined?(Legion::Settings)) || 'default'
-              rescue StandardError => e
-                log.warn("[memory] pre_compact agent id resolution failed: #{e.message}")
-                'default'
               end
             end
           end

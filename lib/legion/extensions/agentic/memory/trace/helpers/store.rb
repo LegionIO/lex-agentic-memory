@@ -3,7 +3,7 @@
 require 'time'
 require 'legion/logging'
 require 'legion/json'
-require 'legion/extensions/agentic/memory/helpers/policy'
+require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/trace/storage_error'
 require 'legion/extensions/agentic/memory/trace/helpers/local_persistence'
 require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
@@ -28,7 +28,7 @@ module Legion
                 @mutex = Mutex.new
                 @traces = {}
                 @associations = Hash.new { |h, k| h[k] = Hash.new(0) }
-                partition_id = Legion::Extensions::Agentic::Memory::Helpers::Policy.storage[:agent_id] if partition_id.nil?
+                partition_id = Legion::Extensions::Agentic::Memory.settings[:agent_id] if partition_id.nil?
                 @scope = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(agent_id: partition_id, identity: identity)
                 raise ArgumentError, 'invalid private trace scope' if identity && !@scope.valid?
 
@@ -108,21 +108,21 @@ module Legion
                 ids
               end
 
-              def traces_by_type(type:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:type_limit], **)
+              def traces_by_type(type:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit], **)
                 snapshot = @mutex.synchronize { @traces.values }
                 snapshot.select { |t| t[:trace_type] == type && t[:strength] >= min_strength }
                         .sort_by { |t| -t[:strength] }
                         .first(limit)
               end
 
-              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:domain_limit], **)
+              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], **)
                 snapshot = @mutex.synchronize { @traces.values }
                 matches = snapshot.select { |t| t[:domain_tags].include?(domain_tag) && t[:strength] >= min_strength }
                                   .sort_by { |t| -t[:strength] }
                 limit ? matches.first(limit) : matches
               end
 
-              def associated_traces(trace_id:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:association_limit],
+              def associated_traces(trace_id:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:association_limit],
                                     **)
                 associated = @mutex.synchronize do
                   trace = @traces[trace_id]
@@ -140,7 +140,9 @@ module Legion
               def record_coactivation!(trace_id_a:, trace_id_b:, **)
                 return if trace_id_a == trace_id_b
 
-                policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace
+                policy = Legion::Extensions::Agentic::Memory.settings[:trace]
+
+                Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
 
                 @mutex.synchronize do
                   next false unless @traces.key?(trace_id_a) && @traces.key?(trace_id_b)
@@ -160,17 +162,17 @@ module Legion
                 snapshot.select { |t| t[:strength] >= min_strength }
               end
 
-              def count
+              def count(**)
                 @mutex.synchronize { @traces.size }
               end
 
-              def synchronize(&) = @mutex.synchronize(&)
+              def synchronize(**, &) = @mutex.synchronize(&)
 
               def firmware_traces(**)
                 traces_by_type(type: :firmware)
               end
 
-              def flush
+              def flush(**)
                 save_to_local
               end
 
@@ -200,11 +202,16 @@ module Legion
                   @dirty_trace_ids = Set.new(@traces.keys)
                   @pending_links.clear
                 end
-                flush
+                @local_db ? flush : true
               end
 
               def walk_associations(start_id:, max_hops: nil, min_strength: nil, **)
-                max_hops, min_strength = Legion::Extensions::Agentic::Memory::Helpers::Policy.walk_limits(max_hops: max_hops, min_strength: min_strength)
+                query = Legion::Extensions::Agentic::Memory.settings[:trace_query]
+                Legion::Extensions::Agentic::Memory::Validation.trace_query!(trace_query: query)
+                max_hops = query[:max_hops] if max_hops.nil?
+                min_strength = query[:min_strength] if min_strength.nil?
+                return [] unless max_hops.positive?
+
                 snapshot = @mutex.synchronize { @traces.dup }
                 return [] unless snapshot.key?(start_id)
 
@@ -212,7 +219,9 @@ module Legion
                 visited  = Set.new([start_id])
                 queue    = [[start_id, 0, [start_id]]]
 
-                until queue.empty?
+                snapshot.size.times do
+                  break if queue.empty?
+
                   current_id, depth, path = queue.shift
                   next unless (current = snapshot[current_id])
 

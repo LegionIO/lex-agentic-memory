@@ -10,8 +10,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Consolidation::PreCompact do
         @flushed = false
       end
 
-      def store(trace)
+      def write_trace(trace:, **)
         @traces << trace
+        trace[:trace_id]
       end
 
       def flush

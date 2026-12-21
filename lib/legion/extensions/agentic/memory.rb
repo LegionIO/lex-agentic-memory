@@ -1,30 +1,30 @@
 # frozen_string_literal: true
 
-require 'legion/extensions/agentic/memory/helpers/policy'
-require_relative 'memory/version'
-require_relative 'memory/archaeology'
-require_relative 'memory/paleontology'
-require_relative 'memory/palimpsest'
-require_relative 'memory/compression'
-require_relative 'memory/hologram'
-require_relative 'memory/offloading'
-require_relative 'memory/nostalgia'
-require_relative 'memory/echo'
-require_relative 'memory/echo_chamber'
-require_relative 'memory/immune_memory'
-require_relative 'memory/reserve'
-require_relative 'memory/consolidation'
-require_relative 'memory/trace'
-require_relative 'memory/episodic'
-require_relative 'memory/semantic'
+require 'legion/extensions/agentic/memory/settings'
+require 'legion/extensions/agentic/memory/version'
+require 'legion/extensions/agentic/memory/archaeology'
+require 'legion/extensions/agentic/memory/paleontology'
+require 'legion/extensions/agentic/memory/palimpsest'
+require 'legion/extensions/agentic/memory/compression'
+require 'legion/extensions/agentic/memory/hologram'
+require 'legion/extensions/agentic/memory/offloading'
+require 'legion/extensions/agentic/memory/nostalgia'
+require 'legion/extensions/agentic/memory/echo'
+require 'legion/extensions/agentic/memory/echo_chamber'
+require 'legion/extensions/agentic/memory/immune_memory'
+require 'legion/extensions/agentic/memory/reserve'
+require 'legion/extensions/agentic/memory/consolidation'
+require 'legion/extensions/agentic/memory/trace'
+require 'legion/extensions/agentic/memory/episodic'
+require 'legion/extensions/agentic/memory/semantic'
 require 'legion/extensions/agentic/memory/partner_knowledge'
 require 'legion/extensions/agentic/memory/work_repository'
-require_relative 'memory/semantic_priming'
-require_relative 'memory/semantic_satiation'
-require_relative 'memory/source_monitoring'
-require_relative 'memory/transfer'
-require_relative 'memory/communication_pattern'
-require_relative 'memory/diary'
+require 'legion/extensions/agentic/memory/semantic_priming'
+require 'legion/extensions/agentic/memory/semantic_satiation'
+require 'legion/extensions/agentic/memory/source_monitoring'
+require 'legion/extensions/agentic/memory/transfer'
+require 'legion/extensions/agentic/memory/communication_pattern'
+require 'legion/extensions/agentic/memory/diary'
 
 module Legion
   module Extensions
@@ -32,14 +32,16 @@ module Legion
       module Memory
         extend Legion::Extensions::Core if Legion::Extensions.const_defined? :Core, false
 
-        def self.transport_required? = false
-        def self.skills_required? = false
-        def self.remote_invocable? = false
-        def self.mcp_tools? = false
-        def self.mcp_tools_deferred? = false
-        def self.sticky_tools? = false
+        def self.transport_required?(**) = false
+        def self.skills_required?(**) = false
+        def self.remote_invocable?(**) = false
+        def self.mcp_tools?(**) = false
+        def self.mcp_tools_deferred?(**) = false
+        def self.sticky_tools?(**) = false
 
         def self.handle_pre_compact_event(event:, **)
+          return unless settings[:pre_compact][:enabled] == true
+
           agent_id = event[:agent_id] || event[:agent]
           session = event[:session] || event[:transcript] || event[:messages]
           Legion::Extensions::Agentic::Memory::Consolidation::PreCompact.before_compact(session: session, agent_id: agent_id)
@@ -51,9 +53,8 @@ end
 
 # LegionIO supplies the optional event bus. Standalone clients do not load it.
 if defined?(Legion::Events)
-  # Extension discovery runs before Core builds its settings. Merge into a
-  # temporary copy so a late-loaded extension can bind an already running agent.
-  config = Legion::Extensions::Agentic::Memory::Helpers::Policy.lifecycle
+  config = Legion::Extensions::Agentic::Memory.settings
+  Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
   if config[:snapshot][:enabled]
     require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
 

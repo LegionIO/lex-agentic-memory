@@ -77,12 +77,16 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Traces do
     let(:ids) { [alice, bob, unrelated].map { |trace| trace.fetch(:trace_id) } }
 
     it 'applies configured limits after filtering the current owner and honors an explicit unbounded private domain query' do
-      query = { type_limit: 1, domain_limit: 1, association_limit: 1, max_hops: 1, min_strength: 0.4, reinforcement_limit: 1 }
+      query = Legion::Extensions::Agentic::Memory.default_settings[:trace_query].merge(type_limit: 1, domain_limit: 1, association_limit: 1, max_hops: 1,
+                                                                                       min_strength: 0.4, reinforcement_limit: 1)
       allow(Legion::Settings).to receive(:[]).and_call_original
-      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { trace_query: query, trace: { coactivation_threshold: 1 } } })
+      config = Legion::Extensions::Agentic::Memory.default_settings
+      config[:trace_query] = query
+      config[:trace][:coactivation_threshold] = 1
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: config })
       primary = alice.fetch(:trace_id)
       stronger = client.store_trace(**reader, type: :semantic, content_payload: {}, domain_tags: ['work', 'owner:alice']).fetch(:trace_id)
-      db[:memory_traces].where(trace_id: stronger).update(strength: 0.8)
+      Legion::Data::Model::Local::Memory::Trace.on(database: db).where(trace_id: stronger).update(strength: 0.8)
       foreign = bob.fetch(:trace_id)
       home = unrelated.fetch(:trace_id)
       [stronger, home].each { |id| client.hebbian_link(**reader, trace_id_a: primary, trace_id_b: id) }
@@ -122,7 +126,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Traces do
       expect(mixed).to include(success: false, reason: :scope_mismatch)
       # A conflicting row may predate the validation on new writes.
       conflict = client.store_trace(**reader, type: :semantic, content_payload: {}, domain_tags: ['partner:alice'])
-      db[:memory_traces].where(trace_id: conflict.fetch(:trace_id)).update(domain_tags: Legion::JSON.dump(%w[work partner:alice owner:bob]))
+      tags = Legion::JSON.dump(%w[work partner:alice owner:bob])
+      Legion::Data::Model::Local::Memory::Trace.on(database: db).where(trace_id: conflict.fetch(:trace_id)).update(domain_tags: tags)
       candidates = ids + [shared.fetch(:trace_id), conflict.fetch(:trace_id)]
 
       anonymous = client.retrieve_ranked(agent_id: agent, trace_ids: candidates, identity: nil)

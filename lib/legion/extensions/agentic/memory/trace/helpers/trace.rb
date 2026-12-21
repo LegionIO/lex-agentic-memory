@@ -1,8 +1,9 @@
 # frozen_string_literal: true
 
-require 'legion/extensions/agentic/memory/helpers/policy'
+require 'legion/extensions/agentic/memory/settings'
 require 'legion/logging'
-require 'json'
+require 'legion/json'
+require 'legion/extensions/agentic/memory/trace/storage_error'
 require 'securerandom'
 
 module Legion
@@ -78,7 +79,7 @@ module Legion
                   reinforcement_count:     imprint_active ? 1 : 0,
                   confidence:              confidence || (type == :firmware ? 1.0 : 0.5),
                   storage_tier:            :hot,
-                  partition_id:            partition_id || default_partition_id,
+                  partition_id:            partition_id || Legion::Extensions::Agentic::Memory.settings[:agent_id].to_s.dup,
                   encryption_key_id:       nil,
                   associated_traces:       [],
                   parent_trace_id:         nil,
@@ -112,10 +113,6 @@ module Legion
                 normalize_scalar(value, min: 0.0, max: 1.0)
               end
 
-              def default_partition_id(**)
-                Legion::Extensions::Agentic::Memory::Helpers::Policy.storage[:agent_id]
-              end
-
               def normalize_scalar(value, min:, max:, hash_keys: [])
                 case value
                 when Numeric
@@ -133,9 +130,9 @@ module Legion
                 stripped = value.strip
                 return 0.0 if stripped.empty?
 
-                Float(stripped).clamp(min, max)
-              rescue ArgumentError, TypeError => e
-                log.debug("[memory][trace] normalize_string_scalar fallback: #{e.message}")
+                number = Float(stripped, exception: false)
+                return number.clamp(min, max) if number
+
                 parsed = parse_structured_scalar(stripped)
                 return normalize_scalar(parsed, min: min, max: max, hash_keys: hash_keys) if parsed
 
@@ -156,9 +153,10 @@ module Legion
               def parse_structured_scalar(value)
                 return unless value.start_with?('{', '[')
 
-                ::JSON.parse(value)
-              rescue ::JSON::ParserError => e
-                log.debug("[memory][trace] parse_structured_scalar ignored: #{e.message}")
+                Legion::JSON.load(value)
+              rescue Legion::JSON::ParseError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_trace_scalar)
                 nil
               end
 

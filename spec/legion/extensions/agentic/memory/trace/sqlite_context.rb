@@ -9,9 +9,10 @@ RSpec.shared_context 'with local memory SQLite' do
   before do
     path = File.expand_path('../../../../../../lib/legion/extensions/agentic/memory/trace/local_migrations', __dir__)
     Sequel::TimestampMigrator.new(db, path).run
-    stub_const('Legion::Data::Local', Module.new)
     allow(Legion::Data::Local).to receive(:connected?).and_return(true)
     allow(Legion::Data::Local).to receive(:connection).and_return(db)
+    require 'legion/extensions/agentic/memory/trace/models/trace'
+    require 'legion/extensions/agentic/memory/trace/models/association'
     Legion::Extensions::Agentic::Memory::Trace.reset_store!
   end
 

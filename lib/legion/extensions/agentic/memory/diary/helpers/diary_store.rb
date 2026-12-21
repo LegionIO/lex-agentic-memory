@@ -1,6 +1,12 @@
 # frozen_string_literal: true
 
 require 'securerandom'
+require 'legion/data/local'
+require 'legion/data/helper'
+require 'legion/json'
+require 'legion/extensions/agentic/memory/settings'
+require 'legion/extensions/agentic/memory/trace/storage_error'
+require 'legion/extensions/agentic/memory/diary/helpers/constants'
 
 module Legion
   module Extensions
@@ -9,15 +15,17 @@ module Legion
         module Diary
           module Helpers
             class DiaryStore
-              include Legion::Logging::Helper if defined?(Legion::Logging::Helper)
+              include Legion::Data::Helper
 
-              def initialize(agent_id: nil)
-                @agent_id = agent_id || resolve_agent_id
+              def initialize(agent_id: nil, **)
+                agent_id = Legion::Extensions::Agentic::Memory.settings[:agent_id] if agent_id.nil?
+                Legion::Extensions::Agentic::Memory::Validation.identifier!(value: agent_id, name: :agent_id)
+                @agent_id = agent_id.to_s.dup.freeze
               end
 
               attr_reader :agent_id
 
-              def write(session_id:, content:, tags: [], metadata: {})
+              def write(session_id:, content:, tags: [], metadata: {}, **)
                 return nil unless db_ready?
 
                 entry_id = SecureRandom.uuid
@@ -26,100 +34,93 @@ module Legion
                   entry_id:   entry_id,
                   agent_id:   @agent_id,
                   session_id: session_id,
-                  content:    sanitize(content.to_s[0...Constants::MAX_CONTENT_SIZE]),
+                  content:    sanitize(content.to_s[0...Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::MAX_CONTENT_SIZE]),
                   tags:       tags.is_a?(Array) ? Legion::JSON.dump(tags) : '[]',
                   metadata:   metadata.is_a?(Hash) ? Legion::JSON.dump(metadata) : '{}',
                   created_at: now
                 }
-                db[Constants::TABLE_NAME].insert(row)
+                Legion::Data::Model::Local::Memory::DiaryEntry.on(database: local_data_connection).insert(row)
                 entry_id
-              rescue StandardError => e
-                log_warn("write failed: #{e.message}")
+              rescue IOError, Sequel::Error, SystemCallError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_diary_write)
                 nil
               end
 
-              def read(limit: Constants::DEFAULT_LIMIT, since: nil)
+              def read(limit: Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::DEFAULT_LIMIT, since: nil, **)
                 return [] unless db_ready?
 
-                effective_limit = [limit, Constants::MAX_LIMIT].min
-                ds = scoped_ds.order(Sequel.asc(:created_at)).limit(effective_limit)
+                effective_limit = [limit, Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::MAX_LIMIT].min
+                ds = Legion::Data::Model::Local::Memory::DiaryEntry.on(database: local_data_connection).where(agent_id: @agent_id)
+                ds = ds.order(Sequel.asc(:created_at)).limit(effective_limit)
                 ds = ds.where { created_at >= since } if since
                 ds.all.map { |row| deserialize(row) }
-              rescue StandardError => e
-                log_warn("read failed: #{e.message}")
+              rescue IOError, Sequel::Error, SystemCallError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_diary_read)
                 []
               end
 
-              def search(query:, limit: Constants::DEFAULT_LIMIT)
+              def search(query:, limit: Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::DEFAULT_LIMIT, **)
                 return [] unless db_ready?
                 return [] if query.nil? || query.strip.empty?
 
-                effective_limit = [limit, Constants::MAX_LIMIT].min
-                ds = scoped_ds
-                     .where(Sequel.like(:content, "%#{sanitize(query)}%"))
-                     .order(Sequel.desc(:created_at))
-                     .limit(effective_limit)
+                effective_limit = [limit, Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::MAX_LIMIT].min
+                ds = Legion::Data::Model::Local::Memory::DiaryEntry.on(database: local_data_connection).where(agent_id: @agent_id)
+                                                                   .where(Sequel.like(:content, "%#{sanitize(query)}%"))
+                                                                   .order(Sequel.desc(:created_at))
+                                                                   .limit(effective_limit)
                 ds.all.map { |row| deserialize(row) }
-              rescue StandardError => e
-                log_warn("search failed: #{e.message}")
+              rescue IOError, Sequel::Error, SystemCallError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_diary_search)
                 []
               end
 
-              def get(entry_id)
+              def get(entry_id, **)
                 return nil unless db_ready?
 
-                row = scoped_ds.where(entry_id: entry_id).first
+                row = Legion::Data::Model::Local::Memory::DiaryEntry.on(database: local_data_connection).where(agent_id: @agent_id, entry_id: entry_id).first
                 row ? deserialize(row) : nil
-              rescue StandardError => e
-                log_warn("get failed: #{e.message}")
+              rescue IOError, Sequel::Error, SystemCallError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_diary_get)
                 nil
               end
 
-              def delete(entry_id)
+              def delete(entry_id, **)
                 return false unless db_ready?
 
-                scoped_ds.where(entry_id: entry_id).delete
+                Legion::Data::Model::Local::Memory::DiaryEntry.on(database: local_data_connection).where(agent_id: @agent_id, entry_id: entry_id).delete
                 true
-              rescue StandardError => e
-                log_warn("delete failed: #{e.message}")
+              rescue IOError, Sequel::Error, SystemCallError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_diary_delete)
                 false
               end
 
-              def count
+              def count(**)
                 return 0 unless db_ready?
 
-                scoped_ds.count
-              rescue StandardError => e
-                log_warn("count failed: #{e.message}")
+                Legion::Data::Model::Local::Memory::DiaryEntry.on(database: local_data_connection).where(agent_id: @agent_id).count
+              rescue IOError, Sequel::Error, SystemCallError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_diary_count)
                 0
               end
 
-              def db_ready?
-                defined?(Legion::Data::Local) &&
-                  Legion::Data::Local.respond_to?(:connected?) &&
-                  Legion::Data::Local.connected? &&
-                  Legion::Data::Local.connection&.table_exists?(Constants::TABLE_NAME)
-              rescue StandardError => e
-                log_warn("db_ready?: #{e.message}")
+              def db_ready?(**)
+                return false unless local_data_connected? && local_data_connection&.table_exists?(:memory_diary_entries)
+
+                require 'legion/extensions/agentic/memory/diary/models/diary_entry'
+                true
+              rescue IOError, Sequel::Error, SystemCallError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_diary_readiness)
                 false
               end
 
               private
-
-              def db
-                Legion::Data::Local.connection
-              end
-
-              def scoped_ds
-                db[Constants::TABLE_NAME].where(agent_id: @agent_id)
-              end
-
-              def resolve_agent_id
-                Legion::Settings.dig(:agent, :id) || 'default'
-              rescue StandardError => e
-                log_warn("resolve_agent_id: #{e.message}")
-                'default'
-              end
 
               def deserialize(row)
                 {
@@ -138,8 +139,9 @@ module Legion
 
                 result = Legion::JSON.load(raw)
                 result.is_a?(Array) ? result : []
-              rescue StandardError => e
-                log_warn("parse_json_array: #{e.message}")
+              rescue Legion::JSON::ParseError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_diary_parse_json_array)
                 []
               end
 
@@ -148,8 +150,9 @@ module Legion
 
                 result = Legion::JSON.load(raw)
                 result.is_a?(Hash) ? result : {}
-              rescue StandardError => e
-                log_warn("parse_json_hash: #{e.message}")
+              rescue Legion::JSON::ParseError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_diary_parse_json_hash)
                 {}
               end
 
@@ -157,10 +160,6 @@ module Legion
                 return value unless value.is_a?(String)
 
                 value.delete("\x00")
-              end
-
-              def log_warn(message)
-                log.warn "[diary] #{message}"
               end
             end
           end

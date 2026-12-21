@@ -3,32 +3,18 @@
 require 'spec_helper'
 
 RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer do
-  # Capture originals before any example runs so we can restore after each
-  original_error = Legion::Logging.method(:error)
-  original_fatal = Legion::Logging.method(:fatal)
-
   before do
-    # Reset state between examples
-    described_class.instance_variable_set(:@active, nil)
-    described_class.instance_variable_set(:@recent, nil)
-    described_class.instance_variable_set(:@recent_mutex, nil)
-    described_class.instance_variable_set(:@runner, nil)
-    described_class.instance_variable_set(:@write_queue, nil)
-    old_worker = described_class.instance_variable_get(:@worker)
-    old_worker&.kill
+    stub_const('Legion::Logging::Hooks', Legion::Logging::Hooks.dup)
+    Legion::Logging::Hooks.clear_hooks!
+    described_class.instance_variable_set(:@hooks_registered, false)
+    described_class.instance_variable_set(:@active, false)
     described_class.instance_variable_set(:@worker, nil)
   end
 
   after do
-    # Restore logging singleton methods to prevent cross-test side effects
-    Legion::Logging.define_singleton_method(:error, &original_error)
-    Legion::Logging.define_singleton_method(:fatal, &original_fatal)
-    # Stop worker thread if still alive
-    worker = described_class.instance_variable_get(:@worker)
-    if worker&.alive?
-      described_class.instance_variable_get(:@write_queue)&.push(:stop)
-      worker.join(1)
-    end
+    described_class.shutdown if described_class.instance_variable_get(:@worker)
+    described_class.instance_variable_set(:@active, false)
+    described_class.instance_variable_set(:@hooks_registered, false)
   end
 
   describe '.setup' do
@@ -41,6 +27,20 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
       described_class.setup
       described_class.setup
       expect(described_class.active?).to be true
+    end
+
+    it 'uses native logging hooks without overriding the logger or duplicating callbacks across restarts' do
+      original = Legion::Logging.method(:error)
+      described_class.setup
+      described_class.shutdown
+      described_class.setup
+      expect(Legion::Logging.method(:error)).to eq(original)
+      expect(described_class).to receive(:record_trace).once.with('test', :error)
+      expect(described_class).to receive(:record_trace).once.with('fatal', :fatal)
+      Legion::Logging::Hooks.fire(:error, 'test', {})
+      Legion::Logging::Hooks.fire(:fatal, 'fatal', {})
+      described_class.shutdown
+      Legion::Logging::Hooks.fire(:error, 'inactive', {})
     end
 
     it 'starts a single background worker thread' do
@@ -108,7 +108,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     end
 
     it 'applies a changed debounce window to the next message' do
-      live = { debounce_window: 60 }
+      live = Legion::Extensions::Agentic::Memory.default_settings[:error_tracer]
       allow(Legion::Settings).to receive(:[]).and_call_original
       allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { error_tracer: live } })
       now = Time.utc(2026, 12, 19)
@@ -135,6 +135,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
 
     it 'does not propagate errors from store_trace' do
       allow(runner_double).to receive(:store_trace).and_raise(IOError, 'db down')
+      expect(described_class).to receive(:handle_exception).with(
+        an_instance_of(Legion::Extensions::Agentic::Memory::Trace::StorageError), level: :warn, operation: :memory_error_trace_write
+      )
       described_class.send(:record_trace, 'store failure', :error)
       write_queue.push(:stop)
 
@@ -148,7 +151,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
       write_queue.push(:stop)
       described_class.send(:drain_queue)
 
-      expect(store_dbl).to have_received(:flush).once
+      expect(runner_double).not_to have_received(:default_store)
       expect(runner_double).to have_received(:store_trace).with(
         hash_including(
           type:            :episodic,

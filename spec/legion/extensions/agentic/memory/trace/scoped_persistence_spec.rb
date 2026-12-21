@@ -30,7 +30,16 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client do
     expect(remember(scope.merge(agent_id: 'default'))).to include(success: false, reason: :invalid_scope)
     expect(remember(scope.merge(identity: '  '))).to include(success: false, reason: :invalid_scope)
     expect(client.erase_partner!(identity: nil)).to include(erased: false)
-    expect(db[:memory_traces].count).to eq(0)
+    expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).count).to eq(0)
+  end
+
+  it 'rejects malformed ownership tags on new and existing rows' do
+    malformed = ['owner:Person', { nested: 'owner:other' }]
+    expect(remember(scope, tags: malformed)).to include(stored: false, reason: :invalid_tags)
+    id = remember(scope).fetch(:trace_id)
+    Legion::Data::Model::Local::Memory::Trace.on(database: db).where(trace_id: id).update(domain_tags: Legion::JSON.dump(malformed))
+    expect(client.trace(**scope, trace_id: id)).to include(found: false)
+    expect(client.trace(agent_id: scope[:agent_id], trace_id: id)).to include(found: false)
   end
 
   it 'rejects placeholder, malformed and oversized agent and owner identifiers before storage' do
@@ -38,15 +47,17 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client do
       expect(remember(scope.merge(agent_id: invalid))).to include(stored: false, reason: :invalid_scope)
       expect(remember(scope.merge(identity: invalid), tags: ['owner:Person'])).to include(stored: false, reason: :invalid_scope)
     end
-    expect(db[:memory_traces].count).to eq(0)
+    expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).count).to eq(0)
   end
 
   it 'accepts a configured non-default agent only when no agent ID was supplied' do
     allow(Legion::Settings).to receive(:[]).and_call_original
-    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { agent_id: 'mind-a' } })
+    config = Legion::Extensions::Agentic::Memory.default_settings
+    config[:agent_id] = 'mind-a'
+    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: config })
     expect(remember(scope.except(:agent_id))).to include(stored: true, durable: true)
     expect(remember(scope.merge(agent_id: ''))).to include(stored: false)
-    expect(db[:memory_traces].select_map(:partition_id)).to eq(['mind-a'])
+    expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).select_map(:partition_id)).to eq(['mind-a'])
   end
 
   it 'refuses a shared fallback or a foreign injected store and never acknowledges an unavailable database' do
@@ -124,7 +135,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client do
     expect(client.retrieve_and_reinforce(**scope, trace_ids: [])[:count]).to eq(0)
     expect(client.retrieve_and_reinforce(**scope, trace_ids: ids)[:count]).to eq(1)
 
-    expect(db[:memory_traces].where(reinforcement_count: 1).select_map(:trace_id)).to eq([mine])
+    expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).where(reinforcement_count: 1).select_map(:trace_id)).to eq([mine])
     expect(client.trace(**scope, trace_id: theirs)).to include(found: false)
     expect(client.delete_trace(**scope, trace_id: theirs)).to include(deleted: false)
     expect(client.reinforce(**scope, trace_id: elsewhere)).to include(found: false)
@@ -154,8 +165,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client do
     mine = remember(scope)[:trace_id]
     theirs = remember(other_person)[:trace_id]
     conflict = remember(scope)[:trace_id]
-    db[:memory_traces].where(trace_id: conflict).update(domain_tags: Legion::JSON.dump(%w[owner:Person partner:person]))
-    db[:memory_traces].where(trace_id: mine).update(
+    Legion::Data::Model::Local::Memory::Trace.on(database: db).where(trace_id: conflict).update(domain_tags: Legion::JSON.dump(%w[owner:Person partner:person]))
+    Legion::Data::Model::Local::Memory::Trace.on(database: db).where(trace_id: mine).update(
       associated_traces: Legion::JSON.dump([theirs, conflict]), child_ids: Legion::JSON.dump([theirs]), parent_id: theirs
     )
 
@@ -164,7 +175,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client do
     expect(client.walk_associations(**scope, start_id: mine)).to include(count: 0)
     expect(client.hebbian_link(**scope, trace_id_a: mine, trace_id_b: theirs)).to include(linked: false)
     expect(client.erase_partner!(**scope)).to include(count: 1)
-    expect(db[:memory_traces].select_map(:trace_id)).to contain_exactly(conflict, theirs)
+    expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).select_map(:trace_id)).to contain_exactly(conflict, theirs)
   end
 
   it 'erases both kinds of exact owner tags once without touching a different mind, human, or public trace' do
@@ -176,8 +187,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client do
     expect(client.walk_associations(**scope, start_id: first)[:traces].first[:path]).to eq([first, second])
     expect(client.erase_partner!(**scope)).to include(erased: true, durable: true, count: 2)
     expect(client.erase_partner!(**scope)).to include(erased: true, count: 0)
-    expect(db[:memory_traces].select_map(:trace_id)).to match_array(others.map { |entry| entry[:trace_id] })
-    expect(db[:memory_associations].count).to eq(0)
+    expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).select_map(:trace_id)).to match_array(others.map { |entry| entry[:trace_id] })
+    expect(Legion::Data::Model::Local::Memory::Association.on(database: db).count).to eq(0)
   end
 
   it 'does not mistake a silently ignored insert or deletion for durable storage' do
@@ -193,16 +204,16 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client do
 
   it 'does not stop erasing at a retrieval limit or count a doubly tagged trace twice' do
     remember(scope, tags: %w[owner:Person partner:Person])
-    row = db[:memory_traces].first
+    row = Legion::Data::Model::Local::Memory::Trace.on(database: db).first
     fields = %i[trace_id partition_id trace_type content domain_tags created_at]
     10_000.times.each_slice(200) do |indices|
       data = indices.map { |index| ["scoped-#{index}", *row.values_at(*fields.drop(1))] }
-      db[:memory_traces].import(fields, data)
+      Legion::Data::Model::Local::Memory::Trace.on(database: db).import(fields, data)
     end
     remember(other_person)
 
     expect(client.erase_partner!(**scope)).to include(erased: true, durable: true, count: 10_001)
-    expect(db[:memory_traces].count).to eq(1)
+    expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).count).to eq(1)
     expect(client.retrieve_by_type(**other_person, type: :semantic)).to include(count: 1)
   end
 
@@ -236,7 +247,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client do
 
     expect(client.erase_partner!(**scope)).to include(success: false, erased: false, count: 0)
     expect(client.retrieve_associated(**scope, trace_id: first)).to include(count: 1)
-    expect(db[:memory_associations].count).to eq(2)
+    expect(Legion::Data::Model::Local::Memory::Association.on(database: db).count).to eq(2)
 
     db.run('DROP TRIGGER deny_delete')
     expect(client.erase_partner!(**scope)).to include(erased: true, count: 2)

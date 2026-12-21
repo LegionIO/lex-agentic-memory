@@ -31,7 +31,7 @@ module Legion
                   !text.include?("\0") && !text.strip.empty? && !%w[default anonymous unknown].include?(text.strip.downcase)
               end
 
-              def self.public_tags?(tags:, **)
+              def self.valid_tags?(tags:, **)
                 return true if tags.nil?
                 return false unless tags.is_a?(Array)
 
@@ -39,7 +39,11 @@ module Legion
                   next true if tag.is_a?(Symbol)
 
                   tag.is_a?(String) && tag.valid_encoding? && (tag.encoding == Encoding::UTF_8 || tag.ascii_only?)
-                end && !private_tags?(tags: tags)
+                end
+              end
+
+              def self.public_tags?(tags:, **)
+                valid_tags?(tags: tags) && !private_tags?(tags: tags)
               end
 
               def self.private_tags?(tags:, **)
@@ -47,6 +51,8 @@ module Legion
               end
 
               def permits?(tags:, **)
+                return false unless self.class.valid_tags?(tags: tags)
+
                 owners = Array(tags).map(&:to_s).grep(/\A(?:partner|owner):/i)
                 return owners.empty? if identity.nil?
 
@@ -56,8 +62,9 @@ module Legion
               # Apply all ownership checks before sorting, limiting, or loading content.
               # SQLite's LIKE is case insensitive; compare exact tag values instead.
               def rows(db:, **)
-                rows = db[:memory_traces].where(partition_id: agent_id)
+                rows = Legion::Data::Model::Local::Memory::Trace.on(database: db).where(partition_id: agent_id)
                 rows = rows.where(Sequel.lit("CASE WHEN json_valid(domain_tags) THEN json_type(domain_tags) = 'array' ELSE domain_tags IS NULL END"))
+                rows = rows.where(Sequel.lit("NOT EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE type != 'text')"))
                 rows = rows.where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value IN (?, ?))', *@owner_tags)) if identity
                 forbidden = "lower(substr(value, 1, 6)) = 'owner:' OR lower(substr(value, 1, 8)) = 'partner:'"
                 allowed = identity ? ' AND value NOT IN (?, ?)' : ''

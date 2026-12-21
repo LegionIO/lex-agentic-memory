@@ -52,15 +52,15 @@ module Legion
                   state = runtime ? runtime_state(agent_id: agent_id) : gather_state(agent_id)
                   return { success: false, reason: :local_store_unavailable } unless state
 
-                  signed = sign_data(::MessagePack.pack(serializable(state)), agent_id)
+                  bytes = sign_data(::MessagePack.pack(serializable(state)), agent_id)
                   dir = snapshot_dir(agent_id)
                   FileUtils.mkdir_p(dir, mode: 0o700)
                   filename = "#{'gaia-' if runtime}#{Time.now.utc.strftime('%Y%m%d%H%M%S%6N')}_#{SecureRandom.hex(4)}.snapshot"
                   path = File.join(dir, filename)
-                  File.open(path, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.binmode.write(signed) }
+                  File.open(path, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.binmode.write(bytes) }
 
                   prune_snapshots(agent_id: agent_id, runtime: runtime)
-                  { success: true, path: path, size: signed.bytesize }
+                  { success: true, path: path, size: bytes.bytesize }
                 rescue SystemCallError, IOError, Sequel::Error, Legion::JSON::ParseError => e
                   handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                    level: :warn, operation: :memory_snapshot_save)
@@ -112,7 +112,7 @@ module Legion
                   { success: true, snapshots: files }
                 end
 
-                def prune_snapshots(agent_id:, max_count: Legion::Extensions::Agentic::Memory::Helpers::Policy.lifecycle[:snapshot][:max_count],
+                def prune_snapshots(agent_id:, max_count: Legion::Extensions::Agentic::Memory.settings[:snapshot][:max_count],
                                     runtime: false, **)
                   unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: agent_id)
                     return { success: false, reason: :invalid_agent }
@@ -132,7 +132,8 @@ module Legion
                   @hook_lock.synchronize do
                     next unless @hooks.equal?(registration)
 
-                    config = Legion::Extensions::Agentic::Memory::Helpers::Policy.lifecycle
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
                     yield config
                   end
                 end
@@ -167,19 +168,11 @@ module Legion
                 def snapshots_enabled?(config:)
                   return false unless config[:snapshot][:enabled] == true
 
-                  if gaia_loaded?
-                    # GAIA 0.9.69 and settings-only hosts lack a scoped mind.
-                    # This feature gate can go when every supported host
-                    # supplies the GAIA 0.12.0 mind and learning policy.
-                    return false unless defined?(Legion::Gaia.mind) && defined?(Legion::Gaia.agent_id)
+                  # Standalone event hosts have no GAIA runtime. On older hosts
+                  # wait for the scoped mind and status contract from GAIA 0.12.
+                  return true unless gaia_loaded?
 
-                    policy = Legion::Gaia.settings
-                    return policy.is_a?(Hash) && policy[:enabled] == true &&
-                           policy[:learning].is_a?(Hash) && policy[:learning][:enabled] == true
-                  end
-
-                  policy = config[:gaia]
-                  policy.nil? || (policy[:enabled] != false && policy.dig(:learning, :enabled) != false)
+                  defined?(Legion::Gaia.mind) && defined?(Legion::Gaia.agent_id)
                 end
 
                 def snapshot_boot(event:, config:)
@@ -196,7 +189,7 @@ module Legion
                   # agent ID is configured for this event-only host.
                   return unless event
 
-                  id = event[:agent_id] || config.dig(:gaia, :agent_id) || config[:agent_id]
+                  id = event.fetch(:agent_id, config[:agent_id])
                   { agent_id: id.to_s.dup.freeze } if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: id)
                 end
 
@@ -226,8 +219,7 @@ module Legion
                 end
 
                 def snapshot_dir(agent_id)
-                  config = Legion::Extensions::Agentic::Memory::Helpers::Policy.lifecycle
-                  base = config[:snapshot][:directory]
+                  base = Legion::Extensions::Agentic::Memory.settings[:snapshot][:directory]
                   path = File.join(File.expand_path(base), Digest::SHA256.hexdigest(agent_id.to_s))
                   raise IOError, 'snapshot directory must not be a symbolic link' if File.symlink?(path)
 
@@ -350,7 +342,7 @@ module Legion
 
                 def private_trace?(trace:)
                   return true unless trace.is_a?(Hash)
-                  return true if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.private_tags?(tags: trace[:domain_tags])
+                  return true unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
 
                   private_fields?(value: trace, depth: 0)
                 end
@@ -372,7 +364,7 @@ module Legion
                 end
 
                 def distribute_state(state)
-                  restore_memory_traces(state[:memory_traces])
+                  return false unless restore_memory_traces(state[:memory_traces])
                   return false if restore_personality(state[:personality_state]) == false
 
                   restore_mood(state[:mood_state])
@@ -387,7 +379,10 @@ module Legion
                   if store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
                     store.restore_traces!(traces: traces)
                   else
-                    traces.each { |trace| store.write_trace(trace: trace) }
+                    return false unless traces.all? { |trace| store.write_trace(trace: trace) == trace[:trace_id] }
+
+                    store.flush
+                    true
                   end
                 end
 
@@ -434,24 +429,21 @@ module Legion
                   Legion::Extensions::Agentic::Self.restore_reflections(data: reflection_history)
                 end
 
+                # Some hosts add signing methods to Crypt. The gem itself does
+                # not expose this provider. Never accept a checksum in signed mode.
                 def sign_data(data, _agent_id)
-                  if defined?(Legion::Crypt) && Legion::Crypt.respond_to?(:ed25519_sign)
-                    signature = Legion::Crypt.ed25519_sign(data)
-                    data + signature
+                  if defined?(Legion::Crypt.ed25519_sign)
+                    data + Legion::Crypt.ed25519_sign(data)
                   else
-                    require 'digest'
-                    hash = Digest::SHA512.digest(data)
-                    data + hash[0, 64]
+                    data + Digest::SHA512.digest(data)
                   end
                 end
 
                 def verify_data(data, signature, _agent_id)
-                  if defined?(Legion::Crypt) && Legion::Crypt.respond_to?(:ed25519_verify)
+                  if defined?(Legion::Crypt.ed25519_verify)
                     Legion::Crypt.ed25519_verify(data, signature)
                   else
-                    require 'digest'
-                    expected = Digest::SHA512.digest(data)[0, 64]
-                    signature == expected
+                    signature == Digest::SHA512.digest(data)
                   end
                 end
               end

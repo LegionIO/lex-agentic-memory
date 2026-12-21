@@ -64,9 +64,9 @@ gem 'lex-agentic-memory'
 ## Private work storage
 
 `Legion::Extensions::Agentic::Memory::WorkRepository` is an in-process mixin for
-the trusted local store. It reads the existing `gaia_minds` table. The store
-supplies its SQLite connection, scoped agent key, immediate write transaction
-and snapshot validation. No job arguments, private content or claims are sent
+the trusted local store. GAIA supplies the `Legion::Data::Model::Local::Gaia::Mind`
+class, SQLite connection, scoped agent key, immediate write transaction and
+snapshot validation. No job arguments, private content or claims are sent
 to a broker.
 
 Each `prepare_next` or `reserve_work(now:)` call handles at most one healthy
@@ -175,10 +175,15 @@ that acknowledgment.
 
 ### Store clients
 
+The local trace and diary stores use named models bound to the current
+SQLite connection. Shared SQL uses `Legion::Data::Model::Memory::Trace`
+and `Legion::Data::Model::Memory::Association`. Install `legion-data` 1.11.12
+or later and `legion-cache` 1.3.19 or later.
+
 The local, cache and SQL backends accept `write_trace(trace:)`, `trace(trace_id:)`,
 `delete_trace(trace_id:)`, `traces_by_domain(domain_tag:)`, `traces_by_type(type:)`,
 `record_coactivation!(trace_id_a:, trace_id_b:)` and `associated_traces(trace_id:)`.
-Older applications can continue using the existing positional store methods.
+Use `client.store` to access the injected or current default backend. Older applications can continue using the existing positional store methods.
 Use the trace client above for authenticated partner operations.
 
 ## Settings
@@ -190,19 +195,43 @@ options both default to `true` within that section. A disabled learning policy
 prevents automatic snapshots. Private sessions and owner-tagged traces are
 excluded. A restart restores public traces only into an empty public partition.
 
-Memory reads `extensions.agentic.memory` through `legion-settings` 1.4.5 or
-later. Both standalone clients and hosted extensions use the same defaults.
-Memory imports legacy values for missing keys before the host fills its
-defaults. Explicit nested settings win, including `false` and a null tenant.
+Memory registers `default_settings` once with `legion-settings` for direct
+clients, including clients loaded before extension discovery. The hosted
+extension uses the same namespace. Explicit values including `false`, zero
+where valid, and a null tenant survive the defaults merge.
 
-| Nested key | Legacy source | Default |
+**Before upgrading**, move existing values to the nested keys below.
+Top-level agent, data, memory, snapshot and GAIA settings no longer supply
+Memory defaults. A configured agent ID must identify the same partition as
+before. Confirm the tenant ID before using shared SQL.
+
+| Key under `extensions.agentic.memory` | Default | Usage |
 | --- | --- | --- |
-| `agent_id` | `agent.id` | `default`, public storage only |
-| `tenant_id` | `data.tenant_id` | null |
-| `trace_store` | `memory.trace_store` | `local`, or select `shared` |
-| `pre_compact.enabled` | `memory.pre_compact.enabled` | true |
-| `snapshot` | Top-level `snapshot` directory and switches | See above |
-| `gaia` | Top-level `gaia.agent_id`, `gaia.enabled`, `gaia.learning.enabled` | Optional for event-only hosts |
+| `agent_id` | `default` | Set a stable non-default ID for private operations or pass one explicitly. |
+| `tenant_id` | null | Select the tenant in shared SQL. |
+| `trace_store` | `local` | Use `shared` to prefer shared storage for public traces. |
+| `pre_compact.enabled` | true | Save extracted session summaries before compaction. |
+| `snapshot.enabled` | false | Enable lifecycle snapshots for public traces. |
+
+```json
+{
+  "extensions": {
+    "agentic": {
+      "memory": {
+        "agent_id": "agent-a",
+        "tenant_id": "tenant-a",
+        "trace_store": "local",
+        "snapshot": { "enabled": false }
+      }
+    }
+  }
+}
+```
+
+Local SQLite partitions, cache keys and snapshot directories use the agent
+ID. Use separate agent IDs and storage for different tenants. The local store
+uses the existing schema. The running GAIA agent reports learning readiness
+and controls automatic snapshot eligibility.
 
 Changing the configured agent, tenant or backend selects a fresh default
 store on the next use. Pass a store explicitly to keep a client bound to that
@@ -289,9 +318,9 @@ never increases strength.
 Configure `extensions.agentic.memory.quota` with positive integer
 `max_traces` and `max_bytes` values and an `eviction` policy. Defaults are
 10,000 traces, 52,428,800 bytes and `lru`. The byte limit applies to stores that
-report their total size. The quota actor uses a 300-second interval. `Trace::Quota.new(max_traces:, eviction:)` supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible trace types in the selected store. Firmware is protected. Missing confidence sorts as zero, missing reinforcement time as the epoch, and ties sort by trace ID. Local and cache stores stay partition-scoped. SQL stores stay tenant- and agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
+report their total size. The quota actor uses a 300-second interval. `Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces:, eviction:)` supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible trace types in the selected store. Firmware is protected. Missing confidence sorts as zero, missing reinforcement time as the epoch, and ties sort by trace ID. Local and cache stores stay partition-scoped. SQL stores stay tenant- and agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
 
-`Runners::Consolidation#enforce_quota` flushes deletions and association changes before returning. Direct `Quota#enforce!(store)` callers must flush local/cache stores themselves. The SQL store is write-through. Byte quotas apply only to stores exposing `total_bytes`.
+`Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation#enforce_quota` flushes deletions and association changes before returning. Direct `Quota#enforce!(store)` callers must flush local/cache stores themselves. The SQL store is write-through. Byte quotas apply only to stores exposing `total_bytes`.
 
 ## Cache upgrade and rollback
 
@@ -310,9 +339,14 @@ or automatic migration is provided.
 
 ## Development
 
+Pull request checks pin the matching Data revision. Until Data 1.11.12 is
+published, put that source checkout at `.ci-dependencies/legion-data`
+before installing the bundle.
+
 ```bash
 bundle install
-bundle exec rspec
+mkdir -p tmp
+bundle exec rspec --format json --out tmp/rspec_results.json --format progress --out tmp/rspec_progress.txt
 bundle exec rubocop
 ```
 

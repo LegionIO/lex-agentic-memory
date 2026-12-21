@@ -36,7 +36,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
   private :token, :observe, :review, :recall, :round_trip
 
   describe 'live learning policy' do
-    let(:settings) { {} }
+    let(:settings) { Legion::Extensions::Agentic::Memory.default_settings }
 
     before do
       allow(Legion::Settings).to receive(:[]).and_call_original
@@ -46,7 +46,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
     it 'keeps a reviewed approach readable under stricter thresholds and honors direct withdrawal' do
       original = round_trip(observe(nil, claim.merge(approach: 'comparison')))
       expect(review(original)[:facts]).to contain_exactly(include(approach: 'comparison'))
-      settings[:partner_knowledge] = { direct_threshold: 0.95 }
+      settings[:partner_knowledge][:direct_threshold] = 0.95
       expect(described_class.valid?(state: original, scope: scope)).to be(true)
       expect(review(original)[:facts]).to be_empty
       expect(review(original)[:hypotheses]).to contain_exactly(include(reason: 'needs_confirmation'))
@@ -61,9 +61,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       inference = claim.merge(source: 'inferred', confidence: 0.82)
       twice = observe(observe(nil, inference), inference, event: 2, chat: other)
       expect(review(twice)[:facts].size).to eq(1)
-      settings[:partner_knowledge] = { support_threshold: 0.83 }
+      settings[:partner_knowledge][:support_threshold] = 0.83
       expect(review(twice)[:facts]).to be_empty
-      settings[:partner_knowledge] = { support_threshold: 0.8, support_count: 3 }
+      settings[:partner_knowledge].merge!(support_threshold: 0.8, support_count: 3)
       expect(review(twice)[:facts]).to be_empty
       repeated = observe(twice, inference, event: 3, chat: other)
       expect(review(repeated)[:facts]).to be_empty
@@ -78,7 +78,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       expect(original[:episodes].size).to eq(6)
       expect(original[:entries].size).to eq(3)
 
-      settings[:partner_knowledge] = { max_entries: 2, max_evidence: 2, max_episodes: 1, inference_window: 1 }
+      settings[:partner_knowledge].merge!(max_entries: 2, max_evidence: 2, max_episodes: 1, inference_window: 1)
       expect(described_class.valid?(state: original, scope: scope)).to be(true)
       expect(review(original)[:facts].size).to eq(2)
       expect(observe(original, claim, event: 3)).to eq(original)
@@ -99,7 +99,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       first = described_class.hypotheses(**input, turn: topic).first
       expect(first.fetch(:relevance)).to eq(0.95)
       expect(described_class.hypotheses(**input, turn: cues).first.fetch(:relevance)).to eq(0.8)
-      settings[:partner_knowledge] = { topic_relevance: 0.7, cue_relevance: 0.4 }
+      settings[:partner_knowledge].merge!(topic_relevance: 0.7, cue_relevance: 0.4)
       expect(described_class.hypotheses(**input, turn: topic)).to contain_exactly(include(id: first[:id], relevance: 0.7))
       expect(described_class.hypotheses(**input, turn: cues)).to contain_exactly(include(id: first[:id], relevance: 0.4))
       expect(described_class.hypotheses(**input, turn: { relevant_ids: [first[:id]] })).to contain_exactly(include(relevance: 1.0))
@@ -112,7 +112,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       items = [claim, claim.merge(topic: 'batch'), claim.merge(topic: 'third', source: 'inferred'),
                claim.merge(topic: 'fourth', source: 'inferred')]
       input = { state: observe(nil, *items), scope: scope, conversation: conversation, turn: { cues: claim[:cues] } }
-      settings[:partner_knowledge] = { recall_limit: 1, hypothesis_limit: 2, recent_limit: 3 }
+      settings[:partner_knowledge].merge!(recall_limit: 1, hypothesis_limit: 2, recent_limit: 3)
       expect(described_class.recall(**input).size).to eq(1)
       expect(described_class.recall(**input, limit: 2).size).to eq(2)
       expect(described_class.hypotheses(**input).size).to eq(2)

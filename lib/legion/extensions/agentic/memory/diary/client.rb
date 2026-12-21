@@ -10,10 +10,10 @@ module Legion
       module Memory
         module Diary
           class Client
-            include Runners::Diary
+            include Legion::Extensions::Agentic::Memory::Diary::Runners::Diary
 
-            def initialize(agent_id: nil, store: nil)
-              @diary_store = store || Helpers::DiaryStore.new(agent_id: agent_id)
+            def initialize(agent_id: nil, store: nil, **)
+              @diary_store = store || Legion::Extensions::Agentic::Memory::Diary::Helpers::DiaryStore.new(agent_id: agent_id)
             end
 
             private

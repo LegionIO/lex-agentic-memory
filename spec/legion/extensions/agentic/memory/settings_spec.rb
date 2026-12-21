@@ -1,15 +1,15 @@
 # frozen_string_literal: true
 
-require 'legion/extensions/agentic/memory/helpers/policy'
+require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/trace'
 require 'legion/extensions/agentic/memory/trace/actors/decay'
 
-RSpec.describe Legion::Extensions::Agentic::Memory::Helpers::Policy do
+RSpec.describe Legion::Extensions::Agentic::Memory::Validation do
   let(:memory) { Legion::Extensions::Agentic::Memory }
   let(:traces) { Legion::Extensions::Agentic::Memory::Trace }
   let(:trace_helper) { Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace }
   let(:decay) { Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay }
-  let(:settings) { {} }
+  let(:settings) { memory.default_settings }
   let(:extensions) { { agentic: { memory: settings } } }
 
   before do
@@ -20,53 +20,45 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Helpers::Policy do
 
   after { traces.reset_store! }
 
-  it 'returns the same defaults before and after extension initialization without changing native settings' do
-    expect(described_class.settings).to equal(memory.settings)
-    expect(described_class.settings).to equal(settings)
-    expect(described_class.trace).to include(coactivation_threshold: 3, tick_interval: 60, max_associations: 20)
-    expect(described_class.work_repository).to eq(max_pending_scan: 8)
-    expect(described_class.trace_query).to eq(type_limit: 100, domain_limit: 100, sql_domain_limit: 50, association_limit: 20,
-                                              reinforcement_limit: 10, max_hops: 12, min_strength: 0.1)
-    initial = described_class.values
-    expect(settings).to be_empty
-    settings.merge!(memory.default_settings)
-    expect(described_class.values).to eq(initial)
+  it 'registers the same defaults for standalone clients and hosted extension initialization' do
+    expect(memory.settings).to equal(settings)
+    expect(settings[:trace]).to include(coactivation_threshold: 3, tick_interval: 60, max_associations: 20)
+    expect(settings[:work_repository]).to eq(max_pending_scan: 8)
+    expect(settings[:trace_query]).to eq(type_limit: 100, domain_limit: 100, sql_domain_limit: 50, association_limit: 20,
+                                         reinforcement_limit: 10, max_hops: 12, min_strength: 0.1)
+    initial = memory.default_settings
     expect(settings[:trace]).not_to be_frozen
     settings[:trace][:tick_interval] = 120
-    expect(described_class.trace[:tick_interval]).to eq(120)
+    expect(memory.settings[:trace][:tick_interval]).to eq(120)
     expect(initial[:trace][:tick_interval]).to eq(60)
   end
 
-  context 'with a legacy configuration' do
-    before do
-      allow(Legion::Settings).to receive(:[]).with(:agent).and_return(id: 'old-agent')
-      allow(Legion::Settings).to receive(:[]).with(:data).and_return(tenant_id: 'old-tenant', connection: 'excluded')
-      allow(Legion::Settings).to receive(:[]).with(:memory).and_return(trace_store: 'shared', pre_compact: { enabled: false })
-      allow(Legion::Settings).to receive(:[]).with(:snapshot).and_return(enabled: true, directory: '/old', auto_restore_on_boot: false)
-      allow(Legion::Settings).to receive(:[]).with(:gaia).and_return(enabled: true, learning: { enabled: false }, unrelated: 'ignored')
-    end
+  it 'preserves nested false, zero and nil settings alongside sibling defaults across loader replay' do
+    loader = Legion::Settings::Loader.new
+    loader.settings[:extensions] = { agentic: { memory: { agent_id: 'current', tenant_id: nil, snapshot: { enabled: false, directory: '/current' },
+                                                       trace_query: { min_strength: 0 } }, sibling: { active: true } } }
+    allow(Legion::Settings).to receive(:get).and_return(loader)
+    load 'legion/extensions/agentic/memory/settings.rb'
+    reloaded = Legion::Settings::Loader.new
+    reloaded.load_module_settings(loader.merged_modules)
+    expect(reloaded.settings[:extensions][:agentic][:memory]).to eq(memory.default_settings)
+    expect(loader.settings[:extensions][:agentic][:sibling]).to eq(active: true)
+    current = loader.settings[:extensions][:agentic][:memory]
+    expect(current).to include(agent_id: 'current', tenant_id: nil, trace_store: :local)
+    expect(current[:snapshot]).to include(enabled: false, directory: '/current', auto_restore_on_boot: true)
+    expect(current[:trace_query]).to include(min_strength: 0, max_hops: 12)
+  end
 
-    it 'imports only documented defaults and uses them throughout standalone storage' do
-      expect(described_class.storage).to eq(agent_id: 'old-agent', tenant_id: 'old-tenant', trace_store: :shared)
-      expect(described_class.lifecycle).to include(pre_compact: { enabled: false }, gaia: { enabled: true, learning: { enabled: false } })
-      expect(described_class.lifecycle[:snapshot]).to include(enabled: true, directory: '/old', auto_restore_on_boot: false)
-      expect(trace_helper.default_partition_id).to eq('old-agent')
-      expect(traces.local_scope(agent_id: nil, identity: 'person').agent_id).to eq('old-agent')
-      expect(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new.partition_id).to eq('old-agent')
-      expect(settings).to be_empty
+  it 'ignores old top-level settings even for direct standalone clients' do
+    %i[agent memory snapshot gaia].each do |key|
+      expect(Legion::Settings).not_to receive(:[]).with(key)
     end
-
-    it 'keeps explicit canonical values including false and nil and merges partial nested keys' do
-      settings.merge!(agent_id: 'current', tenant_id: nil, trace_store: :local, pre_compact: { enabled: true },
-                      snapshot: { enabled: false, directory: '/current' }.freeze)
-      expect(described_class.storage).to eq(agent_id: 'current', tenant_id: nil, trace_store: :local)
-      expect(described_class.lifecycle).to include(pre_compact: { enabled: true })
-      expect(described_class.lifecycle[:snapshot]).to include(enabled: false, directory: '/current', auto_restore_on_boot: false)
-      expect(trace_helper.new_trace(type: :semantic, content_payload: {})[:partition_id]).to eq('current')
-      expect(traces.local_scope(agent_id: nil, identity: 'person').agent_id).to eq('current')
-      expect(traces.local_scope(agent_id: 'explicit', identity: 'person').agent_id).to eq('explicit')
-      expect(settings[:snapshot]).to eq(enabled: false, directory: '/current')
-    end
+    expect(memory.default_settings).to include(agent_id: 'default', tenant_id: nil, trace_store: :local)
+    settings[:agent_id] = 'current'
+    expect(trace_helper.new_trace(type: :semantic, content_payload: {})[:partition_id]).to eq('current')
+    expect(traces.local_scope(agent_id: nil, identity: 'person').agent_id).to eq('current')
+    expect(traces.local_scope(agent_id: 'explicit', identity: 'person').agent_id).to eq('explicit')
+    expect(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new.partition_id).to eq('current')
   end
 
   it 'rebinds unscoped clients when the active partition changes, leaving explicitly supplied stores alone' do
@@ -82,13 +74,23 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Helpers::Policy do
     expect(client.trace(trace_id: id)).to eq(found: false)
     expect(pinned.trace(trace_id: id)).to include(found: true)
     expect(first.partition_id).to eq('first')
+    expect(pinned.store).to equal(first)
+    expect(client.store).to equal(traces.shared_store)
     expect(traces.shared_store.partition_id).to eq('second')
-    expect(trace_helper.default_partition_id).to eq('second')
+    expect(trace_helper.new_trace(type: :semantic, content_payload: {})[:partition_id]).to eq('second')
+  end
+
+  it 'uses the owning extension settings on a nested runner without reading a trace subextension' do
+    settings[:trace_query][:domain_limit] = 1
+    runner = Legion::Extensions::Agentic::Memory::Trace::Runners::Traces
+    2.times { runner.store_trace(type: :semantic, domain_tags: ['one'], content_payload: 'example') }
+    expect(runner.retrieve_by_domain(domain_tag: 'one')).to include(count: 1)
+    expect(settings[:trace]).not_to have_key(:trace_query)
   end
 
   it 'keeps the actor and cumulative decay on the same interval' do
     actor = Legion::Extensions::Agentic::Memory::Trace::Actor::Decay.new
-    settings[:trace] = { tick_interval: 30, emotional_weight: 0.0 }
+    settings[:trace].merge!(tick_interval: 30, emotional_weight: 0.0)
     expect(actor.time).to eq(30)
     client = Legion::Extensions::Agentic::Memory::Trace::Client.new
     started = Time.utc(2026, 1, 10)
@@ -102,8 +104,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Helpers::Policy do
   end
 
   it 'uses trace settings for scoring, reinforcement, pruning and tier boundaries' do
-    settings[:trace] = { hot_tier_window: 4, warm_tier_window: 8, retrieval_recency_half: 5, association_bonus: 0.2,
-                         prune_threshold: 0.1, reinforcement_amount: 0.05, imprint_multiplier: 2 }
+    settings[:trace].merge!(hot_tier_window: 4, warm_tier_window: 8, retrieval_recency_half: 5, association_bonus: 0.2,
+                            prune_threshold: 0.1, reinforcement_amount: 0.05, imprint_multiplier: 2)
     now = Time.utc(2026, 1, 10)
     trace = trace_helper.new_trace(type: :semantic, content_payload: {}).merge(last_reinforced: now - 5)
     expect(decay.compute_storage_tier(trace: trace, now: now)).to eq(:warm)
@@ -118,8 +120,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Helpers::Policy do
    Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore].each do |backend|
     it "applies live query defaults to #{backend.name} and its positional readers" do
       allow(Legion::Cache).to receive(:get).and_return(nil)
-      settings[:trace] = { coactivation_threshold: 1 }
-      settings[:trace_query] = { type_limit: 1, domain_limit: 2, association_limit: 1, max_hops: 1, min_strength: 0.6 }
+      settings[:trace][:coactivation_threshold] = 1
+      settings[:trace_query].merge!(type_limit: 1, domain_limit: 2, association_limit: 1, max_hops: 1, min_strength: 0.6)
       store = backend.new
       ids = strengths.map do |strength|
         trace = trace_helper.new_trace(type: :semantic, content_payload: {}, domain_tags: ['work'])
@@ -144,13 +146,10 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Helpers::Policy do
     end
   end
 
-  it 'rejects a malformed root and non-boolean legacy learning flags' do
-    allow(Legion::Settings).to receive(:[]).with(:gaia).and_return(learning: { enabled: 'false' })
-    expect { described_class.lifecycle }.to raise_error(ArgumentError, /gaia/)
-    settings[:gaia] = { learning: { enabled: false } }
-    expect(described_class.lifecycle[:gaia]).to eq(learning: { enabled: false })
+  it 'rejects a malformed root and invalid lifecycle switches' do
+    expect { described_class.lifecycle!(snapshot: settings[:snapshot], pre_compact: { enabled: 'false' }) }.to raise_error(ArgumentError, /pre_compact/)
     extensions[:agentic][:memory] = 'wrong'
-    expect { described_class.values }.to raise_error(ArgumentError, /memory settings/)
+    expect { traces.shared_store }.to raise_error(ArgumentError, /memory settings/)
   end
 
   it 'rejects malformed or out-of-contract settings before using them' do
@@ -171,17 +170,17 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Helpers::Policy do
     }
     invalid.each do |name, options|
       options.each do |input|
-        settings.replace(name => input)
-        expect { described_class.public_send(name) }.to raise_error(ArgumentError, /memory\.#{name}/)
+        values = input && memory.default_settings[name].merge(input)
+        expect { described_class.public_send("#{name}!", name => values) }.to raise_error(ArgumentError, /memory\.#{name}/)
       end
     end
     [{ agent_id: '' }, { tenant_id: [] }, { trace_store: 'other' }].each do |input|
-      settings.replace(input)
-      expect { described_class.storage }.to raise_error(ArgumentError, /memory/)
+      settings.replace(memory.default_settings.merge(input))
+      expect { traces.shared_store }.to raise_error(ArgumentError, /memory/)
     end
     [{ enabled: 'false' }, { directory: '' }, { max_count: 0 }].each do |input|
-      settings.replace(snapshot: input)
-      expect { described_class.lifecycle }.to raise_error(ArgumentError, /memory/)
+      settings[:snapshot] = memory.default_settings[:snapshot].merge(input)
+      expect { described_class.lifecycle!(snapshot: settings[:snapshot], pre_compact: settings[:pre_compact]) }.to raise_error(ArgumentError, /memory/)
     end
   end
 end

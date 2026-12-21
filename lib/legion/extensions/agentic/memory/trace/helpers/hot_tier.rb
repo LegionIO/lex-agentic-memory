@@ -1,6 +1,10 @@
 # frozen_string_literal: true
 
-require 'legion/extensions/agentic/memory/helpers/policy'
+require 'legion/cache'
+require 'legion/json'
+require 'legion/extensions/agentic/memory/settings'
+require 'legion/extensions/agentic/memory/trace/storage_error'
+require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
 
 module Legion
   module Extensions
@@ -9,56 +13,58 @@ module Legion
         module Trace
           module Helpers
             module HotTier
-              def self.log
-                Legion::Logging
-              end
+              extend Legion::Cache::Helper
 
               module_function
 
               # Cache a trace in the Redis hot tier.
-              def cache_trace(trace, tenant_id: nil, agent_id: nil)
+              def cache_trace(trace, tenant_id: nil, agent_id: nil, **)
                 return unless available?
+                return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
 
-                ttl = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace[:hot_ttl]
+                ttl = Legion::Extensions::Agentic::Memory.settings[:trace][:hot_ttl]
                 scope = cache_scope_id(trace, tenant_id: tenant_id, agent_id: agent_id)
                 key = trace_key(scope, trace[:trace_id])
                 data = serialize_trace(trace)
-                Legion::Cache::RedisHash.hset(key, data)
-                Legion::Cache::RedisHash.expire(key, ttl)
+                return unless cache_hset(key, data)
+
+                unless cache_expire(key, ttl)
+                  cache_delete(key)
+                  return
+                end
 
                 index_key = "legion:tier:hot:#{scope}"
-                Legion::Cache::RedisHash.zadd(index_key, Time.now.to_f, trace[:trace_id])
+                cache_zadd(index_key, Time.now.to_f, trace[:trace_id])
               end
 
               # Fetch a trace from the hot tier. Returns a deserialized trace hash or nil on miss.
-              def fetch_trace(trace_id, tenant_id: nil, agent_id: nil)
+              def fetch_trace(trace_id, tenant_id: nil, agent_id: nil, **)
                 return nil unless available?
 
                 key = trace_key(scope_id(tenant_id: tenant_id, agent_id: agent_id), trace_id)
-                data = Legion::Cache::RedisHash.hgetall(key)
+                data = cache_hgetall(key)
                 return nil if data.nil? || data.empty?
 
                 deserialize_trace(data)
               end
 
               # Evict a trace from the hot tier and remove it from the sorted-set index.
-              def evict_trace(trace_id, tenant_id: nil, agent_id: nil)
+              def evict_trace(trace_id, tenant_id: nil, agent_id: nil, **)
                 return unless available?
 
                 scope = scope_id(tenant_id: tenant_id, agent_id: agent_id)
                 key = trace_key(scope, trace_id)
-                Legion::Cache.delete(key)
+                cache_delete(key)
 
                 index_key = "legion:tier:hot:#{scope}"
-                Legion::Cache::RedisHash.zrem(index_key, trace_id)
+                cache_zrem(index_key, trace_id)
               end
 
-              # Returns true when the RedisHash module is loaded and Redis is reachable.
-              def available?
-                defined?(Legion::Cache::RedisHash) &&
-                  Legion::Cache::RedisHash.redis_available?
-              rescue StandardError => e
-                log.error "[trace_persistence] hot_tier available?: #{e.message}"
+              def available?(**)
+                cache_redis?
+              rescue IOError, SystemCallError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_hot_tier_readiness)
                 false
               end
 
@@ -67,7 +73,7 @@ module Legion
                 "legion:trace:#{scope_id}:#{trace_id}"
               end
 
-              def scope_id(tenant_id: nil, agent_id: nil)
+              def scope_id(tenant_id: nil, agent_id: nil, **)
                 return tenant_id if tenant_id && agent_id.nil?
                 return agent_id if agent_id && tenant_id.nil?
 
@@ -150,8 +156,9 @@ module Legion
 
                 parsed = Legion::JSON.load(raw)
                 parsed.is_a?(Array) ? parsed : []
-              rescue StandardError => e
-                log.warn "[trace_persistence] parse_json_array: #{e.message}"
+              rescue Legion::JSON::ParseError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_hot_tier_array)
                 []
               end
 
@@ -165,8 +172,9 @@ module Legion
 
                 parsed = Legion::JSON.load(stripped)
                 parsed.is_a?(Hash) || parsed.is_a?(Array) ? parsed : raw
-              rescue StandardError => e
-                log.warn "[trace_persistence] parse_json_or_string: #{e.message}"
+              rescue Legion::JSON::ParseError => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_hot_tier_content)
                 raw
               end
 

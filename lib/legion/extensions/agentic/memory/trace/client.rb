@@ -15,17 +15,12 @@ module Legion
             include Legion::Extensions::Agentic::Memory::Trace::Runners::Traces
             include Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation
 
-            attr_reader :store
-
             def initialize(store: nil, **)
-              @client_store = store
-              @default_store = store if store
+              @default_store = store
             end
 
-            private
-
-            def default_store
-              @default_store || Legion::Extensions::Agentic::Memory::Trace.shared_store
+            def store(**)
+              default_store
             end
           end
         end

@@ -8,10 +8,9 @@ require 'legion/extensions/agentic/memory/trace/sqlite_context'
 RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'GAIA snapshot hooks' do
   let(:listeners) { {} }
   let(:events) { Module.new }
-  let(:config) { { auto_save_on_shutdown: true, auto_restore_on_boot: true, enabled: true } }
+  let(:config) { Legion::Extensions::Agentic::Memory.default_settings[:snapshot].merge(enabled: true) }
   let(:agent_id) { nil }
-  let(:memory_settings) { { agent_id: agent_id, snapshot: config } }
-  let(:gaia_settings) { { enabled: true, learning: { enabled: true } } }
+  let(:memory_settings) { Legion::Extensions::Agentic::Memory.default_settings.merge(agent_id: agent_id, snapshot: config) }
 
   before do
     stub_const('Legion::Events', events)
@@ -29,7 +28,6 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
   def install_runtime(status)
     runtime = Module.new
     stub_const('Legion::Gaia', runtime)
-    allow(runtime).to receive(:settings) { gaia_settings }
     allow(runtime).to receive(:started?) { status[:started] }
     allow(runtime).to receive(:router_mode?) { status[:mode] == :router }
     allow(runtime).to receive(:shutting_down?) { status[:shutting_down] }
@@ -46,7 +44,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
 
   it 'does not treat the optional settings namespace alone as a running agent' do
     stub_const('Legion::Gaia', Module.new)
-    allow(Legion::Gaia).to receive(:settings).and_return(gaia_settings)
+    allow(Legion::Gaia).to receive(:settings).and_return(enabled: true, learning: { enabled: true })
     expect(described_class).not_to receive(:restore_snapshot)
     expect(described_class).not_to receive(:save_snapshot)
 
@@ -120,7 +118,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
         emit('service.shutting_down')
         runtime_status.replace(current)
       end
-      gaia_settings[:enabled] = false
+      runtime_status[:learning_ready] = false
       described_class.register_hooks(events: events)
       emit('gaia.started', agent_id: 'running')
       emit('service.shutting_down')
@@ -129,7 +127,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
     end
 
     it 'fails closed when an optional host omits the learning policy' do
-      gaia_settings.delete(:learning)
+      runtime_status.delete(:learning_ready)
       described_class.register_hooks(events: events)
       emit('gaia.started', agent_id: 'running')
       emit('service.shutting_down')
@@ -140,7 +138,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
     it 'reads a live change to the host learning policy before saving' do
       described_class.register_hooks(events: events)
       expect(described_class).to have_received(:restore_snapshot).once
-      gaia_settings[:learning][:enabled] = false
+      runtime_status[:learning_ready] = false
       emit('service.shutting_down')
       expect(described_class).not_to have_received(:save_snapshot)
     end
@@ -161,15 +159,15 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
       allow(described_class).to receive(:save_snapshot)
     end
 
-    it 'honors the optional event-only GAIA policy without loading the runtime' do
-      memory_settings[:gaia] = { agent_id: 'event-agent', learning: { enabled: false } }
-      emit('gaia.started')
+    it 'uses the memory snapshot switch without relying on another copy of host settings' do
+      config[:enabled] = false
+      emit('gaia.started', agent_id: 'event-agent')
       emit('service.shutting_down')
       expect(described_class).not_to have_received(:restore_snapshot)
       expect(described_class).not_to have_received(:save_snapshot)
 
-      memory_settings[:gaia][:learning][:enabled] = true
-      emit('gaia.started')
+      config[:enabled] = true
+      emit('gaia.started', agent_id: 'event-agent')
       expect(described_class).to have_received(:restore_snapshot).with(agent_id: 'event-agent', runtime: true)
     end
 
@@ -251,7 +249,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
       expect(state.keys).to contain_exactly(:schema_version, :timestamp, :agent_id, :memory_traces)
       expect(state[:memory_traces].map { |trace| trace[:content_payload][:value] }).to eq(['public'])
 
-      db[:memory_traces].where(partition_id: unsafe_id).delete
+      Legion::Data::Model::Local::Memory::Trace.on(database: db).where(partition_id: unsafe_id).delete
       restored = emit('gaia.started', agent_id: unsafe_id)
       expect(restored[:success]).to be(true)
       expect(client.retrieve_by_type(agent_id: unsafe_id, type: :semantic)[:count]).to eq(1)
@@ -264,11 +262,11 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
       client.store_trace(agent_id: 'running', identity: 'person', domain_tags: ['partner:person'],
                          type: :episodic, content_payload: 'private')
       expect(described_class.save_snapshot(agent_id: 'running', runtime: true)).to include(success: true)
-      db[:memory_traces].delete
+      Legion::Data::Model::Local::Memory::Trace.on(database: db).delete
 
       install_runtime(runtime_status)
       described_class.register_hooks(events: events)
-      expect(db[:memory_traces].select_map(:content)).to eq(['safe'])
+      expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).select_map(:content)).to eq(['safe'])
       expect(client.retrieve_by_type(agent_id: 'running', identity: 'person', type: :episodic)).to include(count: 0)
     end
 

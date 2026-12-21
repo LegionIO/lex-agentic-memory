@@ -10,7 +10,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace do
   end
 
   describe '.shared_store' do
-    let(:config) { { agent_id: 'agent-1' } }
+    let(:config) { Legion::Extensions::Agentic::Memory.default_settings.merge(agent_id: 'agent-1') }
 
     before do
       described_class.reset_store!

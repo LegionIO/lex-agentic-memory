@@ -3,26 +3,6 @@
 require 'spec_helper'
 require 'sequel'
 
-unless defined?(Legion::Data::Local)
-  module Legion
-    module Data
-      module Local
-        class << self
-          attr_reader :connection
-
-          def connected?
-            !@connection.nil?
-          end
-
-          def respond_to?(method, *)
-            super
-          end
-        end
-      end
-    end
-  end
-end
-
 RSpec.describe Legion::Extensions::Agentic::Memory::Diary::Runners::Diary do
   let(:db) do
     d = Sequel.sqlite
@@ -50,11 +30,11 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Diary::Runners::Diary do
   end
 
   before do
-    allow(Legion::Data::Local).to receive(:respond_to?).and_call_original
-    allow(Legion::Data::Local).to receive(:respond_to?).with(:connected?).and_return(true)
     allow(Legion::Data::Local).to receive(:connected?).and_return(true)
     allow(Legion::Data::Local).to receive(:connection).and_return(db)
   end
+
+  after { db.disconnect }
 
   describe '#write_diary' do
     it 'writes an entry and returns success with entry_id' do

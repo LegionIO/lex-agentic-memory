@@ -44,7 +44,9 @@ module Legion
               concepts = turn.fetch(:concepts, [])
               return state unless concepts.is_a?(Array) && concepts.size <= Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS
 
-              policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.partner_knowledge
+              policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
+
+              Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
               applied = concepts.filter_map do |concept|
                 next if copied_label?(concept, turn[:content])
 

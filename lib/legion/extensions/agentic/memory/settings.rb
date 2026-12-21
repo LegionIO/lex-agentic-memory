@@ -1,8 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/settings'
-require 'legion/settings/deep_merge'
-require 'legion/extensions/agentic/memory/helpers/legacy_settings'
+require 'legion/extensions/agentic/memory/validation'
 
 module Legion
   module Extensions
@@ -11,7 +10,7 @@ module Legion
         extend Legion::Settings::Helper
 
         def self.default_settings(**)
-          defaults = {
+          {
             agent_id:          'default',
             tenant_id:         nil,
             trace_store:       :local,
@@ -56,12 +55,14 @@ module Legion
               imprint_multiplier:     3.0
             }
           }
-          # The host fills missing keys from these defaults. Never write through
-          # to the operator's settings or replace an explicit nested value.
-          legacy = Legion::Extensions::Agentic::Memory::Helpers::LegacySettings.values
-          Legion::Settings::DeepMerge.merge_defaults(defaults: defaults, settings: legacy)
         end
       end
     end
   end
 end
+
+# Direct clients and event hooks can run before extension discovery. The
+# loader preserves operator values and replays these defaults on reload.
+Legion::Settings.get.load_module_settings(
+  extensions: { agentic: { memory: Legion::Extensions::Agentic::Memory.default_settings } }
+)

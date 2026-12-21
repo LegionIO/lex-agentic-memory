@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require 'legion/extensions/agentic/memory/helpers/policy'
+require 'legion/extensions/agentic/memory/settings'
 require 'legion/logging'
 require 'legion/cache'
 require 'legion/data'
@@ -30,11 +30,15 @@ module Legion
             # state and only falls back to shared stores when explicitly requested
             # or when local persistence is unavailable.
             def shared_store(**)
-              config = Legion::Extensions::Agentic::Memory::Helpers::Policy.storage
+              memory = Legion::Extensions::Agentic::Memory.settings
+              raise ArgumentError, 'memory settings must be a hash' unless memory.is_a?(Hash)
+
+              config = memory.slice(:agent_id, :tenant_id, :trace_store)
+              Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
               @store_lock.synchronize do
                 if @store_config != config
                   @shared_store = create_store(config: config)
-                  @store_config = config
+                  @store_config = config.transform_values(&:dup).freeze
                   @maintenance_summary = nil
                 end
                 @shared_store
@@ -42,14 +46,18 @@ module Legion
             end
 
             def cached_store(**)
-              config = Legion::Extensions::Agentic::Memory::Helpers::Policy.storage
+              memory = Legion::Extensions::Agentic::Memory.settings
+              raise ArgumentError, 'memory settings must be a hash' unless memory.is_a?(Hash)
+
+              config = memory.slice(:agent_id, :tenant_id, :trace_store)
+              Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
               @store_lock.synchronize { @shared_store if @store_config == config }
             end
 
             # Scoped data is never delegated to the shared cache or SQL backend.
             def local_scope(agent_id:, identity:, **)
               Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(
-                agent_id: agent_id.nil? ? Legion::Extensions::Agentic::Memory::Helpers::Policy.storage[:agent_id] : agent_id, identity: identity
+                agent_id: agent_id.nil? ? Legion::Extensions::Agentic::Memory.settings[:agent_id] : agent_id, identity: identity
               )
             end
 
@@ -78,16 +86,16 @@ module Legion
             def create_store(config:)
               if local_store_available? && config[:trace_store].to_sym != :shared
                 log.debug '[memory] Using agent-local storage through Legion::Data::Local'
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: config[:agent_id])
+                Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: config[:agent_id].to_s)
               elsif postgres_available?
                 log.debug '[memory] Using shared PostgresStore (write-through)'
                 Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStore.new(tenant_id: config[:tenant_id], agent_id: config[:agent_id])
               elsif cache_connected?
                 log.debug '[memory] Using shared CacheStore (memcached)'
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore.new(partition_id: config[:agent_id])
+                Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore.new(partition_id: config[:agent_id].to_s)
               else
                 log.debug '[memory] Using agent-local in-memory Store'
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: config[:agent_id])
+                Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: config[:agent_id].to_s)
               end
             end
 

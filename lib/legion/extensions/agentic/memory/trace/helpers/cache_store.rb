@@ -33,7 +33,7 @@ module Legion
                 @dirty_ids    = Set.new
                 @deleted_ids  = Set.new
                 @assoc_dirty  = false
-                @partition_id = (partition_id || Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.default_partition_id).to_s.dup.freeze
+                @partition_id = (partition_id || Legion::Extensions::Agentic::Memory.settings[:agent_id]).to_s.dup.freeze
                 # Global legacy cache keys cannot establish agent ownership and must not be hydrated.
                 @cache_prefix = "legion:memory:partition:#{@partition_id}:"
                 load_index
@@ -70,6 +70,7 @@ module Legion
                   @dirty_ids.delete(trace_id)
                   @deleted_ids << trace_id
                   @assoc_dirty = true
+                  1
                 end
               end
 
@@ -97,21 +98,21 @@ module Legion
                 ids.each { |trace_id| delete_trace(trace_id: trace_id) }
               end
 
-              def traces_by_type(type:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:type_limit], **)
+              def traces_by_type(type:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit], **)
                 snapshot = @mutex.synchronize { @traces.values }
                 snapshot.select { |t| t[:trace_type] == type && t[:strength] >= min_strength }
                         .sort_by { |t| -t[:strength] }
                         .first(limit)
               end
 
-              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:domain_limit], **)
+              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], **)
                 snapshot = @mutex.synchronize { @traces.values }
                 snapshot.select { |t| t[:domain_tags].include?(domain_tag) && t[:strength] >= min_strength }
                         .sort_by { |t| -t[:strength] }
                         .first(limit)
               end
 
-              def associated_traces(trace_id:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory::Helpers::Policy.trace_query[:association_limit],
+              def associated_traces(trace_id:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:association_limit],
                                     **)
                 trace = @traces[trace_id]
                 return [] unless trace
@@ -126,7 +127,9 @@ module Legion
               def record_coactivation!(trace_id_a:, trace_id_b:, **)
                 return if trace_id_a == trace_id_b
 
-                policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace
+                policy = Legion::Extensions::Agentic::Memory.settings[:trace]
+
+                Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
 
                 @mutex.synchronize do
                   next false unless @traces.key?(trace_id_a) && @traces.key?(trace_id_b)
@@ -150,18 +153,23 @@ module Legion
                 snapshot.select { |t| t[:strength] >= min_strength }
               end
 
-              def count
+              def count(**)
                 @traces.size
               end
 
-              def synchronize(&) = @mutex.synchronize(&)
+              def synchronize(**, &) = @mutex.synchronize(&)
 
               def firmware_traces(**)
                 traces_by_type(type: :firmware)
               end
 
               def walk_associations(start_id:, max_hops: nil, min_strength: nil, **)
-                max_hops, min_strength = Legion::Extensions::Agentic::Memory::Helpers::Policy.walk_limits(max_hops: max_hops, min_strength: min_strength)
+                query = Legion::Extensions::Agentic::Memory.settings[:trace_query]
+                Legion::Extensions::Agentic::Memory::Validation.trace_query!(trace_query: query)
+                max_hops = query[:max_hops] if max_hops.nil?
+                min_strength = query[:min_strength] if min_strength.nil?
+                return [] unless max_hops.positive?
+
                 snapshot = @mutex.synchronize { @traces.dup }
                 return [] unless snapshot.key?(start_id)
 
@@ -169,7 +177,9 @@ module Legion
                 visited = Set.new([start_id])
                 queue   = [[start_id, 0, [start_id]]]
 
-                until queue.empty?
+                snapshot.size.times do
+                  break if queue.empty?
+
                   current_id, depth, path = queue.shift
                   current = snapshot[current_id]
                   next unless current
@@ -192,8 +202,9 @@ module Legion
               end
 
               # Write dirty traces to cache as individual keys
-              def flush
-                policy = Legion::Extensions::Agentic::Memory::Helpers::Policy.trace
+              def flush(**)
+                policy = Legion::Extensions::Agentic::Memory.settings[:trace]
+                Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
                 @mutex.synchronize do
                   flush_deleted
                   flush_traces(policy: policy)
@@ -206,7 +217,7 @@ module Legion
               end
 
               # Pull latest state from cache
-              def reload
+              def reload(**)
                 @traces.clear
                 @associations = {}
                 @dirty_ids.clear
@@ -277,16 +288,12 @@ module Legion
 
                 cache_set("#{@cache_prefix}associations", strip_default_procs(@associations), ttl: ttl)
                 @assoc_dirty = false
-              rescue StandardError => e
-                log.warn("[memory] CacheStore flush_associations failed (#{@associations.size} entries): #{e.message}")
               end
 
               def flush_index(ttl:)
                 return if @dirty_ids.empty? && @deleted_ids.empty?
 
                 cache_set("#{@cache_prefix}index", @traces.keys, ttl: ttl)
-              rescue StandardError => e
-                log.warn("[memory] CacheStore flush_index failed (#{@traces.size} traces): #{e.message}")
               end
 
               def strip_default_procs(hash)
