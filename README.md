@@ -361,6 +361,19 @@ Decay derives cumulative age from persisted `last_reinforced` at the
 configured tick interval, which defaults to 60 seconds. An explicit `tick_count:` overrides age. Maintenance
 never increases strength.
 
+### Background maintenance
+
+The Decay and TierMigration actors own their passes. Both release the store
+lock between batches of at most `extensions.agentic.memory.trace.local_batch_size`
+traces (400 by default). A shutdown request stops further batches. The next
+pass calculates age from the last reinforcement, including elapsed downtime.
+
+For local SQLite traces each batch holds its own short write transaction.
+It rechecks ownership, timestamps and reinforcement before applying changed
+strengths, decay times, tiers or prunes. Deleted or concurrently edited rows
+are skipped. Ordinary saves keep their original transaction boundaries and
+retain any unrelated pending edits.
+
 ## Trace quotas
 
 Configure `extensions.agentic.memory.quota` with positive integer

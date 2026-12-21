@@ -49,30 +49,16 @@ module Legion
                 total = store.count
                 now = Time.now.utc
 
-                store.all_traces.each do |trace|
-                  next if trace[:base_decay_rate].zero?
-
-                  age = tick_count || elapsed_ticks(trace: trace, now: now, interval: policy[:tick_interval])
-                  new_strength = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_decay(
-                    peak_strength:       trace[:peak_strength],
-                    base_decay_rate:     trace[:base_decay_rate],
-                    ticks_since_access:  age,
-                    emotional_intensity: trace[:emotional_intensity]
-                  )
-
-                  new_strength = [new_strength, trace[:strength]].min
-                  if new_strength <= policy[:prune_threshold]
-                    store.delete_trace(trace_id: trace[:trace_id])
-                    pruned += 1
-                  else
-                    trace[:strength] = new_strength
-                    trace[:last_decayed] = now
-                    store.write_trace(trace: trace)
-                    decayed += 1
+                store.all_traces.each_slice(policy[:local_batch_size]) do |batch|
+                  if Legion::Settings[:client][:shutting_down]
+                    return { deferred: true, reason: :shutting_down, decayed: decayed, pruned: pruned, total: total, remaining: store.count }
                   end
-                end
 
-                persist_store(store) if decayed.positive? || pruned.positive?
+                  counts = decay_batch(store: store, batch: batch, now: now, tick_count: tick_count, policy: policy)
+                  decayed += counts[:updated]
+                  pruned += counts[:removed]
+                  Thread.pass
+                end
 
                 remaining = store.count
                 summary = {
@@ -95,16 +81,16 @@ module Legion
                 migrated = 0
                 now = Time.now.utc
 
-                store.all_traces.each do |trace|
-                  new_tier = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_storage_tier(trace: trace, now: now)
-                  next if trace[:storage_tier] == new_tier
+                store.all_traces.each_slice(policy[:local_batch_size]) do |batch|
+                  return { deferred: true, reason: :shutting_down, migrated: migrated } if Legion::Settings[:client][:shutting_down]
 
-                  trace[:storage_tier] = new_tier
-                  store.write_trace(trace: trace)
-                  migrated += 1
+                  counts = maintain_batch(store: store, batch: batch) do |trace|
+                    tier = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_storage_tier(trace: trace, now: now, policy: policy)
+                    { storage_tier: tier } unless trace[:storage_tier] == tier
+                  end
+                  migrated += counts[:updated]
+                  Thread.pass
                 end
-
-                persist_store(store) if migrated.positive?
                 log.debug("[memory] tier migration: migrated=#{migrated}")
                 { migrated: migrated }
               end
@@ -160,6 +146,50 @@ module Legion
               end
 
               private
+
+              def decay_batch(store:, batch:, now:, tick_count:, policy:, **)
+                maintain_batch(store: store, batch: batch) do |trace|
+                  next if trace[:base_decay_rate].zero?
+
+                  strength = decayed_strength(trace: trace, tick_count: tick_count, now: now, policy: policy)
+                  next :prune if strength <= policy[:prune_threshold]
+
+                  { strength: strength, last_decayed: now }
+                end
+              end
+
+              def maintain_batch(store:, batch:, **, &update)
+                return { **store.maintain_batch(traces: batch, &update) } if local_view?(store: store)
+
+                expired = []
+                updates = batch.count do |trace|
+                  delta = yield(trace)
+                  next false unless delta
+
+                  if delta == :prune
+                    expired << trace
+                    next false
+                  end
+                  store.write_trace(trace: trace.merge(delta)) == trace[:trace_id]
+                end
+                removed = expired.empty? ? 0 : delete_visible_traces(store: store, traces: expired)
+                store.flush if updates.positive? || removed.positive?
+                { updated: updates, removed: removed }
+              rescue Sequel::Error, IOError, Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
+                raise Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e), cause: nil
+              end
+
+              def decayed_strength(trace:, now:, tick_count:, policy:, **)
+                age = tick_count || elapsed_ticks(trace: trace, now: now, interval: policy[:tick_interval])
+                strength = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.compute_decay(
+                  peak_strength:       trace[:peak_strength],
+                  base_decay_rate:     trace[:base_decay_rate],
+                  ticks_since_access:  age,
+                  emotional_intensity: trace[:emotional_intensity],
+                  policy:              policy
+                )
+                [strength, trace[:strength]].min
+              end
 
               def elapsed_ticks(trace:, now:, interval:)
                 last = Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay.ensure_time(value: trace[:last_reinforced])

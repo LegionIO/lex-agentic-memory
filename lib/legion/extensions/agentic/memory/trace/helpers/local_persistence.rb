@@ -170,13 +170,13 @@ module Legion
 
                 prior = @persisted_trace_rows[id]
                 unless prior
-                  rows.insert(row)
+                  inserted_id = rows.insert(row)
                   if rows.where(trace_id: id).empty?
                     raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,
                           'trace insert not acknowledged'
                   end
 
-                  return row
+                  return row.merge(id: inserted_id)
                 end
 
                 # A stale writer must never recreate a deleted row or overwrite
@@ -193,11 +193,11 @@ module Legion
                 prior.merge(changes)
               end
 
-              def persist_deletes(db:, rows:, batch_size:)
-                return if @deleted_trace_ids.empty?
+              def persist_deletes(db:, rows:, batch_size:, trace_ids: @deleted_trace_ids)
+                return if trace_ids.empty?
 
                 links = Legion::Data::Model::Local::Memory::Association.on(database: db).where(partition_id: @partition_id)
-                @deleted_trace_ids.each_slice(batch_size) do |batch|
+                trace_ids.each_slice(batch_size) do |batch|
                   ids = rows.where(trace_id: batch).select_map(:trace_id)
                   next if ids.empty?
 

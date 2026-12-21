@@ -14,11 +14,12 @@ module Legion
 
               # Power-law decay formula from spec:
               # new_strength = peak_strength * (ticks_since_access + 1)^(-base_decay_rate / (1 + emotional_intensity * E_WEIGHT))
-              def compute_decay(peak_strength:, base_decay_rate:, ticks_since_access:, emotional_intensity: 0.0, **)
+              def compute_decay(peak_strength:, base_decay_rate:, ticks_since_access:, emotional_intensity: 0.0,
+                                policy: Legion::Extensions::Agentic::Memory.settings[:trace], **)
                 return peak_strength if base_decay_rate.zero?
                 return 0.0 if peak_strength.zero?
 
-                e_weight = Legion::Extensions::Agentic::Memory.settings[:trace][:emotional_weight]
+                e_weight = policy[:emotional_weight]
                 effective_rate = base_decay_rate / (1.0 + (emotional_intensity * e_weight))
                 new_strength = peak_strength * ((ticks_since_access + 1).to_f**(-effective_rate))
                 new_strength.clamp(0.0, 1.0)
@@ -50,11 +51,10 @@ module Legion
               end
 
               # Determine storage tier based on last access time
-              def compute_storage_tier(trace:, now: nil, **)
+              def compute_storage_tier(trace:, now: nil, policy: Legion::Extensions::Agentic::Memory.settings[:trace], **)
                 now ||= Time.now.utc
                 seconds_since = now - ensure_time(value: trace[:last_reinforced])
 
-                policy = Legion::Extensions::Agentic::Memory.settings[:trace]
                 if trace[:strength] <= policy[:prune_threshold]
                   :erased
                 elsif seconds_since <= policy[:hot_tier_window]

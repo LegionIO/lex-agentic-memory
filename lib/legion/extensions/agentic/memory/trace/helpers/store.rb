@@ -7,6 +7,7 @@ require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/trace/storage_error'
 require 'legion/extensions/agentic/memory/trace/helpers/local_persistence'
 require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
+require 'legion/extensions/agentic/memory/trace/helpers/maintenance'
 require 'legion/extensions/agentic/memory/trace/helpers/store_compatibility'
 
 module Legion
@@ -21,6 +22,8 @@ module Legion
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::StoreCompatibility
               include Legion::Logging::Helper
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence
+
+              include Legion::Extensions::Agentic::Memory::Trace::Helpers::Maintenance
 
               attr_reader :traces, :associations, :partition_id, :identity
 
@@ -66,18 +69,11 @@ module Legion
 
               def delete_many(trace_ids:, **)
                 @mutex.synchronize do
-                  ids = trace_ids.to_set & @traces.keys.to_set
+                  ids = trace_ids.select { |id| @traces.key?(id) }.to_set
                   next 0 if ids.empty?
 
                   @deleted_trace_ids.merge(ids.select { |id| @persisted_trace_rows.key?(id) })
-                  @dirty_trace_ids.subtract(ids)
-                  ids.each do |id|
-                    @traces.delete(id)
-                    @associations.delete(id)
-                  end
-                  @traces.each_value { |trace| trace[:associated_traces]&.reject! { |id| ids.include?(id) } }
-                  @associations.each_value { |links| links.delete_if { |id, _| ids.include?(id) } }
-                  @pending_links.delete_if { |(a, b), _| ids.include?(a) || ids.include?(b) }
+                  remove_traces!(ids: ids)
                   ids.size
                 end
               end
@@ -249,6 +245,17 @@ module Legion
               end
 
               private
+
+              def remove_traces!(ids:)
+                @dirty_trace_ids.subtract(ids)
+                ids.each do |id|
+                  @traces.delete(id)
+                  @associations.delete(id)
+                end
+                @traces.each_value { |trace| trace[:associated_traces]&.reject! { |id| ids.include?(id) } }
+                @associations.each_value { |links| links.delete_if { |id, _| ids.include?(id) } }
+                @pending_links.delete_if { |(a, b), _| ids.include?(a) || ids.include?(b) }
+              end
 
               # Sequel's SQLite default writes offsetless wall-clock values. Keep
               # the instant stable when the reader uses a different local zone.

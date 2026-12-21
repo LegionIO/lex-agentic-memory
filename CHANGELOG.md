@@ -6,6 +6,7 @@
 - Recheck ownership, generation and revision before storing results. Persist the earliest lease or retry time with its snapshot. Quarantine only the failed revision and queue after rollback.
 
 ### Changed
+- Bound local decay and tier migration by `trace.local_batch_size`. Release the writer and the store mutex after every batch. Recheck each record before applying maintenance and leave unrelated pending edits for their original writer.
 - Configure evidence thresholds, retention, recall defaults, work scans, trace scoring, decay, link budgets, cache lifetimes, quota and snapshot retention under `extensions.agentic.memory`. Existing snapshots keep their schema and replay protections.
 - Configure diary limits, initial trace strength and decay, query filters, persistent store confidence, error trace scores and maintenance timers through the same extension settings. Firmware remains permanent. Readers of `STARTING_STRENGTHS` and `BASE_DECAY_RATES` should use `trace.starting_strengths` and `trace.base_decay_rates`.
 - Support extra keyword context throughout diary operations. Unbound diary clients follow the active agent while explicitly supplied agents and stores stay pinned.
