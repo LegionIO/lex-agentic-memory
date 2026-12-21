@@ -19,9 +19,11 @@ module Legion
               @tenant_id = tenant_id.to_s.dup.freeze unless tenant_id.nil?
             end
 
-            def write(trace_type:, content:, associations: {}, confidence: 1.0, **)
+            def write(trace_type:, content:, associations: {},
+                      confidence: Legion::Extensions::Agentic::Memory.settings[:persistent_store][:default_confidence], **)
               return nil unless db_ready?
 
+              Legion::Extensions::Agentic::Memory::Validation.number!(value: confidence, name: 'persistent_store.confidence', range: 0..1)
               Legion::Data::Model::Memory::Trace.insert(
                 agent_id:     @agent_id,
                 tenant_id:    @tenant_id,
@@ -34,8 +36,13 @@ module Legion
               )
             end
 
-            def read(trace_type: nil, limit: 50, min_confidence: 0.0, **)
+            def read(trace_type: nil, limit: Legion::Extensions::Agentic::Memory.settings[:persistent_store][:default_limit],
+                     min_confidence: Legion::Extensions::Agentic::Memory.settings[:persistent_store][:min_confidence], **)
               return [] unless db_ready?
+
+              Legion::Extensions::Agentic::Memory::Validation.integer!(value: limit, name: 'persistent_store.limit', range: 0..)
+              Legion::Extensions::Agentic::Memory::Validation.number!(value: min_confidence, name: 'persistent_store.min_confidence', range: 0..1)
+              return [] if limit.zero?
 
               ds = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: nil)
               ds = ds.where(trace_type: trace_type.to_s) if trace_type

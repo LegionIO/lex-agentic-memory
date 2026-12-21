@@ -34,6 +34,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Actor::TierMigration 
     it 'returns 300 seconds' do
       expect(actor.time).to eq(300)
     end
+
+    it 'honors the tier migration interval while leaving quota settings alone' do
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { trace: { tier_migration_interval: 120 } } } }) do
+        expect(actor.time(request: :extra)).to eq(120)
+        expect(Legion::Extensions::Agentic::Memory.settings[:quota][:interval_seconds]).to eq(300)
+      end
+      expect(actor.time).to eq(300)
+    end
   end
 
   describe '#run_now?' do

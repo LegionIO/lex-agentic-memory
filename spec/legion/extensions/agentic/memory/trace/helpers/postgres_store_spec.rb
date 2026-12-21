@@ -70,7 +70,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
 
   it 'writes the same configured agent, tenant and partition through a directly loaded SQL client' do
     allow(Legion::Settings).to receive(:[]).and_call_original
-    settings = { agent_id: 'current', tenant_id: 'current-tenant' }
+    settings = Legion::Extensions::Agentic::Memory.default_settings.merge(agent_id: 'current', tenant_id: 'current-tenant')
     allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: settings })
     client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: described_class.new)
     settings[:agent_id] = 'another'

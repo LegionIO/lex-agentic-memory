@@ -19,29 +19,7 @@ module Legion
 
               STORAGE_TIERS = %i[hot warm cold erased].freeze
 
-              BASE_DECAY_RATES = {
-                firmware:   0.000,
-                identity:   0.001,
-                procedural: 0.005,
-                trust:      0.008,
-                semantic:   0.010,
-                episodic:   0.020,
-                sensory:    0.100
-              }.freeze
-
-              STARTING_STRENGTHS = {
-                firmware:   1.000,
-                identity:   1.000,
-                procedural: 0.400,
-                trust:      0.300,
-                semantic:   0.500,
-                episodic:   0.600,
-                sensory:    0.400
-              }.freeze
-
-              AUTO_FIRE_THRESHOLD     = 0.85  # procedural auto-fire strength threshold
-              ARCHIVE_THRESHOLD       = 0.05  # below this, trace moves to cold storage
-              VALENCE_SCALAR_KEYS     = %i[valence emotional_valence sentiment polarity score].freeze
+              VALENCE_SCALAR_KEYS = %i[valence emotional_valence sentiment polarity score].freeze
 
               extend Legion::Logging::Helper
 
@@ -54,6 +32,15 @@ module Legion
                 raise ArgumentError, "invalid trace type: #{type}" unless TRACE_TYPES.include?(type)
                 raise ArgumentError, "invalid origin: #{origin}" unless ORIGINS.include?(origin)
 
+                # Firmware is permanent. Its strength and zero decay are invariants.
+                config = Legion::Extensions::Agentic::Memory.settings[:trace]
+                strength = type == :firmware ? 1.0 : config[:starting_strengths][type]
+                decay_rate = type == :firmware ? 0.0 : config[:base_decay_rates][type]
+                confidence = type == :firmware ? 1.0 : config[:default_confidence] if confidence.nil?
+                Legion::Extensions::Agentic::Memory::Validation.number!(value: strength, name: "trace.starting_strengths.#{type}", range: 0..1)
+                Legion::Extensions::Agentic::Memory::Validation.number!(value: decay_rate, name: "trace.base_decay_rates.#{type}", range: 0..)
+                Legion::Extensions::Agentic::Memory::Validation.number!(value: confidence, name: 'trace.confidence', range: 0..1)
+
                 now = Time.now.utc
                 emotional_context = normalize_trace_affect(
                   emotional_valence:   emotional_valence,
@@ -65,9 +52,9 @@ module Legion
                   trace_type:              type,
                   content_embedding:       content_embedding,
                   content_payload:         content_payload,
-                  strength:                STARTING_STRENGTHS[type],
-                  peak_strength:           STARTING_STRENGTHS[type],
-                  base_decay_rate:         BASE_DECAY_RATES[type],
+                  strength:                strength,
+                  peak_strength:           strength,
+                  base_decay_rate:         decay_rate,
                   emotional_valence:       emotional_context[:emotional_valence],
                   emotional_intensity:     emotional_context[:emotional_intensity],
                   domain_tags:             Array(domain_tags),
@@ -77,7 +64,7 @@ module Legion
                   last_reinforced:         now,
                   last_decayed:            now,
                   reinforcement_count:     imprint_active ? 1 : 0,
-                  confidence:              confidence || (type == :firmware ? 1.0 : 0.5),
+                  confidence:              confidence,
                   storage_tier:            :hot,
                   partition_id:            partition_id || Legion::Extensions::Agentic::Memory.settings[:agent_id].to_s.dup,
                   encryption_key_id:       nil,

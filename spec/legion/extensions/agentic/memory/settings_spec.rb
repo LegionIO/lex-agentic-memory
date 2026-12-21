@@ -25,7 +25,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Validation do
     expect(settings[:trace]).to include(coactivation_threshold: 3, tick_interval: 60, max_associations: 20)
     expect(settings[:work_repository]).to eq(max_pending_scan: 8)
     expect(settings[:trace_query]).to eq(type_limit: 100, domain_limit: 100, sql_domain_limit: 50, association_limit: 20,
-                                         reinforcement_limit: 10, max_hops: 12, min_strength: 0.1)
+                                         reinforcement_limit: 10, max_hops: 12, min_strength: 0.1, filter_min_strength: 0.0)
     initial = memory.default_settings
     expect(settings[:trace]).not_to be_frozen
     settings[:trace][:tick_interval] = 120
@@ -101,6 +101,20 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Validation do
     expect(client.trace(trace_id: id)[:trace][:strength]).to be_within(1e-12).of(0.5 * (3.0**-0.01))
     settings[:trace][:tick_interval] = 90
     expect(actor.time).to eq(90)
+  end
+
+  it 'uses separate live cutoffs for queries and reinforcement without filtering maintenance scans' do
+    client = Legion::Extensions::Agentic::Memory::Trace::Client.new
+    id = client.store_trace(type: :semantic, content_payload: 'kept', domain_tags: ['work'])[:trace_id]
+    settings[:trace_query][:filter_min_strength] = 0.6
+    expect(client.retrieve_by_type(type: :semantic)[:count]).to eq(0)
+    expect(client.retrieve_by_domain(domain_tag: 'work')[:count]).to eq(0)
+    expect(client.store.retrieve_by_type(:semantic)).to be_empty
+    expect(client.retrieve_by_type(type: :semantic, min_strength: 0)[:count]).to eq(1)
+    expect(client.retrieve_and_reinforce(trace_ids: [id])[:count]).to eq(1)
+    expect(client.store.all_traces.size).to eq(1)
+    settings[:trace_query][:filter_min_strength] = 0
+    expect(client.retrieve_by_domain(domain_tag: 'work')[:count]).to eq(1)
   end
 
   it 'uses trace settings for scoring, reinforcement, pruning and tier boundaries' do

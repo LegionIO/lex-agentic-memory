@@ -12,11 +12,6 @@ module Legion
         module Trace
           module Helpers
             module ErrorTracer
-              ERROR_VALENCE   = -0.6
-              ERROR_INTENSITY = 0.7
-              FATAL_VALENCE   = -0.8
-              FATAL_INTENSITY = 0.9
-
               class << self
                 include Legion::Logging::Helper
 
@@ -46,7 +41,7 @@ module Legion
 
                   @active = false
                   @write_queue.push(:stop)
-                  @worker.join(5)
+                  @worker.join(Legion::Extensions::Agentic::Memory.settings[:error_tracer][:shutdown_timeout])
                   log.info '[memory] ErrorTracer shut down'
                 rescue ThreadError => e
                   handle_exception(e, level: :warn, operation: :memory_error_tracer_shutdown)
@@ -98,7 +93,7 @@ module Legion
                     policy = Legion::Extensions::Agentic::Memory.settings[:error_tracer]
                     Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: policy)
                     now = Time.now.utc
-                    key = "#{level}:#{message[0..100]}"
+                    key = "#{level}:#{message[0, policy[:debounce_prefix_length]]}"
 
                     @recent_mutex.synchronize do
                       return if @recent[key] && (now - @recent[key]) < policy[:debounce_window]
@@ -108,8 +103,8 @@ module Legion
                     end
 
                     component = message.match(/\A\[([^\]]+)\]/)&.captures&.first || 'unknown'
-                    valence   = level == :fatal ? FATAL_VALENCE : ERROR_VALENCE
-                    intensity = level == :fatal ? FATAL_INTENSITY : ERROR_INTENSITY
+                    valence   = level == :fatal ? policy[:fatal_valence] : policy[:error_valence]
+                    intensity = level == :fatal ? policy[:fatal_intensity] : policy[:error_intensity]
 
                     @write_queue.push(
                       type:                :episodic,
@@ -119,7 +114,7 @@ module Legion
                       emotional_valence:   valence,
                       emotional_intensity: intensity,
                       unresolved:          true,
-                      confidence:          0.9
+                      confidence:          policy[:confidence]
                     )
                   ensure
                     Thread.current[:error_tracer_active] = false

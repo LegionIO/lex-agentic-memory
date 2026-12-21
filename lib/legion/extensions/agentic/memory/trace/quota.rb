@@ -49,7 +49,9 @@ module Legion
             end
 
             def estimate_eviction_count(overage_bytes)
-              [(overage_bytes / 1024.0 * 10).ceil, 1].max
+              density = Legion::Extensions::Agentic::Memory.settings[:quota][:estimated_traces_per_kib]
+              Legion::Extensions::Agentic::Memory::Validation.integer!(value: density, name: 'quota.estimated_traces_per_kib')
+              (overage_bytes / 1024.0 * density).ceil
             end
           end
         end

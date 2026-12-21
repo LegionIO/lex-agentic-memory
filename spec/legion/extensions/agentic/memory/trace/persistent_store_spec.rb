@@ -10,6 +10,20 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::PersistentStore do
   describe 'shared Data models' do
     include_context 'with shared memory SQL'
 
+    it 'uses current read and write defaults without masking explicit zero values' do
+      values = { default_limit: 1, default_confidence: 0.6, min_confidence: 0.5 }
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { persistent_store: values } } }) do
+        store.write(trace_type: :semantic, content: 'first')
+        store.write(trace_type: :semantic, content: 'zero', confidence: 0)
+        store.write(trace_type: :semantic, content: 'last')
+        expect(store.read.size).to eq(1)
+        expect(store.read(limit: 5).map { |row| row[:confidence] }).to eq([0.6, 0.6])
+        expect(store.read(limit: 5, min_confidence: 0).size).to eq(3)
+        expect(store.read(limit: 0)).to be_empty
+      end
+      expect(store.read.size).to eq(3)
+    end
+
     it 'isolates legacy records by agent and tenant without evicting identified traces' do
       mine = described_class.new(agent_id: 'first', tenant_id: 'one')
       other = described_class.new(agent_id: 'first', tenant_id: 'two')

@@ -75,7 +75,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Diary::Helpers::DiaryStore d
       expect(row[:content]).to eq('helloworld')
     end
 
-    it 'truncates content beyond MAX_CONTENT_SIZE' do
+    it 'truncates content at the default character limit' do
       long_content = 'x' * 100_000
       store.write(session_id: 'sess-1', content: long_content)
       row = Legion::Data::Model::Local::Memory::DiaryEntry.on(database: db).first
@@ -102,7 +102,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Diary::Helpers::DiaryStore d
       expect(entries.size).to eq(2)
     end
 
-    it 'caps limit at MAX_LIMIT' do
+    it 'returns all available entries when fewer than the cap exist' do
       entries = store.read(limit: 500)
       expect(entries.size).to eq(3)
     end

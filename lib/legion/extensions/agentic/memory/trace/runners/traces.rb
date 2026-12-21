@@ -56,7 +56,9 @@ module Legion
 
               alias get_trace trace
 
-              def retrieve_by_type(type:, store: nil, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit],
+              def retrieve_by_type(type:, store: nil,
+                                   min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
+                                   limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit],
                                    agent_id: nil, identity: nil, **)
                 selection = { type: type, min_strength: min_strength, limit: limit }
                 with_trace_store(agent_id: agent_id, identity: identity, store: store, selection: selection) do |backend|
@@ -65,7 +67,8 @@ module Legion
                 end
               end
 
-              def retrieve_by_domain(domain_tag:, store: nil, min_strength: 0.0,
+              def retrieve_by_domain(domain_tag:, store: nil,
+                                     min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
                                      limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], agent_id: nil, identity: nil, **)
                 limit = Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit] if limit.nil? && identity.nil?
                 selection = { domain_tag: domain_tag, min_strength: min_strength, limit: limit }
@@ -75,7 +78,8 @@ module Legion
                 end
               end
 
-              def retrieve_associated(trace_id:, store: nil, min_strength: 0.0,
+              def retrieve_associated(trace_id:, store: nil,
+                                      min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
                                       limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:association_limit],
                                       agent_id: nil, identity: nil, **)
                 with_trace_store(agent_id: agent_id, identity: identity, store: store) do |backend|

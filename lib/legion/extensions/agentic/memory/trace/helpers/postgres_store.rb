@@ -90,14 +90,18 @@ module Legion
 
               alias retrieve get
 
-              def traces_by_type(type:, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit], min_strength: 0.0, **)
+              def traces_by_type(type:,
+                                 limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit],
+                                 min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength], **)
                 return [] unless db_ready?
 
                 selected_traces(rows: Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id).where(trace_type: type.to_s),
                                 min_strength: min_strength, limit: limit)
               end
 
-              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:sql_domain_limit],
+              def traces_by_domain(domain_tag:,
+                                   min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
+                                   limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:sql_domain_limit],
                                    **)
                 return [] unless db_ready?
 
@@ -109,7 +113,9 @@ module Legion
 
               # Read both directions of the link. Constrain the link and both
               # endpoints to this public view before selecting the strongest rows.
-              def associated_traces(trace_id:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:association_limit],
+              def associated_traces(trace_id:,
+                                    min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
+                                    limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:association_limit],
                                     **)
                 return [] unless db_ready?
 

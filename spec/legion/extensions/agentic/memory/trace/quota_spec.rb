@@ -52,5 +52,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Quota do
       expect(store).to receive(:delete_least_recently_used).with(count: 5)
       quota.enforce!(store)
     end
+
+    it 'uses the current eviction estimate for stores that report byte size' do
+      allow(store).to receive(:count).and_return(8)
+      allow(store).to receive(:total_bytes).and_return(quota.max_bytes + 1024)
+      expect(store).to receive(:delete_least_recently_used).with(count: 3)
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { quota: { estimated_traces_per_kib: 3 } } } }) do
+        quota.enforce!(store)
+      end
+    end
   end
 end

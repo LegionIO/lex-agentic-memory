@@ -98,21 +98,27 @@ module Legion
                 ids.each { |trace_id| delete_trace(trace_id: trace_id) }
               end
 
-              def traces_by_type(type:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit], **)
+              def traces_by_type(type:,
+                                 min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
+                                 limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit], **)
                 snapshot = @mutex.synchronize { @traces.values }
                 snapshot.select { |t| t[:trace_type] == type && t[:strength] >= min_strength }
                         .sort_by { |t| -t[:strength] }
                         .first(limit)
               end
 
-              def traces_by_domain(domain_tag:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], **)
+              def traces_by_domain(domain_tag:,
+                                   min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
+                                   limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], **)
                 snapshot = @mutex.synchronize { @traces.values }
                 snapshot.select { |t| t[:domain_tags].include?(domain_tag) && t[:strength] >= min_strength }
                         .sort_by { |t| -t[:strength] }
                         .first(limit)
               end
 
-              def associated_traces(trace_id:, min_strength: 0.0, limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:association_limit],
+              def associated_traces(trace_id:,
+                                    min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
+                                    limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:association_limit],
                                     **)
                 trace = @traces[trace_id]
                 return [] unless trace

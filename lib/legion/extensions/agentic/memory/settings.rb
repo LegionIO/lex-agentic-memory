@@ -15,12 +15,11 @@ module Legion
             tenant_id:         nil,
             trace_store:       :local,
             pre_compact:       { enabled: true },
+            diary:             { default_limit: 20, max_limit: 200, max_content_size: 65_536 },
+            persistent_store:  { default_limit: 50, default_confidence: 1.0, min_confidence: 0.0 },
             snapshot:          {
-              enabled:               false,
-              directory:             '~/.legionio/snapshots',
-              auto_restore_on_boot:  true,
-              auto_save_on_shutdown: true,
-              max_count:             10
+              enabled: false, directory: '~/.legionio/snapshots', max_count: 10,
+              auto_restore_on_boot: true, auto_save_on_shutdown: true
             },
             partner_knowledge: {
               direct_threshold: 0.8, support_threshold: 0.7, support_count: 2,
@@ -29,30 +28,27 @@ module Legion
               topic_relevance: 0.95, cue_relevance: 0.8
             },
             work_repository:   { max_pending_scan: 8 },
-            quota:             { max_traces: 10_000, max_bytes: 52_428_800, eviction: :lru },
+            quota:             { max_traces: 10_000, max_bytes: 52_428_800, eviction: :lru, estimated_traces_per_kib: 10, interval_seconds: 300 },
             batch_decay:       { rate: 0.999, min_confidence: 0.01, interval_hours: 1 },
-            error_tracer:      { debounce_window: 60, cleanup_threshold: 500 },
+            error_tracer:      {
+              debounce_window: 60, cleanup_threshold: 500, debounce_prefix_length: 101, shutdown_timeout: 5,
+              confidence: 0.9, error_valence: -0.6, error_intensity: 0.7, fatal_valence: -0.8, fatal_intensity: 0.9
+            },
             trace_query:       {
               type_limit: 100, domain_limit: 100, sql_domain_limit: 50,
               association_limit: 20, reinforcement_limit: 10,
-              max_hops: 12, min_strength: 0.1
+              max_hops: 12, min_strength: 0.1, filter_min_strength: 0.0
             },
             trace:             {
-              local_batch_size:       400,
-              cache_batch_size:       500,
-              cache_ttl:              86_400,
-              hot_ttl:                86_400,
-              max_associations:       20,
-              coactivation_threshold: 3,
-              tick_interval:          60,
-              hot_tier_window:        86_400,
-              warm_tier_window:       7_776_000,
-              retrieval_recency_half: 3600,
-              prune_threshold:        0.01,
-              association_bonus:      0.15,
-              emotional_weight:       0.3,
-              reinforcement_amount:   0.1,
-              imprint_multiplier:     3.0
+              starting_strengths:      { identity: 1.0, procedural: 0.4, trust: 0.3, semantic: 0.5, episodic: 0.6, sensory: 0.4 },
+              base_decay_rates:        { identity: 0.001, procedural: 0.005, trust: 0.008, semantic: 0.01, episodic: 0.02, sensory: 0.1 },
+              default_confidence: 0.5, tick_interval: 60, tier_migration_interval: 300,
+              local_batch_size: 400, cache_batch_size: 500,
+              cache_ttl: 86_400, hot_ttl: 86_400,
+              max_associations: 20, coactivation_threshold: 3,
+              hot_tier_window: 86_400, warm_tier_window: 7_776_000,
+              retrieval_recency_half: 3600, prune_threshold: 0.01, association_bonus: 0.15,
+              emotional_weight: 0.3, reinforcement_amount: 0.1, imprint_multiplier: 3.0
             }
           }
         end

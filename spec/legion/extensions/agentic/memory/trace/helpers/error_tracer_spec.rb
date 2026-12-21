@@ -102,9 +102,30 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
       described_class.send(:record_trace, 'total meltdown', :fatal)
       payload = write_queue.pop
       expect(payload).to include(
-        emotional_valence:   Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer::FATAL_VALENCE,
-        emotional_intensity: Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer::FATAL_INTENSITY
+        emotional_valence:   -0.8,
+        emotional_intensity: 0.9,
+        confidence:          0.9
       )
+    end
+
+    it 'reads the current error and fatal scores and honors a zero debounce window' do
+      overrides = { fatal_intensity: 0.5, error_valence: 0, error_intensity: 0, confidence: 0, debounce_window: 0 }
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { error_tracer: overrides } } }) do
+        2.times { described_class.send(:record_trace, 'repeat', :error) }
+        described_class.send(:record_trace, 'fatal', :fatal)
+      end
+      expect(write_queue.size).to eq(3)
+      2.times { expect(write_queue.pop).to include(emotional_intensity: 0, emotional_valence: 0, confidence: 0) }
+      expect(write_queue.pop).to include(emotional_intensity: 0.5, emotional_valence: -0.8, confidence: 0)
+    end
+
+    it 'uses the configured number of characters to group repeated messages' do
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { error_tracer: { debounce_prefix_length: 3 } } } }) do
+        described_class.send(:record_trace, 'abc-one', :error)
+        described_class.send(:record_trace, 'abc-two', :error)
+        described_class.send(:record_trace, 'def-two', :error)
+      end
+      expect(write_queue.size).to eq(2)
     end
 
     it 'applies a changed debounce window to the next message' do

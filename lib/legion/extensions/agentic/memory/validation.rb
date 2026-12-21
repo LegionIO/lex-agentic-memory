@@ -82,7 +82,12 @@ module Legion
           def self.error_tracer!(error_tracer:, **)
             raise ArgumentError, 'memory.error_tracer must be a hash' unless error_tracer.is_a?(Hash)
 
-            %i[debounce_window cleanup_threshold].each { |key| integer!(value: error_tracer[key], name: "error_tracer.#{key}") }
+            integer!(value: error_tracer[:debounce_window], name: 'error_tracer.debounce_window', range: 0..)
+            %i[cleanup_threshold debounce_prefix_length shutdown_timeout].each do |key|
+              integer!(value: error_tracer[key], name: "error_tracer.#{key}")
+            end
+            %i[error_valence fatal_valence].each { |key| number!(value: error_tracer[key], name: "error_tracer.#{key}", range: -1..1) }
+            %i[error_intensity fatal_intensity confidence].each { |key| number!(value: error_tracer[key], name: "error_tracer.#{key}", range: 0..1) }
           end
 
           def self.trace_query!(trace_query:, **)
@@ -92,6 +97,7 @@ module Legion
               integer!(value: trace_query[key], name: "trace_query.#{key}")
             end
             number!(value: trace_query[:min_strength], name: 'trace_query.min_strength', range: 0..1)
+            number!(value: trace_query[:filter_min_strength], name: 'trace_query.filter_min_strength', range: 0..1)
           end
 
           def self.trace!(trace:, **)

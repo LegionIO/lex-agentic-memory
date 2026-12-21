@@ -7,6 +7,8 @@
 
 ### Changed
 - Configure evidence thresholds, retention, recall defaults, work scans, trace scoring, decay, link budgets, cache lifetimes, quota and snapshot retention under `extensions.agentic.memory`. Existing snapshots keep their schema and replay protections.
+- Configure diary limits, initial trace strength and decay, query filters, persistent store confidence, error trace scores and maintenance timers through the same extension settings. Firmware remains permanent. Readers of `STARTING_STRENGTHS` and `BASE_DECAY_RATES` should use `trace.starting_strengths` and `trace.base_decay_rates`.
+- Support extra keyword context throughout diary operations. Unbound diary clients follow the active agent while explicitly supplied agents and stores stay pinned.
 - Configure trace query limits, walk depth and minimum strength across scoped runners, backends and positional readers. Direct SQL domain reads keep their separate default. Topic and cue relevance are configurable without weakening confirmation eligibility.
 - Read all Memory settings from `extensions.agentic.memory` for hosted and standalone clients. Move existing agent, tenant, storage, snapshot and pre-compaction settings to that namespace before upgrading. Changing the active configuration rebinds the default store while explicitly supplied stores remain bound.
 - Require `legion-data` 1.11.12 for shared Memory models and connection-bound local models, plus `legion-cache` 1.3.19 for Redis helpers. GAIA supplies its own named mind model to the work repository.
@@ -15,6 +17,7 @@
 - Use the native settings helper, Redis operations, logging hooks and exception handling. Keep the logger intact across error tracer restarts and flush each recorded trace once.
 - Bind local traces, associations and diary entries to the active SQLite connection. Read learning readiness directly from the running GAIA agent. Preserve the public storage API and report failed SQL deletions and reinforcement writes.
 - Verify storage readiness through the named models on the active connection. Missing migrations and insufficient write privileges still prevent selection of an unavailable backend.
+- Register the diary migrations when a standalone diary client or runner loads, including before extension discovery.
 
 ## [0.2.3] - 2026-12-18
 ### Added

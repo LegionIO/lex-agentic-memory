@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/actors/every'
+require 'legion/extensions/agentic/memory/settings'
 
 module Legion
   module Extensions
@@ -9,31 +10,34 @@ module Legion
         module Trace
           module Actor
             class TierMigration < Legion::Extensions::Actors::Every
-              def runner_class
+              # Only local maintenance is needed. No task row or follow-on job.
+              def runner_class(**)
                 Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation
               end
 
-              def runner_function
+              def runner_function(**)
                 'migrate_tier'
               end
 
-              def time
-                300
+              def time(**)
+                interval = Legion::Extensions::Agentic::Memory.settings[:trace][:tier_migration_interval]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: interval, name: 'trace.tier_migration_interval')
+                interval
               end
 
-              def run_now?
+              def run_now?(**)
                 false
               end
 
-              def use_runner?
+              def use_runner?(**)
                 false
               end
 
-              def check_subtask?
+              def check_subtask?(**)
                 false
               end
 
-              def generate_task?
+              def generate_task?(**)
                 false
               end
             end

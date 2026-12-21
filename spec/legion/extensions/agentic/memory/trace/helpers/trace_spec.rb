@@ -19,6 +19,36 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace do
       expect(trace[:base_decay_rate]).to eq(0.02)
     end
 
+    it 'applies nested strength, decay and confidence overrides only to new traces' do
+      original = described_class.new_trace(type: :episodic, content_payload: {})
+      values = { starting_strengths: { episodic: 0 }, base_decay_rates: { episodic: 0.03 }, default_confidence: 0 }
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { trace: values } } }) do
+        modified = described_class.new_trace(type: :episodic, content_payload: {})
+        expect(modified).to include(strength: 0, peak_strength: 0, base_decay_rate: 0.03, confidence: 0)
+        expect(described_class.new_trace(type: :semantic, content_payload: {}, confidence: 0.8))
+          .to include(strength: 0.5, base_decay_rate: 0.01, confidence: 0.8)
+        expect(original).to include(strength: 0.6, base_decay_rate: 0.02, confidence: 0.5)
+      end
+      expect(described_class.new_trace(type: :episodic, content_payload: {})).to include(strength: 0.6, base_decay_rate: 0.02, confidence: 0.5)
+    end
+
+    it 'allows zero decay while protecting permanent firmware from changes to initial policy' do
+      values = { starting_strengths: { firmware: 0 }, base_decay_rates: { firmware: 1, sensory: 0 }, default_confidence: 0.2 }
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { trace: values } } }) do
+        expect(described_class.new_trace(type: :firmware, content_payload: {}))
+          .to include(strength: 1.0, peak_strength: 1.0, base_decay_rate: 0.0, confidence: 1.0)
+        expect(described_class.new_trace(type: :sensory, content_payload: {})).to include(base_decay_rate: 0, confidence: 0.2)
+      end
+    end
+
+    it 'rejects invalid starting scores before storing a trace' do
+      [{ starting_strengths: { trust: 2 } }, { base_decay_rates: { trust: -1 } }, { default_confidence: Float::NAN }].each do |values|
+        Legion::Settings.with_overlay(extensions: { agentic: { memory: { trace: values } } }) do
+          expect { described_class.new_trace(type: :trust, content_payload: {}) }.to raise_error(ArgumentError, /memory.trace/)
+        end
+      end
+    end
+
     it 'creates a sensory trace with highest decay rate' do
       trace = described_class.new_trace(type: :sensory, content_payload: { signal: 'ping' })
 

@@ -6,7 +6,9 @@ require 'legion/data/helper'
 require 'legion/json'
 require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/trace/storage_error'
-require 'legion/extensions/agentic/memory/diary/helpers/constants'
+
+# Direct clients and runners also need the diary schema before their first write.
+Legion::Data::Local.register_migrations(name: :diary, path: File.expand_path('../local_migrations', __dir__))
 
 module Legion
   module Extensions
@@ -28,13 +30,15 @@ module Legion
               def write(session_id:, content:, tags: [], metadata: {}, **)
                 return nil unless db_ready?
 
+                max_size = Legion::Extensions::Agentic::Memory.settings[:diary][:max_content_size]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: max_size, name: 'diary.max_content_size', range: 0..)
                 entry_id = SecureRandom.uuid
                 now = Time.now.utc
                 row = {
                   entry_id:   entry_id,
                   agent_id:   @agent_id,
                   session_id: session_id,
-                  content:    sanitize(content.to_s[0...Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::MAX_CONTENT_SIZE]),
+                  content:    sanitize(content.to_s[0...max_size]),
                   tags:       tags.is_a?(Array) ? Legion::JSON.dump(tags) : '[]',
                   metadata:   metadata.is_a?(Hash) ? Legion::JSON.dump(metadata) : '{}',
                   created_at: now
@@ -47,10 +51,15 @@ module Legion
                 nil
               end
 
-              def read(limit: Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::DEFAULT_LIMIT, since: nil, **)
+              def read(limit: Legion::Extensions::Agentic::Memory.settings[:diary][:default_limit], since: nil, **)
                 return [] unless db_ready?
 
-                effective_limit = [limit, Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::MAX_LIMIT].min
+                maximum = Legion::Extensions::Agentic::Memory.settings[:diary][:max_limit]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: limit, name: 'diary.limit', range: 0..)
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: maximum, name: 'diary.max_limit', range: 0..)
+                effective_limit = [limit, maximum].min
+                return [] if effective_limit.zero?
+
                 ds = Legion::Data::Model::Local::Memory::DiaryEntry.on(database: local_data_connection).where(agent_id: @agent_id)
                 ds = ds.order(Sequel.asc(:created_at)).limit(effective_limit)
                 ds = ds.where { created_at >= since } if since
@@ -61,11 +70,16 @@ module Legion
                 []
               end
 
-              def search(query:, limit: Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::DEFAULT_LIMIT, **)
+              def search(query:, limit: Legion::Extensions::Agentic::Memory.settings[:diary][:default_limit], **)
                 return [] unless db_ready?
                 return [] if query.nil? || query.strip.empty?
 
-                effective_limit = [limit, Legion::Extensions::Agentic::Memory::Diary::Helpers::Constants::MAX_LIMIT].min
+                maximum = Legion::Extensions::Agentic::Memory.settings[:diary][:max_limit]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: limit, name: 'diary.limit', range: 0..)
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: maximum, name: 'diary.max_limit', range: 0..)
+                effective_limit = [limit, maximum].min
+                return [] if effective_limit.zero?
+
                 ds = Legion::Data::Model::Local::Memory::DiaryEntry.on(database: local_data_connection).where(agent_id: @agent_id)
                                                                    .where(Sequel.like(:content, "%#{sanitize(query)}%"))
                                                                    .order(Sequel.desc(:created_at))

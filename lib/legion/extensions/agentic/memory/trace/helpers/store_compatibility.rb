@@ -6,9 +6,9 @@ module Legion
       module Memory
         module Trace
           module Helpers
-            # Pre-0.2.3 store protocol used by independently versioned clients
-            # (Apollo, Teams, Coldstart and the CLI). Keep all policy, defaults
-            # and persistence in the keyword methods on each backend.
+            # Existing callers still pass positional arguments. The CLI reads by
+            # domain and type, Teams and Coldstart record pairs, and Apollo writes
+            # traces. Keep new implementations and all settings on the keyword API.
             module StoreCompatibility
               # Ruby sends an implicit trace hash as keywords. If a positional
               # trace was supplied, extra context must never replace its fields.

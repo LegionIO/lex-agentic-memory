@@ -1,6 +1,6 @@
 # lex-agentic-memory
 
-Domain consolidation gem for memory storage, retrieval, and consolidation. Bundles 21 sub-modules into one loadable unit under `Legion::Extensions::Agentic::Memory`.
+Memory storage, retrieval and consolidation under `Legion::Extensions::Agentic::Memory`.
 
 ## Overview
 
@@ -14,6 +14,7 @@ Domain consolidation gem for memory storage, retrieval, and consolidation. Bundl
 |---|---|
 | `Legion::Extensions::Agentic::Memory::PartnerKnowledge` | Reversible multilingual partner facts, hypotheses, and conversation references |
 | `Legion::Extensions::Agentic::Memory::WorkRepository` | Private local preparation, reservations and revision-checked completion |
+| `Legion::Extensions::Agentic::Memory::Diary` | Agent-local session entries with chronological reads and text search |
 | `Memory::Trace` | Memory trace storage, power-law decay, Hebbian association, tiered retrieval |
 | `Memory::Episodic` | Baddeley & Hitch episodic buffer — integrates working memory channels |
 | `Memory::Semantic` | Long-term conceptual knowledge — spreading activation |
@@ -51,9 +52,9 @@ Domain consolidation gem for memory storage, retrieval, and consolidation. Bundl
 - `Memory::SemanticPriming::Actor::Decay` — every 30s
 - `Memory::SemanticSatiation::Actor::Recovery` — every 60s
 - `Memory::SourceMonitoring::Actor::Decay` — every 60s
-- `Memory::Trace::Actor::Decay` — every 60s
-- `Memory::Trace::Actor::Quota` — every 300s
-- `Memory::Trace::Actor::TierMigration` — every 300s
+- `Legion::Extensions::Agentic::Memory::Trace::Actor::Decay` — every 60s by default
+- `Legion::Extensions::Agentic::Memory::Trace::Actor::Quota` — every 300s by default
+- `Legion::Extensions::Agentic::Memory::Trace::Actor::TierMigration` — every 300s by default
 
 ## Installation
 
@@ -240,6 +241,22 @@ startup switches. Existing hooks check the current policy on each event.
 Set `snapshot.max_count` to a positive integer to change how many snapshots
 to keep per agent and snapshot kind. The default is 10.
 
+### Diary
+
+Set these nonnegative integers under `extensions.agentic.memory.diary`.
+The module, client and local store read the same live settings.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `default_limit` | 20 | Read or search result count when the caller omits `limit:` |
+| `max_limit` | 200 | Cap on both explicit and default result counts |
+| `max_content_size` | 65536 | Maximum characters stored per new entry |
+
+Zero result limits return no entries. A zero content limit keeps only the
+entry metadata. Changing a limit leaves existing entries intact.
+Unbound clients use the active agent. Pass `agent_id:` or `store:` to
+`Legion::Extensions::Agentic::Memory::Diary::Client.new` to pin an owner.
+
 ### Partner learning
 
 These keys are under `extensions.agentic.memory.partner_knowledge`.
@@ -273,6 +290,8 @@ Use positive integer seconds for durations under `extensions.agentic.memory.trac
 | Keys | Defaults | Meaning |
 | --- | --- | --- |
 | `tick_interval`, `retrieval_recency_half` | 60, 3600 | Decay interval and retrieval half-life |
+| `tier_migration_interval` | 300 | Seconds between storage tier maintenance runs |
+| `default_confidence` | 0.5 | Starting confidence from 0 to 1 for ordinary traces |
 | `hot_tier_window`, `warm_tier_window` | 86400, 7776000 | The warm window must be at least as long as the hot window |
 | `cache_ttl`, `hot_ttl` | 86400, 86400 | Shared cache and Redis hot tier lifetime |
 | `cache_batch_size`, `local_batch_size` | 500, 400 | Positive integers up to 500 and 400 respectively |
@@ -280,12 +299,40 @@ Use positive integer seconds for durations under `extensions.agentic.memory.trac
 | `prune_threshold`, `association_bonus` | 0.01, 0.15 | Scores between 0 and 1 |
 | `emotional_weight`, `reinforcement_amount`, `imprint_multiplier` | 0.3, 0.1, 3 | The first two range from 0 to 1. The multiplier is at least 1. |
 
+Set individual entries in `trace.starting_strengths` and `trace.base_decay_rates`
+for new traces. These maps replace the former Ruby constants. Strength
+ranges from 0 to 1 and decay rates are nonnegative. Existing traces retain
+their persisted values. Firmware always starts at full strength with zero decay.
+
+| Trace type | Starting strength | Base decay rate |
+| --- | --- | --- |
+| `identity` | 1 | 0.001 |
+| `procedural` | 0.4 | 0.005 |
+| `trust` | 0.3 | 0.008 |
+| `semantic` | 0.5 | 0.01 |
+| `episodic` | 0.6 | 0.02 |
+| `sensory` | 0.4 | 0.1 |
+
 The separate `batch_decay` section defaults to `rate` 0.999 and
 `min_confidence` 0.01, both between 0 and 1. A caller can override either
 per batch. `interval_hours` defaults to 1 and is metadata for callers that
-schedule batches. Memory starts no additional timer. `error_tracer` uses
-`debounce_window` 60 seconds and `cleanup_threshold` 500 entries by default.
-Both are positive integers.
+schedule batches. Memory starts no additional timer.
+
+The `persistent_store` section controls unkeyed SQL records. The default
+`default_limit` is 50 rows, `min_confidence` is 0 and `default_confidence`
+is 1. Per-call arguments take precedence, including zero.
+
+### Error traces
+
+The `error_tracer` section groups log events by severity and the first
+`debounce_prefix_length` characters (101 by default). The `debounce_window`
+defaults to 60 seconds. Set it to zero to keep repeated events.
+`cleanup_threshold` defaults to 500 entries and `shutdown_timeout` to
+5 seconds. Both, and the prefix length, must be positive integers.
+The initial `confidence` is 0.9. By default `error_valence` and
+`error_intensity` are -0.6 and 0.7, while `fatal_valence` and
+`fatal_intensity` are -0.8 and 0.9. Valence ranges from -1 to 1.
+Intensity and confidence range from 0 to 1.
 
 ## Scoped retrieval and decay
 
@@ -300,6 +347,7 @@ for clients, runners and direct store calls. Counts are positive integers.
 | `association_limit` | 20 | Direct neighbors |
 | `reinforcement_limit` | 10 | Strongest traces to reinforce |
 | `max_hops` | 12 | Depth of an association walk |
+| `filter_min_strength` | 0 | Default minimum strength for type, domain and direct neighbor queries |
 | `min_strength` | 0.1 | Strength from 0 to 1 for walks, reinforcement and ranked scans without an explicit ID list |
 
 Explicit limits and walk arguments override their defaults. A public domain
@@ -318,7 +366,16 @@ never increases strength.
 Configure `extensions.agentic.memory.quota` with positive integer
 `max_traces` and `max_bytes` values and an `eviction` policy. Defaults are
 10,000 traces, 52,428,800 bytes and `lru`. The byte limit applies to stores that
-report their total size. The quota actor uses a 300-second interval. `Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces:, eviction:)` supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible trace types in the selected store. Firmware is protected. Missing confidence sorts as zero, missing reinforcement time as the epoch, and ties sort by trace ID. Local and cache stores stay partition-scoped. SQL stores stay tenant- and agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
+report their total size. The quota actor reads `interval_seconds` (300 by default).
+The eviction estimate uses `estimated_traces_per_kib` (10 per KiB over budget).
+Both values are positive integers.
+
+`Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces:, eviction:)`
+supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible
+trace types in the selected store. Firmware is protected. Missing confidence
+sorts as zero, missing reinforcement time as the epoch, and ties sort by trace
+ID. Local and cache stores stay partition-scoped. SQL stores stay tenant- and
+agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
 
 `Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation#enforce_quota` flushes deletions and association changes before returning. Direct `Quota#enforce!(store)` callers must flush local/cache stores themselves. The SQL store is write-through. Byte quotas apply only to stores exposing `total_bytes`.
 
