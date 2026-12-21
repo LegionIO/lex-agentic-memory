@@ -771,6 +771,15 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
       described_class.new(tenant_id: tenant_id, agent_id: 'other').write_trace(trace: earlier.merge(trace_id: 'other'))
     end
 
+    it 'bounds scheduled SQL eviction and preserves hidden, protected and foreign records' do
+      store.write_trace(trace: semantic_trace.merge(trace_id: 'newest', last_reinforced: Time.utc(2026, 1, 1)))
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { trace: { local_batch_size: 1 } } } }) do
+        expect(client.enforce_quota(scheduled: true)).to include(success: true, evicted: 1, within_limits: false)
+        expect(client.enforce_quota(scheduled: true)).to include(success: true, evicted: 1, within_limits: true)
+      end
+      expect(Legion::Data::Model::Memory::Trace.select_map(:trace_id)).to contain_exactly('pinned', 'newest', 'private', 'invalid', 'tenant', 'other')
+    end
+
     it 'applies a single limit to public traces and evicts only the least recently used eligible trace' do
       expect(store.count).to eq(3)
       expect(client.enforce_quota).to include(success: true, within_limits: true)

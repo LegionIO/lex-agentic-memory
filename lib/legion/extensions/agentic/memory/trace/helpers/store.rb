@@ -79,29 +79,11 @@ module Legion
               end
 
               def delete_least_recently_used(count:, trace_type: nil, **)
-                return [] unless count.is_a?(Integer) && count.positive?
-
-                ids = @mutex.synchronize do
-                  candidates = @traces.values.reject { |trace| trace[:trace_type].to_s == 'firmware' }
-                  candidates.select! { |trace| trace[:trace_type].to_s == trace_type.to_s } if trace_type
-                  candidates.min_by(count) { |trace| [trace[:last_reinforced] || Time.at(0), trace[:trace_id]] }
-                            .map { |trace| trace[:trace_id] }
-                end
-                delete_many(trace_ids: ids)
-                ids
+                delete_ranked(count: count, trace_type: trace_type, eviction: :lru)
               end
 
               def delete_lowest_confidence(count:, trace_type: nil, **)
-                return [] unless count.is_a?(Integer) && count.positive?
-
-                ids = @mutex.synchronize do
-                  candidates = @traces.values.reject { |trace| trace[:trace_type].to_s == 'firmware' }
-                  candidates.select! { |trace| trace[:trace_type].to_s == trace_type.to_s } if trace_type
-                  candidates.min_by(count) { |trace| [trace[:confidence] || 0.0, trace[:trace_id]] }
-                            .map { |trace| trace[:trace_id] }
-                end
-                delete_many(trace_ids: ids)
-                ids
+                delete_ranked(count: count, trace_type: trace_type, eviction: :lowest_confidence)
               end
 
               def traces_by_type(type:,
@@ -246,13 +228,27 @@ module Legion
 
               private
 
+              def delete_ranked(count:, trace_type:, eviction:)
+                @mutex.synchronize do
+                  victims = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(
+                    traces: @traces.values, count: count, eviction: eviction, trace_type: trace_type
+                  )
+                  ids = victims.map { |trace| trace[:trace_id] }
+                  @deleted_trace_ids.merge(ids.select { |id| @persisted_trace_rows.key?(id) })
+                  remove_traces!(ids: ids.to_set) unless ids.empty?
+                  ids
+                end
+              end
+
               def remove_traces!(ids:)
                 @dirty_trace_ids.subtract(ids)
                 ids.each do |id|
                   @traces.delete(id)
                   @associations.delete(id)
                 end
-                @traces.each_value { |trace| trace[:associated_traces]&.reject! { |id| ids.include?(id) } }
+                @traces.each_value do |trace|
+                  Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.detach_references!(trace: trace, ids: ids)
+                end
                 @associations.each_value { |links| links.delete_if { |id, _| ids.include?(id) } }
                 @pending_links.delete_if { |(a, b), _| ids.include?(a) || ids.include?(b) }
               end

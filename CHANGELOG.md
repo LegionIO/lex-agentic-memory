@@ -6,6 +6,8 @@
 - Recheck ownership, generation and revision before storing results. Persist the earliest lease or retry time with its snapshot. Quarantine only the failed revision and queue after rollback.
 
 ### Changed
+- Limit automatic quota enforcement to one `trace.local_batch_size` batch per tick. Keep the configured cap, eviction policy and timer interval. Report the number evicted and whether the store is within quota.
+- Recheck the scoped SQLite count and eligible IDs in the same transaction. Preserve pending writes and links, honor shutdown between batches, and surface persistence failures. Keep surviving references consistent after eviction and retry failed cache writes.
 - Bound local decay and tier migration by `trace.local_batch_size`. Release the writer and the store mutex after every batch. Recheck each record before applying maintenance and leave unrelated pending edits for their original writer.
 - Configure evidence thresholds, retention, recall defaults, work scans, trace scoring, decay, link budgets, cache lifetimes, quota and snapshot retention under `extensions.agentic.memory`. Existing snapshots keep their schema and replay protections.
 - Configure diary limits, initial trace strength and decay, query filters, persistent store confidence, error trace scores and maintenance timers through the same extension settings. Firmware remains permanent. Readers of `STARTING_STRENGTHS` and `BASE_DECAY_RATES` should use `trace.starting_strengths` and `trace.base_decay_rates`.

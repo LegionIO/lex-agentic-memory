@@ -15,6 +15,46 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
     allow(Legion::Cache).to receive(:delete) { |key, **| cache.delete(key) }
   end
 
+  it 'removes only one scheduled batch and persists its surviving links' do
+    backend = described_class.new(partition_id: 'quota')
+    ids = Array.new(5) do |index|
+      record = trace_helper.new_trace(type: :semantic, content_payload: { event: index }, partition_id: 'quota')
+      backend.write_trace(trace: record.merge(last_reinforced: Time.utc(2026, 1, 1) + index))
+    end
+    Legion::Extensions::Agentic::Memory.settings[:trace][:coactivation_threshold].times do
+      ids.first(3).each { |id| backend.record_coactivation!(trace_id_a: id, trace_id_b: ids.last) }
+    end
+    backend.flush
+    runner = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: backend)
+    Legion::Settings.with_overlay(extensions: { agentic: { memory: { quota: { max_traces: 1 }, trace: { local_batch_size: 2 } } } }) do
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 2, within_limits: false)
+    end
+    reader = described_class.new(partition_id: 'quota')
+    expect(reader.count).to eq(3)
+    expect(reader.trace(trace_id: ids.last)[:associated_traces]).to eq([ids[2]])
+    expect(reader.associated_traces(trace_id: ids.last).map { |trace| trace[:trace_id] }).to eq([ids[2]])
+  end
+
+  it 'reports failed index writes and retries even when the cache key is already gone' do
+    backend = described_class.new
+    3.times { backend.write_trace(trace: trace_helper.new_trace(type: :semantic, content_payload: {})) }
+    backend.flush
+    runner = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: backend)
+    fail_index = true
+    allow(backend).to receive(:cache_set).and_wrap_original do |method, key, value, **options|
+      next false if fail_index && key.end_with?('index')
+
+      method.call(key, value, **options)
+    end
+    Legion::Settings.with_overlay(extensions: { agentic: { memory: { quota: { max_traces: 2 } } } }) do
+      expect(runner.enforce_quota(scheduled: true)).to include(success: false, reason: :persistence_failed)
+      fail_index = false
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, within_limits: true)
+      expect(backend).to have_received(:cache_set).with(/index\z/, anything, ttl: anything).twice
+    end
+    expect(described_class.new.count).to eq(2)
+  end
+
   quota_cases = [[:semantic, 0.9], [:episodic, 0.1], [:procedural, 0.8]].freeze
   %i[lru lowest_confidence].each do |policy|
     it "persists #{policy} quota eviction across trace types without touching another partition" do

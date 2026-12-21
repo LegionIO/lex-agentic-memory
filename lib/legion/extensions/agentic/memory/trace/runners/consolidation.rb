@@ -113,12 +113,33 @@ module Legion
                 end
               end
 
-              def enforce_quota(store: nil, **)
+              def enforce_quota(store: nil, scheduled: false, agent_id: nil, identity: nil, **)
+                return { deferred: true, reason: :shutting_down, evicted: 0 } if Legion::Settings[:client][:shutting_down]
+
                 store ||= default_store
+                if !agent_id.nil? || !identity.nil?
+                  scope = Legion::Extensions::Agentic::Memory::Trace.local_scope(agent_id: agent_id, identity: identity)
+                  return { success: false, reason: :scope_mismatch } unless scope.valid? && store_matches?(store: store, scope: scope)
+                elsif local_view?(store: store) && store.identity
+                  return { success: false, reason: :identity_required }
+                end
+
                 quota = Legion::Extensions::Agentic::Memory::Trace::Quota.new
-                quota.enforce!(store)
-                persist_store(store)
-                { success: true, within_limits: quota.within_limits?(store) }
+                trace = Legion::Extensions::Agentic::Memory.settings[:trace]
+                Legion::Extensions::Agentic::Memory::Validation.trace!(trace: trace)
+                result = if local_view?(store: store)
+                           store.enforce_trace_limit!(quota: quota, batch_size: trace[:local_batch_size], scheduled: scheduled)
+                         else
+                           enforce_shared_quota(store: store, quota: quota, limit: scheduled ? trace[:local_batch_size] : nil)
+                         end
+                return { **result, deferred: true, reason: :shutting_down } if Legion::Settings[:client][:shutting_down]
+
+                log.debug("[memory] quota evicted=#{result[:evicted]} within_limits=#{result[:within_limits]}") if scheduled
+                { **result, success: true }
+              rescue Sequel::Error, IOError, Legion::JSON::ParseError, Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_quota)
+                { success: false, reason: :persistence_failed, within_limits: false }
               end
 
               def erase_by_type(type:, store: nil, agent_id: nil, identity: nil, **)
@@ -220,11 +241,11 @@ module Legion
                 }
               end
 
-              def persist_store(store)
-                store.flush
-              rescue Sequel::Error, IOError, Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
-                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
-                                 level: :warn, operation: :memory_maintenance_flush)
+              def enforce_shared_quota(store:, quota:, limit:)
+                removed = quota.enforce!(store: store, limit: limit)
+                raise IOError, 'quota flush failed' if store.flush == false
+
+                { evicted: removed, within_limits: quota.within_limits?(store: store) }
               end
 
               def cached_default_store

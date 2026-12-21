@@ -18,6 +18,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Actor::Quota do
   it { expect(actor.runner_class).to eq(Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation) }
   it { expect(actor.runner_function).to eq('enforce_quota') }
   it { expect(actor.time).to eq(300) }
+  it { expect(actor.args).to eq(scheduled: true) }
   it 'uses the quota interval without changing the decay cadence' do
     Legion::Settings.with_overlay(extensions: { agentic: { memory: { quota: { interval_seconds: 45 } } } }) do
       expect(actor.time(context: :extra)).to eq(45)

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
+require 'legion/extensions/agentic/memory/trace/quota'
 require 'legion/extensions/agentic/memory/trace/helpers/store_compatibility'
 require 'legion/logging'
 require 'legion/json'
@@ -60,42 +61,16 @@ module Legion
               end
 
               def delete_trace(trace_id:, **)
-                @mutex.synchronize do
-                  @traces.delete(trace_id)
-                  @traces.each_value do |trace|
-                    @dirty_ids << trace[:trace_id] if trace[:associated_traces]&.delete(trace_id)
-                  end
-                  @associations.delete(trace_id)
-                  @associations.each_value { |links| links.delete(trace_id) }
-                  @dirty_ids.delete(trace_id)
-                  @deleted_ids << trace_id
-                  @assoc_dirty = true
-                  1
-                end
+                @mutex.synchronize { remove_traces!(ids: Set[trace_id]) }
+                1
               end
 
               def delete_least_recently_used(count:, trace_type: nil, **)
-                return [] unless count.is_a?(Integer) && count.positive?
-
-                ids = @mutex.synchronize do
-                  candidates = @traces.values.reject { |trace| trace[:trace_type].to_s == 'firmware' }
-                  candidates.select! { |trace| trace[:trace_type].to_s == trace_type.to_s } if trace_type
-                  candidates.min_by(count) { |trace| [trace[:last_reinforced] || Time.at(0), trace[:trace_id]] }
-                            .map { |trace| trace[:trace_id] }
-                end
-                ids.each { |trace_id| delete_trace(trace_id: trace_id) }
+                delete_ranked(count: count, trace_type: trace_type, eviction: :lru)
               end
 
               def delete_lowest_confidence(count:, trace_type: nil, **)
-                return [] unless count.is_a?(Integer) && count.positive?
-
-                ids = @mutex.synchronize do
-                  candidates = @traces.values.reject { |trace| trace[:trace_type].to_s == 'firmware' }
-                  candidates.select! { |trace| trace[:trace_type].to_s == trace_type.to_s } if trace_type
-                  candidates.min_by(count) { |trace| [trace[:confidence] || 0.0, trace[:trace_id]] }
-                            .map { |trace| trace[:trace_id] }
-                end
-                ids.each { |trace_id| delete_trace(trace_id: trace_id) }
+                delete_ranked(count: count, trace_type: trace_type, eviction: :lowest_confidence)
               end
 
               def traces_by_type(type:,
@@ -272,34 +247,66 @@ module Legion
                                  level: :warn, operation: :memory_cache_read)
               end
 
+              def delete_ranked(count:, trace_type:, eviction:)
+                @mutex.synchronize do
+                  victims = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(
+                    traces: @traces.values, count: count, eviction: eviction, trace_type: trace_type
+                  )
+                  ids = victims.map { |trace| trace[:trace_id] }
+                  remove_traces!(ids: ids.to_set) unless ids.empty?
+                  ids
+                end
+              end
+
+              # Clean surviving links in one pass for the whole batch.
+              def remove_traces!(ids:)
+                ids.each do |id|
+                  @traces.delete(id)
+                  @associations.delete(id)
+                end
+                @traces.each_value do |trace|
+                  changed = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.detach_references!(trace: trace, ids: ids)
+                  @dirty_ids << trace[:trace_id] if changed
+                end
+                @associations.each_value { |links| links.delete_if { |id, _| ids.include?(id) } }
+                @dirty_ids.subtract(ids)
+                @deleted_ids.merge(ids)
+                @assoc_dirty = true
+              end
+
               def flush_traces(policy:)
                 return if @dirty_ids.empty?
 
                 @dirty_ids.each_slice(policy[:cache_batch_size]) do |batch|
                   batch.each do |id|
                     trace = @traces[id]
-                    cache_set(trace_key(id), trace, ttl: policy[:cache_ttl]) if trace
+                    next unless trace
+
+                    raise IOError, 'memory cache trace write failed' unless cache_set(trace_key(id), trace, ttl: policy[:cache_ttl])
                   end
                 end
               end
 
               def flush_deleted
                 @deleted_ids.each do |id|
-                  cache_delete(trace_key(id))
+                  key = trace_key(id)
+                  raise IOError, 'memory cache trace deletion failed' if !cache_delete(key) && cache_exist?(key)
                 end
               end
 
               def flush_associations(ttl:)
                 return unless @assoc_dirty
 
-                cache_set("#{@cache_prefix}associations", strip_default_procs(@associations), ttl: ttl)
+                saved = cache_set("#{@cache_prefix}associations", strip_default_procs(@associations), ttl: ttl)
+                raise IOError, 'memory cache association write failed' unless saved
+
                 @assoc_dirty = false
               end
 
               def flush_index(ttl:)
                 return if @dirty_ids.empty? && @deleted_ids.empty?
 
-                cache_set("#{@cache_prefix}index", @traces.keys, ttl: ttl)
+                raise IOError, 'memory cache index write failed' unless cache_set("#{@cache_prefix}index", @traces.keys, ttl: ttl)
               end
 
               def strip_default_procs(hash)

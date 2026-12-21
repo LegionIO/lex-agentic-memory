@@ -65,7 +65,7 @@ module Legion
                     @dirty_trace_ids.each do |id|
                       changes[id] = persist_trace(rows: rows, id: id)
                     end
-                    persist_deletes(db: db, rows: rows, batch_size: policy[:local_batch_size])
+                    persist_deletes(db: db, rows: rows, batch_size: policy[:local_batch_size], changes: changes)
                     @pending_links.each do |pair, delta|
                       counts[pair] = persist_link(db: db, rows: rows, pair: pair, delta: delta, policy: policy)
                     end
@@ -193,7 +193,7 @@ module Legion
                 prior.merge(changes)
               end
 
-              def persist_deletes(db:, rows:, batch_size:, trace_ids: @deleted_trace_ids)
+              def persist_deletes(db:, rows:, batch_size:, changes:, trace_ids: @deleted_trace_ids)
                 return if trace_ids.empty?
 
                 links = Legion::Data::Model::Local::Memory::Association.on(database: db).where(partition_id: @partition_id)
@@ -207,19 +207,32 @@ module Legion
                           'trace deletion not acknowledged'
                   end
 
-                  remove_deleted_references(rows: rows, ids: ids) unless @delete_owner
+                  remove_deleted_references(rows: rows, ids: ids, changes: changes) unless @delete_owner
                 end
               end
 
-              def remove_deleted_references(rows:, ids:)
+              def remove_deleted_references(rows:, ids:, changes:)
                 %i[associated_traces child_ids].each do |field|
                   references = rows.where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(?) WHERE value IN ?)', Sequel.identifier(field), ids))
                   references.select(:trace_id, field).each do |row|
-                    values = Legion::JSON.load(row[field]) - ids
-                    rows.where(trace_id: row[:trace_id]).update(field => Legion::JSON.dump(values))
+                    value = Legion::JSON.dump(Legion::JSON.load(row[field]) - ids)
+                    rows.where(trace_id: row[:trace_id]).update(field => value)
+                    record_reference_change(changes: changes, row: row, field: field, value: value)
                   end
                 end
-                rows.where(parent_id: ids).update(parent_id: nil)
+                children = rows.where(parent_id: ids)
+                children.select(:trace_id, :parent_id).each do |row|
+                  record_reference_change(changes: changes, row: row, field: :parent_id, value: nil)
+                end
+                children.update(parent_id: nil)
+              end
+
+              # Advance the comparison value only for a link we actually read.
+              # A different writer's link change must still conflict on save.
+              def record_reference_change(changes:, row:, field:, value:)
+                id = row[:trace_id]
+                prior = changes[id] || @persisted_trace_rows[id]
+                changes[id] = prior.merge(field => value) if prior && prior[field] == row[field]
               end
 
               def persist_link(db:, rows:, pair:, delta:, policy:)

@@ -19,17 +19,34 @@ module Legion
               @eviction = eviction.to_sym
             end
 
-            def enforce!(store, **)
-              evict_count = store.count - max_traces
-              evict!(store, evict_count) if evict_count.positive?
+            # Rank the store snapshot before deleting anything. The same
+            # ordering applies to scheduled, explicit and type-limited calls.
+            def self.candidates(traces:, count:, eviction:, trace_type: nil, **)
+              return [] unless count.is_a?(Integer) && count.positive?
 
-              return unless store.respond_to?(:total_bytes)
-
-              overage = store.total_bytes - max_bytes
-              evict!(store, estimate_eviction_count(overage)) if overage.positive?
+              eligible = traces.reject { |trace| trace[:trace_type].to_s == 'firmware' }
+              eligible.select! { |trace| trace[:trace_type].to_s == trace_type.to_s } if trace_type
+              field, fallback = eviction == :lru ? [:last_reinforced, Time.at(0)] : [:confidence, 0.0]
+              eligible.min_by(count) { |trace| [trace[field] || fallback, trace[:trace_id]] }
             end
 
-            def within_limits?(store, **)
+            # Keep positional stores for existing direct callers. Runners pass
+            # a keyword store and bound the scheduled count and byte work together.
+            def enforce!(legacy_store = nil, store: legacy_store, limit: nil, **)
+              count = [store.count - max_traces, 0].max
+              removed = evict!(store, limit ? [count, limit].min : count)
+              return removed if limit && removed >= limit
+              # Byte accounting is optional for caller-supplied store adapters.
+              return removed unless store.respond_to?(:total_bytes)
+
+              overage = store.total_bytes - max_bytes
+              return removed unless overage.positive?
+
+              estimate = estimate_eviction_count(overage)
+              removed + evict!(store, limit ? [estimate, limit - removed].min : estimate)
+            end
+
+            def within_limits?(legacy_store = nil, store: legacy_store, **)
               return store.count <= max_traces unless store.respond_to?(:total_bytes)
 
               store.count <= max_traces && store.total_bytes <= max_bytes
@@ -38,14 +55,14 @@ module Legion
             private
 
             def evict!(store, count)
-              return if count <= 0
+              return 0 unless count.positive?
 
-              case eviction
-              when :lru
-                store.delete_least_recently_used(count: count)
-              when :lowest_confidence
-                store.delete_lowest_confidence(count: count)
-              end
+              result = case eviction
+                       when :lru then store.delete_least_recently_used(count: count)
+                       when :lowest_confidence then store.delete_lowest_confidence(count: count)
+                       end
+              # The legacy persistent store returns a count instead of IDs.
+              result.is_a?(Array) ? result.size : result.to_i
             end
 
             def estimate_eviction_count(overage_bytes)

@@ -53,6 +53,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Quota do
       quota.enforce!(store)
     end
 
+    it 'shares a single eviction budget between count and byte work' do
+      allow(store).to receive(:count).and_return(12)
+      allow(store).to receive(:total_bytes).and_return(quota.max_bytes + 1024)
+      expect(store).to receive(:delete_least_recently_used).with(count: 2).ordered.and_return(%w[first second])
+      expect(store).to receive(:delete_least_recently_used).with(count: 1).ordered.and_return(1)
+      expect(quota.enforce!(store: store, limit: 3)).to eq(3)
+    end
+
     it 'uses the current eviction estimate for stores that report byte size' do
       allow(store).to receive(:count).and_return(8)
       allow(store).to receive(:total_bytes).and_return(quota.max_bytes + 1024)

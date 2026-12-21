@@ -390,7 +390,31 @@ sorts as zero, missing reinforcement time as the epoch, and ties sort by trace
 ID. Local and cache stores stay partition-scoped. SQL stores stay tenant- and
 agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
 
-`Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation#enforce_quota` flushes deletions and association changes before returning. Direct `Quota#enforce!(store)` callers must flush local/cache stores themselves. The SQL store is write-through. Byte quotas apply only to stores exposing `total_bytes`.
+### Scheduled and explicit enforcement
+
+The Quota actor calls `enforce_quota(scheduled: true)`. Each tick can remove
+up to `extensions.agentic.memory.trace.local_batch_size` traces (400 by
+default). Large backlogs drain over successive ticks. For example, with
+10,900 eligible traces and a cap of 10,000, three ticks remove 400, 400
+and 100 if no other writes occur. The return value includes `evicted` and
+`within_limits`. A successful batch can leave the store over quota.
+
+SQLite checks the visible count and ranks eligible records inside one write
+transaction. The actor leaves staged writes, deletes and coactivations for
+their original writer. Uncommitted inserts can leave an overage until the next
+flush and tick. The default actor sees only the public partition. To enforce
+a private quota explicitly, use the complete matching local store and pass
+its `agent_id:` and `identity:` to the runner.
+
+A direct `enforce_quota` call can process the entire initial backlog. SQLite
+releases the writer between batches and stops at a batch boundary on shutdown.
+A failed quota write returns `success: false` and `reason: :persistence_failed`.
+SQLite applies removals to the live store after commit. Cache writes retain
+pending changes for retry. The shared SQL store writes through immediately.
+
+Direct `Quota#enforce!(store)` callers remain responsible for flushing
+local or cache changes. The SQLite and cache trace stores enforce the count
+limit. Byte enforcement requires a store that reports `total_bytes`.
 
 ## Cache upgrade and rollback
 

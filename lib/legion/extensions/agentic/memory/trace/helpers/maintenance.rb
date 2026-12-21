@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/agentic/memory/trace/helpers/local_persistence'
+require 'legion/extensions/agentic/memory/trace/quota'
 
 module Legion
   module Extensions
@@ -11,6 +12,31 @@ module Legion
             # Maintenance never commits an ordinary caller's pending edits.
             # Each slice releases both the store mutex and the SQLite writer.
             module Maintenance
+              # The timer drains one batch. An explicit call can finish the
+              # original backlog but cannot chase concurrent inserts forever.
+              def enforce_trace_limit!(quota:, batch_size:, scheduled:, **)
+                raise ArgumentError, 'quota requires a complete store view' unless @selection.empty?
+                return enforce_memory_limit!(quota: quota, limit: scheduled ? batch_size : nil) unless @local_db
+
+                rows = @scope.rows(db: maintenance_database)
+                budget = scheduled ? batch_size : [rows.count - quota.max_traces, 0].max
+                removed = 0
+                while budget.positive?
+                  break if Legion::Settings[:client][:shutting_down]
+
+                  limit = [budget, batch_size].min
+                  budget -= limit
+                  count = evict_local_batch!(rows: rows, quota: quota, limit: limit)
+                  removed += count
+                  break if count < limit
+
+                  Thread.pass if budget.positive?
+                end
+                pending = @mutex.synchronize { @dirty_trace_ids.count { |id| !@persisted_trace_rows.key?(id) } }
+                remaining = quota.max_traces - pending
+                { evicted: removed, within_limits: remaining >= 0 && rows.select(:id).limit(1, remaining).empty? }
+              end
+
               def maintain_batch(traces:, **)
                 @mutex.synchronize do
                   changes = {}
@@ -31,22 +57,88 @@ module Legion
 
               private
 
-              def persist_maintenance!(changes:)
+              def enforce_memory_limit!(quota:, limit:)
+                @mutex.synchronize do
+                  traces = @traces.values.select { |trace| trace[:partition_id].to_s == @partition_id }
+                  excess = traces.size - quota.max_traces
+                  victims = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(
+                    traces: traces, count: limit ? [limit, excess].min : excess, eviction: quota.eviction
+                  )
+                  remove_traces!(ids: victims.to_set { |trace| trace[:trace_id] }) unless victims.empty?
+                  { evicted: victims.size, within_limits: excess <= victims.size }
+                end
+              end
+
+              def evict_local_batch!(rows:, quota:, limit:)
+                @mutex.synchronize do
+                  db = maintenance_database
+                  references = {}
+                  ids = db.transaction(mode: :immediate) do
+                    # Count and select in the same reservation. Another store
+                    # can change the oldest trace or the overage between ticks.
+                    target = quota.max_traces + @deleted_trace_ids.size
+                    excess = rows.select(:id).limit(target + limit).from_self.count - target
+                    next [] unless excess.positive?
+
+                    batch = local_quota_ids(rows: rows, eviction: quota.eviction, count: excess)
+                    persist_deletes(db: db, rows: rows, trace_ids: batch, batch_size: limit, changes: references)
+                    batch
+                  end
+                  @persisted_trace_rows.merge!(references)
+                  ids.each { |id| @persisted_trace_rows.delete(id) }
+                  remove_traces!(ids: ids.to_set) unless ids.empty?
+                  ids.size
+                end
+              end
+
+              def local_quota_ids(rows:, eviction:, count:)
+                protected_ids = @dirty_trace_ids | @deleted_trace_ids
+                @pending_links.each_key { |pair| protected_ids.merge(pair) }
+                eligible = rows.exclude(trace_type: 'firmware')
+                eligible = eligible.exclude(trace_id: protected_ids.to_a) unless protected_ids.empty?
+                order = eviction == :lru ? reinforcement_order(db: rows.db) : [Sequel.function(:coalesce, :confidence, 0.0)]
+                eligible.order(*order, :trace_id).limit(count).select_map(:trace_id)
+              end
+
+              # Legacy SQLite rows use local wall time, newer rows carry an
+              # offset. Compare whole seconds and fractions separately because
+              # SQLite's date functions round away sub-millisecond differences.
+              def reinforcement_order(db:)
+                stamp = Sequel.function(:coalesce, :last_reinforced, Time.at(0).utc.iso8601(6))
+                whole = Sequel.function(:substr, stamp, 1, 19)
+                zone = Sequel.function(:substr, stamp, -6)
+                fraction = Sequel.function(:substr, stamp, 20, 7)
+                utc = Sequel.function(:strftime, '%s', whole)
+                local = db.timezone == :utc ? utc : Sequel.function(:strftime, '%s', whole, 'utc')
+                offset = Sequel.function(:strftime, '%s', Sequel.join([whole, zone]))
+                seconds = Sequel.case([[Sequel.like(stamp, '%Z'), utc], [Sequel.like(zone, '+__:__', '-__:__'), offset]], local)
+                subseconds = Sequel.case([[Sequel.like(fraction, '.%'), Sequel.cast(fraction, Float)]], 0)
+                [Sequel.cast(seconds, Integer), subseconds]
+              end
+
+              def maintenance_database
                 db = Legion::Extensions::Agentic::Memory::Trace.local_database
                 unless @local_db.equal?(db) && !db.in_transaction?
                   raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,
                         'maintenance requires the original idle connection'
                 end
 
+                db
+              end
+
+              def persist_maintenance!(changes:)
+                db = maintenance_database
+                references = {}
                 rows = @scope.rows(db: db)
                 db.transaction(mode: :immediate) do
                   # Recheck ownership, reinforcement and deletion under write reservation.
                   filter_stale!(rows: rows, changes: changes)
                   expired = changes.select { |_, change| change == :prune }.keys
-                  persist_deletes(db: db, rows: rows, trace_ids: expired, batch_size: changes.size) unless expired.empty?
+                  persist_deletes(db: db, rows: rows, trace_ids: expired, batch_size: changes.size, changes: references) unless expired.empty?
                   updates = changes.except(*expired)
                   write_maintenance!(rows: rows, updates: updates) unless updates.empty?
                 end
+                @persisted_trace_rows.merge!(references)
               end
 
               def filter_stale!(rows:, changes:)

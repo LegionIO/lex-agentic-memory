@@ -76,6 +76,26 @@ module Legion
                 }
               end
 
+              # Both the original and the newer link names can reach a store.
+              # Remove references once per batch, including legacy records.
+              def detach_references!(trace:, ids:, **)
+                changed = false
+                %i[associated_traces child_trace_ids child_ids].each do |field|
+                  links = trace[field]
+                  next unless links.is_a?(Array) && links.any? { |id| ids.include?(id) }
+
+                  trace[field] = links.reject { |id| ids.include?(id) }
+                  changed = true
+                end
+                %i[parent_trace_id parent_id].each do |field|
+                  next unless ids.include?(trace[field])
+
+                  trace[field] = nil
+                  changed = true
+                end
+                changed
+              end
+
               def valid_trace?(trace)
                 return false unless trace.is_a?(Hash)
                 return false unless TRACE_TYPES.include?(trace[:trace_type])
