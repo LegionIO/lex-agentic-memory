@@ -91,10 +91,15 @@ module Legion
 
             def db_ready?
               connection = data_connection
-              return false unless connection&.table_exists?(:memory_traces)
+              return false unless connection && data_connected?
 
               require 'legion/data/models/memory/trace'
-              Legion::Data::Model::Memory::Trace.db.equal?(connection)
+              return false unless Legion::Data::Model::Memory::Trace.db.equal?(connection)
+
+              Legion::Data::Model::Memory::Trace.db.transaction(savepoint: :only) do
+                Legion::Data::Model::Memory::Trace.select(:trace_id, :tenant_id).columns!
+              end
+              true
             rescue Sequel::Error, IOError, SystemCallError => e
               handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                level: :warn, operation: :memory_persistent_readiness)

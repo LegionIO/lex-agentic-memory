@@ -40,8 +40,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
   before do
     allow(Legion::Data).to receive(:can_write?).with(:memory_traces).and_return(true)
     allow(Legion::Data).to receive(:can_write?).with(:memory_associations).and_return(true)
-    # SQLite adapter_scheme is :sqlite — postgres_available? checks for :postgres/:mysql2,
-    # but PostgresStore itself only calls db_ready? which just needs the tables to exist.
+    # The host selects SQL by adapter, while readiness uses both named models.
     allow(db).to receive(:adapter_scheme).and_return(:sqlite)
   end
 
@@ -131,6 +130,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
   # --- db_ready? ---
 
   describe '#db_ready?' do
+    it 'fails closed if the active connection differs from the bound models' do
+      other = Sequel.sqlite
+      allow(Legion::Data::Connection).to receive(:sequel).and_return(other)
+      expect(store.db_ready?).to be(false)
+    ensure
+      other&.disconnect
+    end
+
     it 'returns true when Legion::Data is connected and both tables exist' do
       expect(store.db_ready?).to be true
     end

@@ -62,7 +62,7 @@ RSpec.shared_context 'with shared memory SQL' do
     models = [Legion::Data::Model::Memory::Trace, Legion::Data::Model::Memory::Association]
     previous = models.to_h { |model| [model, model.dataset] }
     models.each { |model| model.set_dataset(database.from(model.table_name)) }
-    example.run
+    Legion::Settings.with_overlay(data: { connected: true }) { example.run }
   ensure
     previous&.each { |model, relation| model.set_dataset(relation) }
     Sequel::Model.db = original if original

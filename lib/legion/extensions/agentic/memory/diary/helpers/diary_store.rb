@@ -110,9 +110,13 @@ module Legion
               end
 
               def db_ready?(**)
-                return false unless local_data_connected? && local_data_connection&.table_exists?(:memory_diary_entries)
+                return false unless local_data_connected?
+
+                database = local_data_connection
+                return false unless database
 
                 require 'legion/extensions/agentic/memory/diary/models/diary_entry'
+                Legion::Data::Model::Local::Memory::DiaryEntry.on(database: database).select(:entry_id, :agent_id).columns!
                 true
               rescue IOError, Sequel::Error, SystemCallError => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),

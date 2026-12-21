@@ -11,18 +11,42 @@ module Legion
     module Agentic
       module Memory
         module Trace
+          class << self
+            include Legion::Data::Helper
+
+            def local_database(**)
+              return unless local_data_connected?
+
+              database = local_data_connection
+              return unless database
+
+              # The owner registers migrations before connecting. If migrations
+              # are disabled, a connected handle may still lack either model.
+              require 'legion/extensions/agentic/memory/trace/models/trace'
+              require 'legion/extensions/agentic/memory/trace/models/association'
+
+              # Check both models on this handle, including after reconnect.
+              # columns! uses LIMIT 0, so no private records are loaded.
+              Legion::Data::Model::Local::Memory::Trace.on(database: database).select(:trace_id, :partition_id).columns!
+              Legion::Data::Model::Local::Memory::Association.on(database: database).select(:trace_id_a, :partition_id).columns!
+              database
+            rescue Sequel::Error, IOError => e
+              handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                               level: :warn, operation: :memory_local_readiness)
+              nil
+            end
+          end
+
           module Helpers
             # A store is a view of a partition, not a catalog of its rows. Only
             # explicit deletes, dirty fields and link increments cross a flush.
             module LocalPersistence
-              include Legion::Data::Helper
-
               class WriteConflict < StandardError; end
 
               TIMESTAMPS = %i[created_at last_reinforced last_decayed].freeze
 
               def save_to_local(**)
-                db = local_connection
+                db = Legion::Extensions::Agentic::Memory::Trace.local_database
                 return false unless db
                 if @local_db && !@local_db.equal?(db)
                   raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,
@@ -52,7 +76,7 @@ module Legion
               end
 
               def load_from_local(**)
-                @local_db = local_connection
+                @local_db = Legion::Extensions::Agentic::Memory::Trace.local_database
                 return unless @local_db
                 return if @selection[:trace_ids] == []
 
@@ -88,18 +112,6 @@ module Legion
               end
 
               private
-
-              def local_connection
-                return unless local_data_connected?
-
-                db = local_data_connection
-                return unless db&.table_exists?(:memory_traces) && db.table_exists?(:memory_associations)
-
-                # Sequel reads the schema while declaring a model.
-                require 'legion/extensions/agentic/memory/trace/models/trace'
-                require 'legion/extensions/agentic/memory/trace/models/association'
-                db
-              end
 
               def selected_rows(rows:)
                 rows = rows.select_append(*TIMESTAMPS.map { |field| Sequel.cast(field, String).as(:"raw_#{field}") })
@@ -201,7 +213,7 @@ module Legion
 
               def remove_deleted_references(rows:, ids:)
                 %i[associated_traces child_ids].each do |field|
-                  references = rows.where(Sequel.lit("EXISTS (SELECT 1 FROM json_each(#{field}) WHERE value IN ?)", ids))
+                  references = rows.where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(?) WHERE value IN ?)', Sequel.identifier(field), ids))
                   references.select(:trace_id, field).each do |row|
                     values = Legion::JSON.load(row[field]) - ids
                     rows.where(trace_id: row[:trace_id]).update(field => Legion::JSON.dump(values))

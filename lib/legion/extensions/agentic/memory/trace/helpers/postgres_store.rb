@@ -285,12 +285,21 @@ module Legion
               # Returns true when both required tables exist and the user has INSERT privilege on both.
               def db_ready?(**)
                 connection = data_connection
-                return false unless connection&.table_exists?(:memory_traces) && connection.table_exists?(:memory_associations)
-                return false unless data_can_write?(:memory_traces) && data_can_write?(:memory_associations)
+                return false unless connection && data_connected?
 
                 require 'legion/data/models/memory/trace'
                 require 'legion/data/models/memory/association'
-                Legion::Data::Model::Memory::Trace.db.equal?(connection) && Legion::Data::Model::Memory::Association.db.equal?(connection)
+                return false unless Legion::Data::Model::Memory::Trace.db.equal?(connection) && Legion::Data::Model::Memory::Association.db.equal?(connection)
+                return false unless data_can_write?(Legion::Data::Model::Memory::Trace.table_name) &&
+                                    data_can_write?(Legion::Data::Model::Memory::Association.table_name)
+
+                # Recheck the live schema without fetching rows. Preserve an
+                # outer transaction if the database lost a required table.
+                Legion::Data::Model::Memory::Trace.db.transaction(savepoint: :only) do
+                  Legion::Data::Model::Memory::Trace.select(:trace_id, :tenant_id).columns!
+                  Legion::Data::Model::Memory::Association.select(:trace_id_a, :tenant_id).columns!
+                end
+                true
               rescue IOError, Sequel::Error, SystemCallError => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                  level: :warn, operation: :memory_shared_readiness)

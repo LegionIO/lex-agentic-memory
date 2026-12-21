@@ -62,7 +62,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Validation do
   end
 
   it 'rebinds unscoped clients when the active partition changes, leaving explicitly supplied stores alone' do
-    allow(traces).to receive_messages(local_store_available?: false, postgres_available?: false, cache_connected?: false)
+    allow(traces).to receive_messages(local_database: nil, shared_sql_adapter?: false, cache_connected?: false)
     settings[:agent_id] = +'first'
     client = Legion::Extensions::Agentic::Memory::Trace::Client.new
     first = traces.shared_store

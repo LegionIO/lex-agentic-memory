@@ -61,10 +61,6 @@ module Legion
               )
             end
 
-            def local_database(**)
-              local_data_connection if local_store_available?
-            end
-
             def last_maintenance_summary(**)
               @maintenance_summary if !@store_config || cached_store
             end
@@ -84,13 +80,20 @@ module Legion
             private
 
             def create_store(config:)
-              if local_store_available? && config[:trace_store].to_sym != :shared
+              if config[:trace_store].to_sym != :shared && local_database
                 log.debug '[memory] Using agent-local storage through Legion::Data::Local'
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: config[:agent_id].to_s)
-              elsif postgres_available?
-                log.debug '[memory] Using shared PostgresStore (write-through)'
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStore.new(tenant_id: config[:tenant_id], agent_id: config[:agent_id])
-              elsif cache_connected?
+                return Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: config[:agent_id].to_s)
+              end
+
+              if shared_sql_adapter?
+                store = Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStore.new(tenant_id: config[:tenant_id], agent_id: config[:agent_id])
+                if store.db_ready?
+                  log.debug '[memory] Using shared PostgresStore (write-through)'
+                  return store
+                end
+              end
+
+              if cache_connected?
                 log.debug '[memory] Using shared CacheStore (memcached)'
                 Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore.new(partition_id: config[:agent_id].to_s)
               else
@@ -99,22 +102,8 @@ module Legion
               end
             end
 
-            def local_store_available?
-              return false unless local_data_connected?
-
-              db = local_data_connection
-              db&.table_exists?(:memory_traces) && db.table_exists?(:memory_associations)
-            rescue Sequel::Error, IOError => e
-              handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
-                               level: :warn, operation: :memory_local_readiness)
-              false
-            end
-
-            def postgres_available?
-              db = data_connection
-              db && %i[postgres mysql2].include?(db.adapter_scheme) &&
-                db.table_exists?(:memory_traces) && db.table_exists?(:memory_associations) &&
-                data_can_write?(:memory_traces) && data_can_write?(:memory_associations)
+            def shared_sql_adapter?
+              %i[postgres mysql2].include?(data_connection&.adapter_scheme)
             rescue Sequel::Error, IOError => e
               handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                level: :warn, operation: :memory_shared_readiness)

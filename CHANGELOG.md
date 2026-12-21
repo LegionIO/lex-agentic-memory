@@ -14,6 +14,7 @@
 ### Fixed
 - Use the native settings helper, Redis operations, logging hooks and exception handling. Keep the logger intact across error tracer restarts and flush each recorded trace once.
 - Bind local traces, associations and diary entries to the active SQLite connection. Read learning readiness directly from the running GAIA agent. Preserve the public storage API and report failed SQL deletions and reinforcement writes.
+- Verify storage readiness through the named models on the active connection. Missing migrations and insufficient write privileges still prevent selection of an unavailable backend.
 
 ## [0.2.3] - 2026-12-18
 ### Added
