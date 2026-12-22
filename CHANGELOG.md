@@ -10,6 +10,7 @@
 ### Fixed
 - Enforce local trace byte quotas using the stored content size. Count and byte eviction share one batch and preserve scoped ownership, firmware, unresolved evidence and pending edits.
 - Checkpoint enabled public snapshots after writers drain on cooperating hosts. Retry interrupted saves before storage teardown and publish complete files atomically.
+- Bind public recovery once per authorized boot, including late discovery. Reject unreadable snapshots before enabling saves. Event-only integrations now opt in with an explicit trusted bus.
 - Restrict immutable decay measurements to completed work on the configured public partition. Private, explicit and failed passes leave that measurement unchanged.
 - Reopen a clean default SQLite store after reconnect. Preserve pending and explicitly supplied views on their original connection and invalidate stale maintenance results.
 - Replace raw error episodes and the separate logging worker with bounded local operational counters. Exclude historical logger records from recall and snapshots without migrating or deleting them.

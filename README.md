@@ -273,13 +273,25 @@ options both default to `true` within that section. A disabled learning policy
 prevents automatic snapshots. Private sessions and owner-tagged traces are
 excluded. A restart restores public traces only into an empty public partition.
 
-On a host supporting the drain protocol, `Snapshot.prepare_checkpoint`
-validates the active boot before GAIA stops. The host calls
-`Snapshot.checkpoint_after_drain` once its writers have stopped, before
-disconnecting local storage on shutdown or reload. A failed save leaves the
-binding available for retry. A successful save publishes the complete file
-atomically. Older event-only hosts retain the early shutdown hook and cannot
-guarantee a checkpoint of later writes.
+After discovery or reload, the host passes the authorized agent ID and a
+process-local generation directly to `Snapshot.bind_boot!(boot:)`. This works
+when Memory loads after GAIA starts. Repeating discovery for the same boot
+does not repeat a restore. An unreadable snapshot blocks automatic saving
+until the host successfully binds again. Memory never asks GAIA for its
+state or accepts authority from a global startup event.
+
+The host rechecks the active scope with `Snapshot.prepare_checkpoint(boot:)`
+before GAIA stops. It calls `Snapshot.checkpoint_after_drain` once its writers
+have stopped and before disconnecting local storage on shutdown or reload.
+A failed save retains the prepared binding for retry. A successful save
+publishes the complete file atomically.
+
+Standalone clients can still use `Snapshot.save_snapshot` and
+`Snapshot.restore_snapshot` directly. When upgrading an event-only
+integration, explicitly call `Snapshot.register_hooks(events: trusted_bus)`
+with a private bus that authenticates its producers. Its `gaia.started` and
+`service.shutting_down` callbacks cannot capture writes after that shutdown
+notification.
 
 Memory registers `default_settings` once with `legion-settings` for direct
 clients, including clients loaded before extension discovery. The hosted
@@ -316,13 +328,12 @@ before. Confirm the tenant ID before using shared SQL.
 
 Local SQLite partitions, cache keys and snapshot directories use the agent
 ID. Use separate agent IDs and storage for different tenants. The local store
-uses the existing schema. The running GAIA agent reports learning readiness
-and controls automatic snapshot eligibility.
+uses the existing schema.
 
 Changing the configured agent, tenant or backend selects a fresh default
 store on the next use. Pass a store explicitly to keep a client bound to that
-store. Save any in-memory work before switching. Snapshot hooks check the
-current policy on each event.
+store. Save any in-memory work before switching. Memory checks the current
+snapshot policy at binding, preparation and save time.
 Set `snapshot.max_count` to a positive integer to change how many snapshots
 to keep per agent and snapshot kind. The default is 10.
 
