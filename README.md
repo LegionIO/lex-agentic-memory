@@ -433,9 +433,7 @@ or automatic migration is provided.
 
 ## Development
 
-Pull request checks pin the matching Data revision. Until Data 1.11.12 is
-published, put that source checkout at `.ci-dependencies/legion-data`
-before installing the bundle.
+Bundler installs the released `legion-data` gem from RubyGems for development and CI.
 
 ```bash
 bundle install
