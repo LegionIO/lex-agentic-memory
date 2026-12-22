@@ -30,7 +30,11 @@ module Legion
             # state and only falls back to shared stores when explicitly requested
             # or when local persistence is unavailable.
             def shared_store(**)
-              config = storage_config
+              memory = Legion::Extensions::Agentic::Memory.settings
+              raise ArgumentError, 'memory settings must be a hash' unless memory.is_a?(Hash)
+
+              config = memory.slice(:agent_id, :tenant_id, :trace_store)
+              Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
               @store_lock.synchronize do
                 if @store_config != config
                   @shared_store = create_store(config: config)
@@ -45,7 +49,11 @@ module Legion
             end
 
             def cached_store(**)
-              config = storage_config
+              memory = Legion::Extensions::Agentic::Memory.settings
+              raise ArgumentError, 'memory settings must be a hash' unless memory.is_a?(Hash)
+
+              config = memory.slice(:agent_id, :tenant_id, :trace_store)
+              Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
               @store_lock.synchronize { @shared_store if @store_config == config && current_binding?(store: @shared_store) }
             end
 
@@ -64,14 +72,22 @@ module Legion
             end
 
             def last_maintenance_summary(agent_id: Legion::Extensions::Agentic::Memory.settings[:agent_id], **)
-              config = storage_config
+              memory = Legion::Extensions::Agentic::Memory.settings
+              raise ArgumentError, 'memory settings must be a hash' unless memory.is_a?(Hash)
+
+              config = memory.slice(:agent_id, :tenant_id, :trace_store)
+              Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
               return unless agent_id && agent_id.to_s == config[:agent_id].to_s
 
               @store_lock.synchronize { @maintenance_summary if @store_config == config && current_binding?(store: @shared_store) }
             end
 
             def record_maintenance_summary(summary:, store: nil, **)
-              config = storage_config
+              memory = Legion::Extensions::Agentic::Memory.settings
+              raise ArgumentError, 'memory settings must be a hash' unless memory.is_a?(Hash)
+
+              config = memory.slice(:agent_id, :tenant_id, :trace_store)
+              Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
               @store_lock.synchronize do
                 next unless store && @shared_store.equal?(store) && @store_config == config && current_binding?(store: store)
                 next if @maintenance_summary && @maintenance_summary[:maintained_at] > summary[:maintained_at]
@@ -103,15 +119,6 @@ module Legion
 
               raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,
                     'local store cannot be rebound'
-            end
-
-            def storage_config
-              memory = Legion::Extensions::Agentic::Memory.settings
-              raise ArgumentError, 'memory settings must be a hash' unless memory.is_a?(Hash)
-
-              config = memory.slice(:agent_id, :tenant_id, :trace_store)
-              Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
-              config
             end
 
             def create_store(config:)

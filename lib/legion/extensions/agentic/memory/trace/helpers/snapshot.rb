@@ -57,7 +57,10 @@ module Legion
                   @hook_lock.synchronize do
                     return true if @pending_boot
                     return false unless @active_boot
-                    return false unless eligible_boot?(boot: @active_boot, config: lifecycle_config)
+
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
+                    return false unless eligible_boot?(boot: @active_boot, config: config)
 
                     @pending_boot = @active_boot
                     true
@@ -68,7 +71,9 @@ module Legion
                   @hook_lock.synchronize do
                     return { success: true } unless @pending_boot
 
-                    policy = lifecycle_config[:snapshot]
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
+                    policy = config[:snapshot]
                     if policy[:enabled] && policy[:auto_save_on_shutdown]
                       result = save_snapshot(agent_id: @pending_boot[:agent_id], runtime: true)
                       return result unless result[:success] == true
@@ -169,17 +174,13 @@ module Legion
 
                 private
 
-                def lifecycle_config
-                  config = Legion::Extensions::Agentic::Memory.settings
-                  Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
-                  config
-                end
-
                 def dispatch_hook(registration:)
                   @hook_lock.synchronize do
                     next unless @hooks.equal?(registration)
 
-                    yield lifecycle_config
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
+                    yield config
                   end
                 end
 

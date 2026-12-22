@@ -22,7 +22,8 @@ module Legion
                   @lock.synchronize do
                     return if active?
 
-                    config = settings
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: config[:error_tracer])
                     @store = Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorStore.new(config: config)
                     @pending = {}
                     @dropped = 0
@@ -45,7 +46,8 @@ module Legion
 
                 def recent(**)
                   with_drain do
-                    config = settings
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: config[:error_tracer])
                     return { success: false, reason: :unavailable } unless active? && @store.current?(config: config) && @store.persistent?
 
                     { success: true, faults: @store.recent(limit: config[:error_tracer][:cleanup_threshold]) }
@@ -60,7 +62,8 @@ module Legion
 
                 def recover(fault_id:, count:, **)
                   with_drain do
-                    return { success: false, reason: :unavailable } unless active? && @store.persistent? && @store.current?(config: settings)
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    return { success: false, reason: :unavailable } unless active? && @store.persistent? && @store.current?(config: config)
                     return { success: false, reason: :pending } if @lock.synchronize { @pending.key?(fault_id) }
 
                     { success: @store.recover(fault_id: fault_id, count: count) }
@@ -77,7 +80,8 @@ module Legion
                   with_drain do
                     return { success: true, flushed: 0 } unless active?
 
-                    config = settings
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: config[:error_tracer])
                     if !force && @last_flush && Time.now.to_i - @last_flush < config[:error_tracer][:debounce_window]
                       return { success: true, flushed: 0, deferred: true }
                     end
@@ -90,22 +94,43 @@ module Legion
                   with_drain do
                     return { success: true, flushed: 0 } unless active?
 
-                    @lock.synchronize { @closing = true }
-                    config = settings
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: config[:error_tracer])
+                    remaining = close_pending
                     total = 0
-                    loop do
+                    remaining.times do
                       result = flush_batch(config: config)
-                      return result unless result[:success]
+                      break unless result.is_a?(Hash)
+                      return result.merge(flushed: total, pending: remaining) unless result[:success]
+
+                      pending = @lock.synchronize { @pending.size }
+                      break unless pending < remaining
 
                       total += result[:flushed]
-                      break if result[:processed].zero?
+                      remaining = pending
+                      break if remaining.zero?
                     end
+                    return { success: false, durable: false, reason: :incomplete_drain, flushed: total, pending: remaining } if remaining.positive?
+
                     @active = false
                     { success: true, flushed: total, durable: @store.persistent? && @dropped.zero?, dropped: @dropped }
                   end
                 end
 
                 private
+
+                def close_pending
+                  @lock.synchronize do
+                    @closing = true
+                    # An intentionally memory-only installation cannot persist
+                    # its counters. Report the discarded occurrences explicitly.
+                    unless @store.persistent?
+                      @dropped += @pending.values.sum { |row| row[:count] }
+                      @pending.clear
+                    end
+                    @pending.size
+                  end
+                end
 
                 # Reserve one operation without holding the hook lock during
                 # SQLite I/O. A concurrent shutdown can retry the same batch.
@@ -122,12 +147,6 @@ module Legion
                   @lock.synchronize { @draining = false } if acquired
                 end
 
-                def settings
-                  config = Legion::Extensions::Agentic::Memory.settings
-                  Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: config[:error_tracer])
-                  config
-                end
-
                 def register_logging_hooks
                   unless @hooks_registered
                     Legion::Logging::Hooks.on_error { |_message, event| record_trace(level: :error, event: event) }
@@ -141,7 +160,8 @@ module Legion
                   return unless active? && event.is_a?(Hash)
 
                   without_recursion do
-                    config = settings
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: config[:error_tracer])
                     policy = config[:error_tracer]
                     fields = technical_fields(level: level, event: event, limit: policy[:debounce_prefix_length])
                     now = Time.now.to_i
@@ -188,6 +208,8 @@ module Legion
 
                   without_recursion do
                     result = @store.persist(entries: entries, config: config)
+                    return { success: false, durable: false, reason: :incomplete_drain } unless result.is_a?(Hash) && result[:processed] == entries.size
+
                     acknowledge(entries: entries, dropped: result[:dropped])
                     { success: true, processed: entries.size, flushed: entries.size - result[:rejected],
                       dropped: result[:dropped], durable: result[:dropped].zero? }

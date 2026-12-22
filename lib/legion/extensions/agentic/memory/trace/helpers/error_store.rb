@@ -71,7 +71,7 @@ module Legion
                     end
                     bytes = projected
                   end
-                  { dropped: dropped, rejected: rejected }
+                  { processed: entries.size, dropped: dropped, rejected: rejected }
                 end
               end
 

@@ -429,8 +429,9 @@ and worker timeout options remain accepted and have no scoring effect.
 occurrences. `recent` returns scoped technical counters. A verified recovery
 can call `recover(fault_id:, count:)` with the observed count. An intervening
 failure invalidates that acknowledgment. Cooperating hosts drain pending
-groups before shutdown or reload and can retry a failed write. Without local
-SQLite the counters stay in memory and the flush reports `durable: false`.
+groups before shutdown or reload. A stalled batch leaves the remaining
+groups pending for retry. Without local SQLite the counters stay in memory,
+the flush reports `durable: false` and shutdown counts discarded occurrences.
 
 Existing unresolved direct-experience episodes in the old logger format
 remain stored and protected. Reads suppress plain-text rows with exactly

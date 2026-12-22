@@ -14,6 +14,7 @@
 - Reopen a clean default SQLite store after reconnect. Preserve pending and explicitly supplied views on their original connection and invalidate stale maintenance results.
 - Replace raw error episodes and the separate logging worker with bounded local operational counters. Exclude historical logger records from recall and snapshots without migrating or deleting them.
 - Report failed diagnostic reads, recovery acknowledgments and writes separately with the original error class and sanitized stack locations. Suppress recursive error capture.
+- Bound shutdown by the pending diagnostic groups and retain unacknowledged batches for retry when a write makes no progress.
 - Preserve the stored revision and timestamp on unchanged deferred preparations. Continue committing changed retry schedules and actual claims.
 
 ## [0.2.5] - 2026-12-22

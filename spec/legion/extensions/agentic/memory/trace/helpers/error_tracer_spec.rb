@@ -120,6 +120,38 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     end
   end
 
+  it 'requires an acknowledgment of the selected batch before discarding queued counts' do
+    report
+    backend = described_class.instance_variable_get(:@store)
+    allow(backend).to receive(:persist).and_return(processed: 0, dropped: 0, rejected: 0)
+    expect(described_class.shutdown).to include(success: false, durable: false, reason: :incomplete_drain, pending: 1)
+    expect(backend).to have_received(:persist).once
+    expect(described_class.status).to include(active: true, pending: 1)
+    allow(backend).to receive(:persist).and_call_original
+    expect(described_class.shutdown).to include(success: true, durable: true, flushed: 1)
+  end
+
+  it 'stops on a stalled batch and commits only the remaining groups on retry' do
+    config[:trace][:local_batch_size] = 1
+    %w[first second third].each { |name| report(payload: event.merge(operation: name)) }
+    calls = 0
+    allow(described_class).to receive(:flush_batch).and_wrap_original do |method, **options|
+      calls += 1
+      next method.call(**options) if calls == 1
+
+      { success: true, processed: 0, flushed: 0 }
+    end
+    expect(described_class.shutdown).to include(success: false, reason: :incomplete_drain, flushed: 1, pending: 2)
+    expect(calls).to eq(2)
+    expect(described_class.status).to include(active: true, pending: 2)
+    report(level: :fatal)
+    allow(described_class).to receive(:flush_batch).and_call_original
+    expect(described_class.shutdown).to include(success: true, flushed: 2)
+    expect(described_class.status).to include(active: false, pending: 0)
+    described_class.setup
+    expect(described_class.recent[:faults].map { |row| row[:count] }).to eq([1, 1, 1])
+  end
+
   it 'retains failed shutdown batches and suppresses recursive logging while retrying' do
     report
     backend = described_class.instance_variable_get(:@store)
@@ -206,7 +238,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     described_class.setup
     report
     expect(described_class.flush).to include(success: true, durable: false, flushed: 0)
-    expect(described_class.shutdown).to include(success: true, durable: false)
+    expect(described_class.shutdown).to include(success: true, durable: false, dropped: 1)
+    expect(described_class.status).to include(active: false, pending: 0)
   end
 
   it 'excludes the precise legacy log envelope before the limit while preserving the row and ordinary error tags' do
