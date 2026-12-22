@@ -780,6 +780,21 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
       expect(Legion::Data::Model::Memory::Trace.select_map(:trace_id)).to contain_exactly('pinned', 'newest', 'private', 'invalid', 'tenant', 'other')
     end
 
+    it 'does not report compliance when the shared database is unavailable' do
+      allow(store).to receive(:db_ready?).and_return(false)
+      expect(client.enforce_quota(scheduled: true)).to include(success: false, reason: :persistence_failed, within_limits: false)
+    end
+
+    it 'retains unresolved rows under both policies while allowing explicit erasure' do
+      store.update_trace(trace_id: 'older', fields: { unresolved: true })
+      store.update_trace(trace_id: 'lower', fields: { unresolved: true })
+      expect(client.enforce_quota(scheduled: true)).to include(success: false, reason: :quota_blocked, within_limits: false, evicted: 0)
+      expect(store.delete_lowest_confidence(count: 2)).to be_empty
+      expect(store.count).to eq(3)
+      expect(store.delete_trace(trace_id: 'older')).to eq(1)
+      expect(client.enforce_quota).to include(success: true, within_limits: true, evicted: 0)
+    end
+
     it 'applies a single limit to public traces and evicts only the least recently used eligible trace' do
       expect(store.count).to eq(3)
       expect(client.enforce_quota).to include(success: true, within_limits: true)

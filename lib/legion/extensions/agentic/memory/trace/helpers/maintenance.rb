@@ -59,7 +59,7 @@ module Legion
 
               def enforce_memory_limit!(quota:, limit:)
                 @mutex.synchronize do
-                  traces = @traces.values.select { |trace| trace[:partition_id].to_s == @partition_id }
+                  traces = quota_traces
                   excess = traces.size - quota.max_traces
                   victims = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(
                     traces: traces, count: limit ? [limit, excess].min : excess, eviction: quota.eviction
@@ -94,7 +94,7 @@ module Legion
               def local_quota_ids(rows:, eviction:, count:)
                 protected_ids = @dirty_trace_ids | @deleted_trace_ids
                 @pending_links.each_key { |pair| protected_ids.merge(pair) }
-                eligible = rows.exclude(trace_type: 'firmware')
+                eligible = Legion::Extensions::Agentic::Memory::Trace::Quota.evictable_rows(rows: rows)
                 eligible = eligible.exclude(trace_id: protected_ids.to_a) unless protected_ids.empty?
                 order = eviction == :lru ? reinforcement_order(db: rows.db) : [Sequel.function(:coalesce, :confidence, 0.0)]
                 eligible.order(*order, :trace_id).limit(count).select_map(:trace_id)

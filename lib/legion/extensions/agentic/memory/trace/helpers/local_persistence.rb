@@ -201,6 +201,13 @@ module Legion
                   ids = rows.where(trace_id: batch).select_map(:trace_id)
                   next if ids.empty?
 
+                  # Direct quota calls stage deletions. An intervening writer
+                  # can protect a trace before the caller flushes this store.
+                  guarded = ids.select { |id| @quota_delete_ids.include?(id) }
+                  if guarded.any? && Legion::Extensions::Agentic::Memory::Trace::Quota.evictable_rows(rows: rows.where(trace_id: guarded)).count != guarded.size
+                    raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict, 'quota candidate became protected'
+                  end
+
                   links.where(Sequel.|({ trace_id_a: ids }, { trace_id_b: ids })).delete
                   unless rows.where(trace_id: ids).delete == ids.size
                     raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,
@@ -277,6 +284,7 @@ module Legion
                 end
                 @dirty_trace_ids.clear
                 @deleted_trace_ids.clear
+                @quota_delete_ids.clear
                 @pending_links.clear
                 @delete_owner = false
               end

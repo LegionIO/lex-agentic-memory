@@ -24,16 +24,22 @@ module Legion
             def self.candidates(traces:, count:, eviction:, trace_type: nil, **)
               return [] unless count.is_a?(Integer) && count.positive?
 
-              eligible = traces.reject { |trace| trace[:trace_type].to_s == 'firmware' }
+              eligible = traces.reject { |trace| trace[:trace_type].to_s == 'firmware' || trace[:unresolved] }
               eligible.select! { |trace| trace[:trace_type].to_s == trace_type.to_s } if trace_type
               field, fallback = eviction == :lru ? [:last_reinforced, Time.at(0)] : [:confidence, 0.0]
               eligible.min_by(count) { |trace| [trace[field] || fallback, trace[:trace_id]] }
             end
 
+            # Legacy traces can predate the unresolved flag. Only resolved
+            # records are eligible for eviction, regardless of their rank.
+            def self.evictable_rows(rows:, **)
+              rows.exclude(trace_type: 'firmware').where(Sequel.|({ unresolved: false }, { unresolved: nil }))
+            end
+
             # Keep positional stores for existing direct callers. Runners pass
             # a keyword store and bound the scheduled count and byte work together.
             def enforce!(legacy_store = nil, store: legacy_store, limit: nil, **)
-              count = [store.count - max_traces, 0].max
+              count = [trace_count(store) - max_traces, 0].max
               removed = evict!(store, limit ? [count, limit].min : count)
               return removed if limit && removed >= limit
               # Byte accounting is optional for caller-supplied store adapters.
@@ -47,12 +53,18 @@ module Legion
             end
 
             def within_limits?(legacy_store = nil, store: legacy_store, **)
-              return store.count <= max_traces unless store.respond_to?(:total_bytes)
+              return false if trace_count(store) > max_traces
 
-              store.count <= max_traces && store.total_bytes <= max_bytes
+              !store.respond_to?(:total_bytes) || store.total_bytes <= max_bytes
             end
 
             private
+
+            # Caller-supplied adapters can expose just count. A mixed memory
+            # view and a write-through SQL store need stricter quota counts.
+            def trace_count(store)
+              store.respond_to?(:quota_count) ? store.quota_count : store.count
+            end
 
             def evict!(store, count)
               return 0 unless count.positive?

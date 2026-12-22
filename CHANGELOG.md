@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.5] - 2026-12-22
+### Fixed
+- Keep unresolved traces and firmware out of quota eviction under both policies. Scope direct in-memory quotas to the selected partition.
+- Return `quota_blocked` when protected or pending records prevent compliance. Report unavailable shared storage as a persistence failure.
+
 ## [0.2.4] - 2026-12-18
 ### Added
 - Move private preparation, due-work reservation and completion into `Legion::Extensions::Agentic::Memory::WorkRepository`. It uses the existing local SQLite schema and introduces no actor, broker subscription or HTTP route.
@@ -67,6 +72,10 @@
 - Preserve ranked `{ trace:, score: }` results and legacy omitted-identity behavior. Explicit anonymous identity excludes partner/owner-scoped traces.
 - Derive default decay age from persisted last reinforcement time using the existing 60-second interval, preserving explicit age overrides and preventing maintenance from increasing strength.
 - Persist deletion of surviving association references and restore scoped coactivation progress across cache restarts.
+
+## [0.1.42] - 2026-08-03
+### Changed
+- Surface previously silent errors from trace recording, queue draining and shutdown as warnings to avoid recursive error capture.
 
 ## [0.1.41] - 2026-07-22
 ### Added

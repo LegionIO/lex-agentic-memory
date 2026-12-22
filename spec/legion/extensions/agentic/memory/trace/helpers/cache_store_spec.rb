@@ -57,6 +57,22 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
 
   quota_cases = [[:semantic, 0.9], [:episodic, 0.1], [:procedural, 0.8]].freeze
   %i[lru lowest_confidence].each do |policy|
+    it "preserves unresolved cached evidence and reports a blocked #{policy} quota" do
+      backend = described_class.new
+      open_trace = trace_helper.new_trace(type: :episodic, content_payload: {}, unresolved: true, confidence: 0.0)
+      backend.write_trace(trace: open_trace.merge(last_reinforced: Time.at(0)))
+      backend.write_trace(trace: trace_helper.new_trace(type: :firmware, content_payload: {}))
+      backend.write_trace(trace: trace_helper.new_trace(type: :semantic, content_payload: {}))
+      backend.flush
+      client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: backend)
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { quota: { max_traces: 1, eviction: policy } } } }) do
+        expect(client.enforce_quota(scheduled: true)).to include(success: false, reason: :quota_blocked, evicted: 1, within_limits: false)
+      end
+      reader = described_class.new
+      expect(reader.count).to eq(2)
+      expect(reader.trace(trace_id: open_trace[:trace_id])).to include(unresolved: true)
+    end
+
     it "persists #{policy} quota eviction across trace types without touching another partition" do
       allow(Legion::Settings).to receive(:[]).and_call_original
       config = Legion::Extensions::Agentic::Memory.default_settings

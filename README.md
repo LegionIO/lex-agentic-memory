@@ -4,9 +4,8 @@ Memory storage, retrieval and consolidation under `Legion::Extensions::Agentic::
 
 ## Overview
 
-**Gem**: `lex-agentic-memory`
-**Version**: 0.2.4
-**Namespace**: `Legion::Extensions::Agentic::Memory`
+`lex-agentic-memory` 0.2.5 provides agent-scoped trace storage, partner
+knowledge, a session diary and private work reservations.
 
 ## Sub-Modules
 
@@ -385,7 +384,9 @@ Both values are positive integers.
 
 `Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces:, eviction:)`
 supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible
-trace types in the selected store. Firmware is protected. Missing confidence
+trace types in the selected store. Firmware and traces marked `unresolved: true`
+count toward the cap but are never eligible for quota eviction. Once a trace
+is resolved, the next quota pass can consider it. Missing confidence
 sorts as zero, missing reinforcement time as the epoch, and ties sort by trace
 ID. Local and cache stores stay partition-scoped. SQL stores stay tenant- and
 agent-scoped. Store eviction methods also accept an optional `trace_type:` restriction.
@@ -397,7 +398,13 @@ up to `extensions.agentic.memory.trace.local_batch_size` traces (400 by
 default). Large backlogs drain over successive ticks. For example, with
 10,900 eligible traces and a cap of 10,000, three ticks remove 400, 400
 and 100 if no other writes occur. The return value includes `evicted` and
-`within_limits`. A successful batch can leave the store over quota.
+`within_limits`. A full scheduled batch can succeed while more work remains.
+
+At 10,004 traces with the default cap, the actor removes four eligible
+records. If protected or pending records prevent reaching the target,
+the runner returns `success: false`, `reason: :quota_blocked` and
+`within_limits: false`. The `evicted` count includes completed removals.
+Explicit, authorized erasure remains available independently of quotas.
 
 SQLite checks the visible count and ranks eligible records inside one write
 transaction. The actor leaves staged writes, deletes and coactivations for
@@ -413,7 +420,10 @@ SQLite applies removals to the live store after commit. Cache writes retain
 pending changes for retry. The shared SQL store writes through immediately.
 
 Direct `Quota#enforce!(store)` callers remain responsible for flushing
-local or cache changes. The SQLite and cache trace stores enforce the count
+local or cache changes. If a staged SQLite candidate becomes protected
+before flush, the transaction rolls back with `WriteConflict`. Reconcile
+the pending edits against a fresh store before retrying.
+The SQLite and cache trace stores enforce the count
 limit. Byte enforcement requires a store that reports `total_bytes`.
 
 ## Cache upgrade and rollback

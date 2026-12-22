@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
+require 'legion/extensions/agentic/memory/trace/quota'
 require 'legion/extensions/agentic/memory/trace/helpers/store_compatibility'
 require 'legion/extensions/agentic/memory/trace/helpers/hot_tier'
 require 'legion/logging'
@@ -143,12 +144,13 @@ module Legion
                                 limit: nil)
               end
 
-              def delete_trace(trace_id:, **)
+              def delete_trace(trace_id:, eviction: false, **)
                 return if trace_id.nil?
                 return unless db_ready?
 
                 deleted = Legion::Data::Model::Memory::Trace.db.transaction do
                   rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: trace_id)
+                  rows = Legion::Extensions::Agentic::Memory::Trace::Quota.evictable_rows(rows: rows) if eviction
                   row = rows.for_update.select(:id, :domain_tags).first
                   next unless row && public_tags?(row: row)
                   next unless rows.where(id: row[:id], domain_tags: row[:domain_tags]).delete == 1
@@ -273,16 +275,17 @@ module Legion
               def count(**)
                 return 0 unless db_ready?
 
-                visible = 0
-                Legion::Data::Model::Memory::Trace.where(agent_id:  @agent_id,
-                                                         tenant_id: @tenant_id).exclude(trace_id: nil).select(:domain_tags).each do |row|
-                  visible += 1 if public_tags?(row: row)
-                end
-                visible
+                visible_count
               rescue IOError, Sequel::Error, SystemCallError => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                  level: :warn, operation: :memory_shared_count)
                 0
+              end
+
+              def quota_count(**)
+                raise IOError, 'shared memory unavailable' unless db_ready?
+
+                visible_count
               end
 
               # No-op — this store is write-through; nothing to flush.
@@ -314,11 +317,20 @@ module Legion
 
               private
 
+              def visible_count
+                visible = 0
+                Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id)
+                                                  .exclude(trace_id: nil).select(:domain_tags).each do |row|
+                  visible += 1 if public_tags?(row: row)
+                end
+                visible
+              end
+
               def evict_traces(order:, count:, trace_type:)
                 return [] unless count.is_a?(Integer) && count.positive? && db_ready?
 
-                rows = Legion::Data::Model::Memory::Trace.where(agent_id:  @agent_id,
-                                                                tenant_id: @tenant_id).exclude(trace_type: 'firmware').exclude(trace_id: nil)
+                rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id).exclude(trace_id: nil)
+                rows = Legion::Extensions::Agentic::Memory::Trace::Quota.evictable_rows(rows: rows)
                 rows = rows.where(trace_type: trace_type.to_s) unless trace_type.nil?
                 ids = []
                 fallback = order == :confidence ? 0.0 : Time.at(0).utc
@@ -328,7 +340,7 @@ module Legion
                   ids << row[:trace_id]
                   break if ids.size == count
                 end
-                ids.select { |id| delete_trace(trace_id: id) == 1 }
+                ids.select { |id| delete_trace(trace_id: id, eviction: true) == 1 }
               rescue IOError, Sequel::Error, SystemCallError => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                  level: :warn, operation: :memory_shared_eviction)

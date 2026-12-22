@@ -10,6 +10,22 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
   let(:episodic_trace) { trace_helper.new_trace(type: :episodic, content_payload: { event: 'meeting' }, domain_tags: ['work']) }
   let(:firmware_trace) { trace_helper.new_trace(type: :firmware, content_payload: { directive_text: 'protect' }) }
 
+  it 'limits the in-memory quota to the active partition and preserves unresolved traces' do
+    first = store.write_trace(trace: semantic_trace.merge(unresolved: true, last_reinforced: Time.at(0)))
+    retained = store.write_trace(trace: episodic_trace)
+    foreign = store.write_trace(trace: firmware_trace.merge(partition_id: 'other', trace_type: :semantic))
+    quota = Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces: 2)
+    expect(quota.enforce!(store: store)).to eq(0)
+    expect(quota.within_limits?(store: store)).to be(true)
+
+    client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store)
+    Legion::Settings.with_overlay(extensions: { agentic: { memory: { quota: { max_traces: 1 } } } }) do
+      expect(client.enforce_quota(scheduled: true)).to include(success: true, evicted: 1, within_limits: true)
+    end
+    expect(store.trace(trace_id: retained)).to be_nil
+    expect(store.all_traces.map { |trace| trace[:trace_id] }).to contain_exactly(first, foreign)
+  end
+
   describe 'legacy storage arguments' do
     it 'accepts implicit trace hashes and ignores unrelated context on positional calls' do
       first = store.store(**semantic_trace)

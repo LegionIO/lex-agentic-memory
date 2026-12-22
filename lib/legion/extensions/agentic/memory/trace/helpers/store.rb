@@ -40,6 +40,7 @@ module Legion
                 @selection = selection
                 @dirty_trace_ids = Set.new
                 @deleted_trace_ids = Set.new
+                @quota_delete_ids = Set.new
                 @pending_links = Hash.new(0)
                 @persisted_trace_rows = {}
                 load_from_local
@@ -53,6 +54,7 @@ module Legion
 
                 @mutex.synchronize do
                   @deleted_trace_ids.delete(persisted_trace[:trace_id])
+                  @quota_delete_ids.delete(persisted_trace[:trace_id])
                   @dirty_trace_ids << persisted_trace[:trace_id]
                   @traces[persisted_trace[:trace_id]] = persisted_trace
                 end
@@ -150,6 +152,10 @@ module Legion
                 @mutex.synchronize { @traces.size }
               end
 
+              def quota_count(**)
+                @mutex.synchronize { quota_traces.size }
+              end
+
               def synchronize(**, &) = @mutex.synchronize(&)
 
               def firmware_traces(**)
@@ -181,6 +187,7 @@ module Legion
                 @mutex.synchronize do
                   @deleted_trace_ids.merge(@persisted_trace_rows.keys - snapshot.keys)
                   @deleted_trace_ids.subtract(snapshot.keys)
+                  @quota_delete_ids.clear
                   @traces = snapshot
                   @associations = Hash.new { |h, k| h[k] = Hash.new(0) }
                   @dirty_trace_ids = Set.new(@traces.keys)
@@ -228,13 +235,19 @@ module Legion
 
               private
 
+              def quota_traces
+                @traces.values.select { |trace| trace[:partition_id].to_s == @partition_id }
+              end
+
               def delete_ranked(count:, trace_type:, eviction:)
                 @mutex.synchronize do
                   victims = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(
-                    traces: @traces.values, count: count, eviction: eviction, trace_type: trace_type
+                    traces: quota_traces, count: count, eviction: eviction, trace_type: trace_type
                   )
                   ids = victims.map { |trace| trace[:trace_id] }
-                  @deleted_trace_ids.merge(ids.select { |id| @persisted_trace_rows.key?(id) })
+                  persisted = ids.select { |id| @persisted_trace_rows.key?(id) }
+                  @deleted_trace_ids.merge(persisted)
+                  @quota_delete_ids.merge(persisted)
                   remove_traces!(ids: ids.to_set) unless ids.empty?
                   ids
                 end

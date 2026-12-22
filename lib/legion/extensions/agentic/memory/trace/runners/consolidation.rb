@@ -134,9 +134,9 @@ module Legion
                          end
                 return { **result, deferred: true, reason: :shutting_down } if Legion::Settings[:client][:shutting_down]
 
-                log.debug("[memory] quota evicted=#{result[:evicted]} within_limits=#{result[:within_limits]}") if scheduled
-                { **result, success: true }
-              rescue Sequel::Error, IOError, Legion::JSON::ParseError, Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
+                quota_result(result: result, scheduled: scheduled, batch_size: trace[:local_batch_size])
+              rescue Sequel::Error, IOError, SystemCallError, Legion::JSON::ParseError,
+                     Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                  level: :warn, operation: :memory_quota)
                 { success: false, reason: :persistence_failed, within_limits: false }
@@ -246,6 +246,13 @@ module Legion
                 raise IOError, 'quota flush failed' if store.flush == false
 
                 { evicted: removed, within_limits: quota.within_limits?(store: store) }
+              end
+
+              def quota_result(result:, scheduled:, batch_size:)
+                log.debug("[memory] quota evicted=#{result[:evicted]} within_limits=#{result[:within_limits]}") if scheduled
+                return { **result, success: true } if result[:within_limits] || (scheduled && result[:evicted] == batch_size)
+
+                { **result, success: false, reason: :quota_blocked }
               end
 
               def cached_default_store

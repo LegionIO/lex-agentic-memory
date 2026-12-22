@@ -9,10 +9,10 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
   let(:store) { store_class.new }
   let(:runner) { Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store) }
 
-  def seed(count:, backend: store, **)
+  def seed(count:, backend: store, unresolved: false, **)
     ids = Array.new(count) do |index|
       trace = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(
-        type: :episodic, content_payload: { event: index }, partition_id: backend.partition_id, confidence: (count - index).fdiv(count)
+        type: :episodic, content_payload: { event: index }, partition_id: backend.partition_id, confidence: (count - index).fdiv(count), unresolved: unresolved
       )
       backend.write_trace(trace: trace.merge(last_reinforced: Time.utc(2026, 1, 1) + index))
     end
@@ -25,7 +25,50 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
     Legion::Settings.with_overlay({ extensions: { agentic: { memory: config } } }, &)
   end
 
+  it 'reduces 10,004 traces to the default limit without losing unresolved evidence' do
+    ids = seed(count: 10_004, unresolved: true)
+    expect(runner.enforce_quota(scheduled: true)).to include(success: false, reason: :quota_blocked, evicted: 0, within_limits: false)
+    expect(store_class.new.count).to eq(10_004)
+    ids[1, 4].each { |id| store.write_trace(trace: store.trace(trace_id: id).merge(unresolved: false)) }
+    store.flush
+
+    expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 4, within_limits: true)
+    reader = store_class.new
+    expect(reader.count).to eq(10_000)
+    expect(reader.trace(trace_id: ids.first)).to include(unresolved: true, content_payload: { event: 0 })
+    ids[1, 4].each { |id| expect(reader.trace(trace_id: id)).to be_nil }
+    expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 0, within_limits: true)
+  end
+
+  it 'rejects a staged quota deletion if the record becomes unresolved before flush' do
+    first = seed(count: 3).first
+    quota = Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces: 2)
+    expect(quota.enforce!(store: store)).to eq(1)
+    writer = store_class.new
+    writer.write_trace(trace: writer.trace(trace_id: first).merge(unresolved: true))
+    writer.flush
+    expect { store.flush }.to raise_error(Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict)
+    reader = store_class.new
+    expect(reader.count).to eq(3)
+    expect(reader.trace(trace_id: first)).to include(unresolved: true)
+  end
+
   %i[lru lowest_confidence].each do |policy|
+    it "rechecks unresolved evidence from another writer before #{policy} eviction" do
+      ids = seed(count: 4)
+      ids.reverse! if policy == :lowest_confidence
+      writer = store_class.new
+      writer.write_trace(trace: writer.trace(trace_id: ids.first).merge(unresolved: true))
+      writer.flush
+
+      with_quota(policy: policy) do
+        expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 2, within_limits: true)
+      end
+      reader = store_class.new
+      expect(reader.all_traces.map { |row| row[:trace_id] }).to contain_exactly(ids.first, ids.last)
+      expect(reader.trace(trace_id: ids.first)[:unresolved]).to be(true)
+    end
+
     it "evicts one configured #{policy} batch per scheduled call and resumes after restart" do
       ids = seed(count: 7)
       ids.reverse! if policy == :lowest_confidence
@@ -94,7 +137,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
   it 'reports staged overage but does not evict a committed record to make room for an uncommitted insert' do
     seed(count: 2)
     store.write_trace(trace: Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(type: :semantic, content_payload: {}))
-    with_quota { expect(runner.enforce_quota(scheduled: true)).to include(evicted: 0, within_limits: false) }
+    with_quota { expect(runner.enforce_quota(scheduled: true)).to include(success: false, reason: :quota_blocked, evicted: 0, within_limits: false) }
     expect(store.count).to eq(3)
     expect(store_class.new.count).to eq(2)
   end
@@ -228,8 +271,24 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
       store.write_trace(trace: record)
     end
     store.flush
-    with_quota(limit: 1) { expect(runner.enforce_quota(scheduled: true)).to include(evicted: 0, within_limits: false) }
+    with_quota(limit: 1) { expect(runner.enforce_quota(scheduled: true)).to include(success: false, reason: :quota_blocked, evicted: 0, within_limits: false) }
     expect(store_class.new.count).to eq(2)
+  end
+
+  it 'keeps committed progress and reports a blocked quota until evidence is resolved' do
+    ids = seed(count: 4)
+    ids.first(3).each { |id| store.write_trace(trace: store.trace(trace_id: id).merge(unresolved: true)) }
+    store.flush
+
+    with_quota do
+      expect(runner.enforce_quota).to include(success: false, reason: :quota_blocked, evicted: 1, within_limits: false)
+      expect(store_class.new.all_traces.map { |row| row[:trace_id] }).to match_array(ids.first(3))
+      expect(runner.enforce_quota(scheduled: true)).to include(success: false, reason: :quota_blocked, evicted: 0, within_limits: false)
+      store.write_trace(trace: store.trace(trace_id: ids.first).merge(unresolved: false))
+      store.flush
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 1, within_limits: true)
+      expect(store_class.new.all_traces.map { |row| row[:trace_id] }).to match_array(ids[1, 2])
+    end
   end
 
   it 'stops an explicit sweep between committed batches on shutdown' do
