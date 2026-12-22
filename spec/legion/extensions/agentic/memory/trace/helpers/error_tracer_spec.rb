@@ -1,186 +1,216 @@
 # frozen_string_literal: true
 
-require 'spec_helper'
+require 'legion/extensions/agentic/memory/trace/helpers/error_tracer'
+require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
+require 'legion/extensions/agentic/memory/trace/client'
+require 'legion/extensions/agentic/memory/trace/sqlite_context'
+require 'tmpdir'
 
 RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer do
+  include_context 'with local memory SQLite'
+
+  let(:client) { Legion::Extensions::Agentic::Memory::Trace::Client.new }
+  let(:config) { Legion::Extensions::Agentic::Memory.default_settings.merge(agent_id: 'agent-one') }
+  let(:marker) { 'private synthetic text' }
+  let(:event) do
+    {
+      message: marker, exception: { class: 'IOError', message: marker }, backtrace: [marker],
+      lex: 'data', caller: { function: 'save_record', file: marker }, user: marker, context: { identity: marker }
+    }
+  end
+
   before do
     stub_const('Legion::Logging::Hooks', Legion::Logging::Hooks.dup)
     Legion::Logging::Hooks.clear_hooks!
     described_class.instance_variable_set(:@hooks_registered, false)
-    described_class.instance_variable_set(:@active, false)
-    described_class.instance_variable_set(:@worker, nil)
+    allow(Legion::Settings).to receive(:[]).and_call_original
+    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: config })
+    described_class.setup
   end
 
   after do
-    described_class.shutdown if described_class.instance_variable_get(:@worker)
-    described_class.instance_variable_set(:@active, false)
+    described_class.shutdown
     described_class.instance_variable_set(:@hooks_registered, false)
   end
 
-  describe '.setup' do
-    it 'activates without raising' do
-      expect { described_class.setup }.not_to raise_error
-      expect(described_class.active?).to be true
-    end
-
-    it 'is idempotent' do
-      described_class.setup
-      described_class.setup
-      expect(described_class.active?).to be true
-    end
-
-    it 'uses native logging hooks without overriding the logger or duplicating callbacks across restarts' do
-      original = Legion::Logging.method(:error)
-      described_class.setup
-      described_class.shutdown
-      described_class.setup
-      expect(Legion::Logging.method(:error)).to eq(original)
-      expect(described_class).to receive(:record_trace).once.with('test', :error)
-      expect(described_class).to receive(:record_trace).once.with('fatal', :fatal)
-      Legion::Logging::Hooks.fire(:error, 'test', {})
-      Legion::Logging::Hooks.fire(:fatal, 'fatal', {})
-      described_class.shutdown
-      Legion::Logging::Hooks.fire(:error, 'inactive', {})
-    end
-
-    it 'starts a single background worker thread' do
-      described_class.setup
-      worker = described_class.instance_variable_get(:@worker)
-      expect(worker).to be_a(Thread)
-      expect(worker).to be_alive
-    end
+  def report(level: :error, payload: event, **)
+    Legion::Logging::Hooks.fire(level, marker, payload)
   end
 
-  describe '.active?' do
-    it 'returns false before setup' do
-      expect(described_class.active?).to be false
-    end
-
-    it 'returns true after setup' do
-      described_class.setup
-      expect(described_class.active?).to be true
-    end
+  it 'groups technical occurrences without retaining raw log data, starting a worker or replacing the logger' do
+    original = Legion::Logging.method(:error)
+    described_class.setup
+    3.times { report }
+    expect(described_class.status).to include(active: true, pending: 1, dropped: 0)
+    expect(described_class.instance_variable_get(:@pending).inspect).not_to include(marker)
+    expect(Thread.list.map(&:name)).not_to include('legion-error-tracer')
+    expect(described_class.flush).to include(success: true, durable: true, flushed: 1)
+    expect(described_class.shutdown).to include(success: true)
+    report
+    described_class.setup
+    expect(Legion::Logging.method(:error)).to eq(original)
+    report
+    described_class.flush
+    expect(described_class.recent[:faults]).to contain_exactly(
+      include(level: 'error', count: 4, component: 'data', operation: 'save_record', fault_class: 'IOError', resolved: false)
+    )
+    expect(described_class.recent.inspect).not_to include(marker)
+    expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).select_map(:content).join).not_to include(marker)
   end
 
-  describe 'record_trace (async dispatch via queue)' do
-    let(:store_dbl) { double('store', flush: nil) }
-    let(:runner_double) do
-      dbl = double('runner')
-      allow(dbl).to receive(:store_trace)
-      allow(dbl).to receive(:default_store).and_return(store_dbl)
-      dbl
+  it 'rejects paths, identity text and unbounded data in the technical fields' do
+    report(level: :fatal, payload: { operation: '/file/name', lex: 'operator@example.test', exception_class: 'x' * 1024 })
+    described_class.flush
+    expect(described_class.recent[:faults]).to contain_exactly(
+      include(level: 'fatal', count: 1, component: 'unknown', operation: 'unknown', fault_class: 'unknown')
+    )
+  end
+
+  it 'uses the active maintenance pass and respects live debounce settings' do
+    report
+    client.decay_cycle(maintenance: false)
+    expect(described_class.status[:pending]).to eq(1)
+    client.decay_cycle
+    expect(described_class.status[:pending]).to eq(0)
+    report
+    client.decay_cycle
+    expect(described_class.status[:pending]).to eq(1)
+    config[:error_tracer][:debounce_window] = 0
+    client.decay_cycle
+    expect(described_class.recent[:faults]).to contain_exactly(include(count: 2))
+    expect(client.decay_cycle(maintenance: false)).to include(total: 0)
+  end
+
+  it 'bounds pending groups, scheduled writes and persisted count with visible overflow' do
+    config[:error_tracer][:cleanup_threshold] = 2
+    config[:trace][:local_batch_size] = 1
+    config[:quota][:max_traces] = 1
+    %w[first second third].each { |name| report(payload: event.merge(operation: name)) }
+    expect(described_class.status).to include(pending: 2, dropped: 1)
+    expect(described_class.flush).to include(processed: 1, flushed: 1, dropped: 0)
+    expect(described_class.status).to include(pending: 1)
+    expect(described_class.shutdown).to include(success: true, flushed: 0, dropped: 2)
+    described_class.setup
+    expect(described_class.recent[:faults]).to contain_exactly(include(operation: 'first', count: 1))
+  end
+
+  it 'does not exceed the configured byte budget or silently lose its overflow count' do
+    config[:quota][:max_bytes] = 1
+    2.times { report }
+    expect(described_class.flush).to include(flushed: 0, dropped: 2)
+    expect(described_class.status).to include(pending: 0, dropped: 2)
+    expect(described_class.recent[:faults]).to be_empty
+  end
+
+  it 'retains failed shutdown batches and suppresses recursive logging while retrying' do
+    report
+    backend = described_class.instance_variable_get(:@store)
+    allow(backend).to receive(:persist).and_raise(Sequel::DatabaseError, marker)
+    expect(described_class).to receive(:handle_exception) do |error, **options|
+      expect(error.message).not_to include(marker)
+      expect(options[:level]).to eq(:warn)
     end
-    let(:write_queue) { Queue.new }
-
-    before do
-      described_class.instance_variable_set(:@active, true)
-      described_class.instance_variable_set(:@recent, {})
-      described_class.instance_variable_set(:@recent_mutex, Mutex.new)
-      described_class.instance_variable_set(:@runner, runner_double)
-      described_class.instance_variable_set(:@write_queue, write_queue)
+    expect(described_class.shutdown).to include(success: false, reason: :persistence_failed)
+    expect(described_class.status).to include(active: true, pending: 1)
+    allow(backend).to receive(:persist).and_call_original
+    expect(described_class.shutdown).to include(success: true, flushed: 1)
+    expect(described_class.status).to include(active: false, pending: 0)
+    described_class.setup
+    backend = described_class.instance_variable_get(:@store)
+    allow(backend).to receive(:persist).and_wrap_original do |method, **args|
+      report(level: :fatal)
+      method.call(**args)
     end
+    report
+    expect(described_class.flush).to include(success: true)
+    expect(described_class.status).to include(pending: 0)
+    expect(described_class.recent[:faults]).to contain_exactly(include(level: 'error', count: 2))
+  end
 
-    it 'enqueues a payload hash (fire-and-forget dispatch)' do
-      described_class.send(:record_trace, 'something broke', :error)
-      expect(write_queue.size).to eq(1)
-      payload = write_queue.pop
-      expect(payload).to be_a(Hash)
+  it 'keeps a concurrent occurrence for the next flush' do
+    report
+    backend = described_class.instance_variable_get(:@store)
+    allow(backend).to receive(:persist).and_wrap_original do |method, **args|
+      Fiber.new { report }.resume
+      method.call(**args)
     end
+    described_class.flush
+    expect(described_class.status).to include(pending: 1)
+    allow(backend).to receive(:persist).and_call_original
+    described_class.flush
+    expect(described_class.recent[:faults]).to contain_exactly(include(count: 2))
+  end
 
-    it 'enqueues a payload with expected keys' do
-      described_class.send(:record_trace, '[mycomponent] disk full', :error)
-      payload = write_queue.pop
-      expect(payload).to include(
-        type:            :episodic,
-        content_payload: '[mycomponent] disk full',
-        domain_tags:     %w[error mycomponent],
-        unresolved:      true
-      )
+  it 'requires a current recovery acknowledgment and prevents a different agent from reading or resolving it' do
+    report
+    described_class.flush
+    fault = described_class.recent[:faults].first
+    report
+    expect(described_class.recover(fault_id: fault[:fault_id], count: 1)).to include(success: false, reason: :pending)
+    described_class.flush
+    expect(described_class.recover(fault_id: fault[:fault_id], count: 1)).to include(success: false)
+    expect(described_class.recover(fault_id: fault[:fault_id], count: 2)).to include(success: true)
+    expect(described_class.recent[:faults]).to contain_exactly(include(resolved: true))
+    report
+    described_class.flush
+    expect(described_class.recent[:faults]).to contain_exactly(include(resolved: false, count: 3))
+    described_class.shutdown
+    config[:agent_id] = 'agent-two'
+    described_class.setup
+    expect(described_class.recent[:faults]).to be_empty
+    expect(described_class.recover(fault_id: fault[:fault_id], count: 3)).to include(success: false)
+    report
+    described_class.flush
+    expect(described_class.recent[:faults]).to contain_exactly(include(count: 1))
+  end
+
+  it 'excludes technical counters from recall and reinforcement even with a known row ID or partition' do
+    report
+    described_class.flush
+    row = Legion::Data::Model::Local::Memory::Trace.on(database: db).first
+    expect(row).to include(trace_type: 'operational_fault', origin: 'operational', reinforcement_count: 0)
+    expect(client.retrieve_by_type(type: :episodic)).to include(count: 0)
+    expect(client.retrieve_by_type(type: :operational_fault, agent_id: row[:partition_id])).to include(count: 0)
+    expect(client.trace(trace_id: row[:trace_id], agent_id: row[:partition_id])).to include(found: false)
+    expect(client.reinforce(trace_id: row[:trace_id], agent_id: row[:partition_id])).to include(found: false)
+    expect(client.retrieve_and_reinforce(agent_id: row[:partition_id])).to include(count: 0)
+    expect(client.store.all_traces).to be_empty
+    expect(client.decay_cycle).to include(decayed: 0, pruned: 0, total: 0)
+    expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).first).to eq(row)
+  end
+
+  it 'leaves memory-only operation bounded and never falls back to a shared trace backend' do
+    described_class.shutdown
+    allow(Legion::Data::Local).to receive(:connected?).and_return(false)
+    expect(Legion::Extensions::Agentic::Memory::Trace).not_to receive(:shared_store)
+    described_class.setup
+    report
+    expect(described_class.flush).to include(success: true, durable: false, flushed: 0)
+    expect(described_class.shutdown).to include(success: true, durable: false)
+  end
+
+  it 'excludes the precise legacy log envelope before the limit while preserving the row and ordinary error tags' do
+    rows = Legion::Data::Model::Local::Memory::Trace.on(database: db)
+    raw = "[Worker] #{marker}"
+    rows.insert(trace_id: 'legacy', partition_id: 'agent-one', trace_type: 'episodic', origin: 'direct_experience',
+                domain_tags: Legion::JSON.dump(%w[error worker]), content: raw, unresolved: true, created_at: Time.now.utc)
+    inserted = client.store_trace(type: :episodic, content_payload: 'a manually reported defect',
+                                  domain_tags: %w[error worker], unresolved: true)
+    scoped = client.store_trace(agent_id: 'agent-one', identity: 'person', type: :episodic, content_payload: raw,
+                                domain_tags: %w[error partner:person], unresolved: true)
+    expect(scoped).to include(stored: true)
+    expect(client.trace(trace_id: 'legacy')).to include(found: false)
+    expect(client.reinforce(trace_id: 'legacy')).to include(found: false)
+    expect(client.retrieve_ranked(trace_ids: ['legacy'])).to include(traces: [])
+    expect(client.retrieve_by_domain(agent_id: 'agent-one', domain_tag: 'error', limit: 1)[:traces])
+      .to contain_exactly(include(trace_id: inserted[:trace_id]))
+    config[:quota][:max_traces] = 1
+    expect(client.enforce_quota(scheduled: true)).to include(success: false, reason: :quota_blocked)
+    Dir.mktmpdir('technical-snapshot') do |directory|
+      config[:snapshot][:directory] = directory
+      saved = Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.save_snapshot(agent_id: 'agent-one', runtime: true)
+      expect(File.binread(saved.fetch(:path))).not_to include(marker)
     end
-
-    it 'uses fatal valence and intensity for :fatal level' do
-      described_class.send(:record_trace, 'total meltdown', :fatal)
-      payload = write_queue.pop
-      expect(payload).to include(
-        emotional_valence:   -0.8,
-        emotional_intensity: 0.9,
-        confidence:          0.9
-      )
-    end
-
-    it 'reads the current error and fatal scores and honors a zero debounce window' do
-      overrides = { fatal_intensity: 0.5, error_valence: 0, error_intensity: 0, confidence: 0, debounce_window: 0 }
-      Legion::Settings.with_overlay(extensions: { agentic: { memory: { error_tracer: overrides } } }) do
-        2.times { described_class.send(:record_trace, 'repeat', :error) }
-        described_class.send(:record_trace, 'fatal', :fatal)
-      end
-      expect(write_queue.size).to eq(3)
-      2.times { expect(write_queue.pop).to include(emotional_intensity: 0, emotional_valence: 0, confidence: 0) }
-      expect(write_queue.pop).to include(emotional_intensity: 0.5, emotional_valence: -0.8, confidence: 0)
-    end
-
-    it 'uses the configured number of characters to group repeated messages' do
-      Legion::Settings.with_overlay(extensions: { agentic: { memory: { error_tracer: { debounce_prefix_length: 3 } } } }) do
-        described_class.send(:record_trace, 'abc-one', :error)
-        described_class.send(:record_trace, 'abc-two', :error)
-        described_class.send(:record_trace, 'def-two', :error)
-      end
-      expect(write_queue.size).to eq(2)
-    end
-
-    it 'applies a changed debounce window to the next message' do
-      live = Legion::Extensions::Agentic::Memory.default_settings[:error_tracer]
-      allow(Legion::Settings).to receive(:[]).and_call_original
-      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { error_tracer: live } })
-      now = Time.utc(2026, 12, 19)
-      allow(Time).to receive(:now).and_return(now)
-      described_class.send(:record_trace, 'same', :error)
-      allow(Time).to receive(:now).and_return(now + 2)
-      described_class.send(:record_trace, 'same', :error)
-      expect(write_queue.size).to eq(1)
-      live[:debounce_window] = 1
-      described_class.send(:record_trace, 'same', :error)
-      expect(write_queue.size).to eq(2)
-    end
-
-    it 'does not enqueue (debounced) when same message is within the window' do
-      described_class.send(:record_trace, 'repeated error', :error)
-      described_class.send(:record_trace, 'repeated error', :error)
-      expect(write_queue.size).to eq(1)
-    end
-
-    it 'returns nil for blank messages without raising' do
-      expect(described_class.send(:record_trace, '', :error)).to be_nil
-      expect(write_queue.size).to eq(0)
-    end
-
-    it 'does not propagate errors from store_trace' do
-      allow(runner_double).to receive(:store_trace).and_raise(IOError, 'db down')
-      expect(described_class).to receive(:handle_exception).with(
-        an_instance_of(Legion::Extensions::Agentic::Memory::Trace::StorageError), level: :warn, operation: :memory_error_trace_write
-      )
-      described_class.send(:record_trace, 'store failure', :error)
-      write_queue.push(:stop)
-
-      expect { described_class.send(:drain_queue) }.not_to raise_error
-      expect(runner_double).to have_received(:store_trace).once
-      expect(write_queue).to be_empty
-    end
-
-    it 'the background worker calls store_trace with the enqueued payload' do
-      described_class.send(:record_trace, '[mycomponent] disk full', :error)
-      write_queue.push(:stop)
-      described_class.send(:drain_queue)
-
-      expect(runner_double).not_to have_received(:default_store)
-      expect(runner_double).to have_received(:store_trace).with(
-        hash_including(
-          type:            :episodic,
-          content_payload: '[mycomponent] disk full',
-          domain_tags:     %w[error mycomponent],
-          unresolved:      true
-        )
-      )
-    end
+    expect(rows.where(trace_id: 'legacy').first).to include(content: raw, unresolved: true, reinforcement_count: 0)
   end
 end

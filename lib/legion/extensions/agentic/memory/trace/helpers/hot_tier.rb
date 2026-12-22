@@ -20,7 +20,7 @@ module Legion
               # Cache a trace in the Redis hot tier.
               def cache_trace(trace, tenant_id: nil, agent_id: nil, **)
                 return unless available?
-                return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
+                return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_trace?(trace: trace)
 
                 ttl = Legion::Extensions::Agentic::Memory.settings[:trace][:hot_ttl]
                 scope = cache_scope_id(trace, tenant_id: tenant_id, agent_id: agent_id)
@@ -45,7 +45,8 @@ module Legion
                 data = cache_hgetall(key)
                 return nil if data.nil? || data.empty?
 
-                deserialize_trace(data)
+                trace = deserialize_trace(data)
+                trace if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_trace?(trace: trace)
               end
 
               # Evict a trace from the hot tier and remove it from the sorted-set index.

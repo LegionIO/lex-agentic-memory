@@ -45,6 +45,14 @@ module Legion
 
               TIMESTAMPS = %i[created_at last_reinforced last_decayed].freeze
 
+              def bound_to?(database:, **)
+                @local_db.equal?(database)
+              end
+
+              def pending_changes?(**)
+                @mutex.synchronize { @dirty_trace_ids.any? || @deleted_trace_ids.any? || @pending_links.any? }
+              end
+
               def save_to_local(**)
                 db = Legion::Extensions::Agentic::Memory::Trace.local_database
                 # A missing handle is a normal no-op only for an unbound store.
@@ -85,9 +93,13 @@ module Legion
 
                 @mutex.synchronize do
                   rows = @scope.rows(db: @local_db)
+                  rows = history_rows(rows: rows) unless @identity
                   @local_db.transaction do
                     selected_rows(rows: rows).each do |row|
-                      @traces[row[:trace_id]] = deserialize_trace_from_db(row)
+                      trace = deserialize_trace_from_db(row)
+                      next if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
+
+                      @traces[row[:trace_id]] = trace
                       # Use the exact on-disk text for compare-and-set. Older
                       # installations wrote timestamps without an offset.
                       TIMESTAMPS.each { |field| row[field] = row.delete(:"raw_#{field}") }
@@ -113,6 +125,22 @@ module Legion
               end
 
               private
+
+              # Suppress historical log messages before ranking or limiting.
+              # Quota still counts these protected rows in their original scope.
+              def history_rows(rows:)
+                rows.where(Sequel.lit(<<~SQL))
+                  CASE WHEN trace_type = 'episodic' AND origin = 'direct_experience' AND unresolved = 1
+                            AND json_valid(domain_tags) AND length(content) > 0 THEN
+                    NOT (json_array_length(domain_tags) = 2 AND json_extract(domain_tags, '$[0]') = 'error'
+                         AND CASE WHEN json_valid(content) THEN json_type(content) NOT IN ('array', 'object') ELSE 1 END
+                         AND json_extract(domain_tags, '$[1]') = CASE
+                           WHEN substr(content, 1, 1) = '[' AND instr(content, ']') > 2
+                             THEN lower(substr(content, 2, instr(content, ']') - 2))
+                           ELSE 'unknown' END)
+                  ELSE 1 END
+                SQL
+              end
 
               def selected_rows(rows:)
                 rows = rows.select_append(*TIMESTAMPS.map { |field| Sequel.cast(field, String).as(:"raw_#{field}") })

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/agentic/memory/trace/helpers/scoped_access'
+require 'legion/extensions/agentic/memory/trace/helpers/error_tracer'
 require 'legion/extensions/agentic/memory/trace/quota'
 
 module Legion
@@ -45,12 +46,15 @@ module Legion
                 store ||= default_store
                 policy = Legion::Extensions::Agentic::Memory.settings[:trace]
                 Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
+                Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer.flush(force: false) if publish && !Legion::Settings[:client][:shutting_down]
                 decayed = 0
                 pruned = 0
                 total = maintenance_count(store)
                 now = Time.now.utc
 
-                store.all_traces.each_slice(policy[:local_batch_size]) do |batch|
+                traces = store.all_traces
+                publish &&= traces.size == total
+                traces.each_slice(policy[:local_batch_size]) do |batch|
                   if Legion::Settings[:client][:shutting_down]
                     return { deferred: true, reason: :shutting_down, decayed: decayed, pruned: pruned, total: total, remaining: store.count }
                   end

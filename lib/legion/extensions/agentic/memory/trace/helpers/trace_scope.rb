@@ -46,6 +46,27 @@ module Legion
                 valid_tags?(tags: tags) && !private_tags?(tags: tags)
               end
 
+              def self.public_trace?(trace:, **)
+                public_tags?(tags: trace[:domain_tags]) && !operational_trace?(trace: trace)
+              end
+
+              # Earlier logging hooks emitted exactly two tags. The second
+              # came from the bracketed component, or the literal fallback.
+              # A user's tagged issue, correction or structured observation
+              # is distinct from that legacy log envelope.
+              def self.operational_trace?(trace:, **)
+                return true if trace[:trace_type].to_s == 'operational_fault'
+                return false unless trace[:trace_type].to_s == 'episodic' && trace[:origin].to_s == 'direct_experience' && trace[:unresolved] == true
+
+                tags = trace[:domain_tags]
+                return false unless tags.is_a?(Array) && tags.size == 2 && tags.first == 'error' && !private_tags?(tags: tags)
+
+                message = trace[:content_payload] || trace[:content]
+                return false unless message.is_a?(String) && !message.empty? && message.valid_encoding?
+
+                tags.last == (message[/\A\[([^\]]+)\]/, 1] || 'unknown').downcase
+              end
+
               def self.private_tags?(tags:, **)
                 Array(tags).any? { |tag| tag.to_s.match?(/\A(?:partner|owner):/i) }
               end
@@ -63,6 +84,7 @@ module Legion
               # SQLite's LIKE is case insensitive; compare exact tag values instead.
               def rows(db:, **)
                 rows = Legion::Data::Model::Local::Memory::Trace.on(database: db).where(partition_id: agent_id)
+                rows = rows.exclude(trace_type: 'operational_fault')
                 rows = rows.where(Sequel.lit("CASE WHEN json_valid(domain_tags) THEN json_type(domain_tags) = 'array' ELSE domain_tags IS NULL END"))
                 rows = rows.where(Sequel.lit("NOT EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE type != 'text')"))
                 rows = rows.where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value IN (?, ?))', *@owner_tags)) if identity

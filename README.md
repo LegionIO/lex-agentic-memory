@@ -85,6 +85,11 @@ continues in owner-key order and wraps once. A corrupt revision in a combined
 selection suspends both scheduling flags for that revision. Omitting these
 options keeps the original pending-only selection.
 
+A preparation that returns `nil` and leaves both the encoded snapshot and
+its scheduling fields unchanged preserves the revision and update time.
+Changed retry times, repaired scheduling fields and accepted claims still
+commit in the same transaction.
+
 ## Semantic partner memory
 
 `Legion::Extensions::Agentic::Memory::PartnerKnowledge` reduces structured
@@ -253,6 +258,12 @@ Retry on the original connection or reconcile against a fresh store before
 marking the work complete. A memory-only store without local storage returns
 `false` from `flush`. The shared SQL store writes through and its flush is a no-op.
 
+After a host reconnect, the default client opens a clean view on the active
+SQLite connection and invalidates the previous decay measurement. It loads
+only rows already in the selected file. A stale view with uncommitted changes
+or an explicitly supplied store stays pinned. Its client reports a storage
+failure while the original handle is unavailable.
+
 ## Settings
 
 Set `extensions.agentic.memory.snapshot.enabled` to `true` to opt into public
@@ -310,8 +321,8 @@ and controls automatic snapshot eligibility.
 
 Changing the configured agent, tenant or backend selects a fresh default
 store on the next use. Pass a store explicitly to keep a client bound to that
-store. Save any in-memory work before switching. Hook registration uses the
-startup switches. Existing hooks check the current policy on each event.
+store. Save any in-memory work before switching. Snapshot hooks check the
+current policy on each event.
 Set `snapshot.max_count` to a positive integer to change how many snapshots
 to keep per agent and snapshot kind. The default is 10.
 
@@ -396,17 +407,35 @@ The `persistent_store` section controls unkeyed SQL records. The default
 `default_limit` is 50 rows, `min_confidence` is 0 and `default_confidence`
 is 1. Per-call arguments take precedence, including zero.
 
-### Error traces
+### Operational errors
 
-The `error_tracer` section groups log events by severity and the first
-`debounce_prefix_length` characters (101 by default). The `debounce_window`
-defaults to 60 seconds. Set it to zero to keep repeated events.
-`cleanup_threshold` defaults to 500 entries and `shutdown_timeout` to
-5 seconds. Both, and the prefix length, must be positive integers.
-The initial `confidence` is 0.9. By default `error_valence` and
-`error_intensity` are -0.6 and 0.7, while `fatal_valence` and
-`fatal_intensity` are -0.8 and 0.9. Valence ranges from -1 to 1.
-Intensity and confidence range from 0 to 1.
+When the host enables Memory tracing, the normal logging hooks group failures
+by severity, component, operation and exception class. Memory keeps a counter
+and first and last occurrence times. It discards log text, caller paths,
+exception messages, stacks and user context. The local SQLite partition is
+specific to the configured agent and tenant. Its counters cannot participate
+in ordinary history, reinforcement, personal learning or snapshots.
+
+The existing decay actor flushes at most one local batch per pass.
+`error_tracer.debounce_window` sets the minimum interval between automatic
+flushes in seconds (60 by default). Repeat occurrences increment the counter.
+`cleanup_threshold` caps pending and stored groups at 500 by default.
+The configured trace count and byte limits also bound the operational
+partition. `debounce_prefix_length` now limits each technical label to 101
+bytes by default. Invalid labels become `unknown`. Legacy confidence, affect
+and worker timeout options remain accepted and have no scoring effect.
+
+`Trace::Helpers::ErrorTracer.status` reports pending groups and dropped
+occurrences. `recent` returns scoped technical counters. A verified recovery
+can call `recover(fault_id:, count:)` with the observed count. An intervening
+failure invalidates that acknowledgment. Cooperating hosts drain pending
+groups before shutdown or reload and can retry a failed write. Without local
+SQLite the counters stay in memory and the flush reports `durable: false`.
+
+Existing unresolved direct-experience episodes in the old logger format
+remain stored and protected. Reads suppress plain-text rows with exactly
+the original `error` and derived component tags. Ordinary tagged records
+remain eligible for their usual scoped reads.
 
 ## Scoped retrieval and decay
 

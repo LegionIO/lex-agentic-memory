@@ -36,6 +36,9 @@ module Legion
                   @shared_store = create_store(config: config)
                   @store_config = config.transform_values(&:dup).freeze
                   @maintenance_summary = nil
+                elsif !current_binding?(store: @shared_store)
+                  @maintenance_summary = nil
+                  @shared_store = reconnect_local_store(config: config)
                 end
                 @shared_store
               end
@@ -43,7 +46,14 @@ module Legion
 
             def cached_store(**)
               config = storage_config
-              @store_lock.synchronize { @shared_store if @store_config == config }
+              @store_lock.synchronize { @shared_store if @store_config == config && current_binding?(store: @shared_store) }
+            end
+
+            def current_binding?(store:, **)
+              return true unless store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
+              return true if store.bound_to?(database: nil)
+
+              local_data_connected? && store.bound_to?(database: local_data_connection)
             end
 
             # Scoped data is never delegated to the shared cache or SQL backend.
@@ -57,13 +67,13 @@ module Legion
               config = storage_config
               return unless agent_id && agent_id.to_s == config[:agent_id].to_s
 
-              @store_lock.synchronize { @maintenance_summary if @store_config == config }
+              @store_lock.synchronize { @maintenance_summary if @store_config == config && current_binding?(store: @shared_store) }
             end
 
             def record_maintenance_summary(summary:, store: nil, **)
               config = storage_config
               @store_lock.synchronize do
-                next unless store && @shared_store.equal?(store) && @store_config == config
+                next unless store && @shared_store.equal?(store) && @store_config == config && current_binding?(store: store)
                 next if @maintenance_summary && @maintenance_summary[:maintained_at] > summary[:maintained_at]
 
                 @maintenance_summary = summary.slice(:decayed, :pruned, :total, :remaining)
@@ -80,6 +90,20 @@ module Legion
             end
 
             private
+
+            # A host reload replaces the SQLite handle even on the same path.
+            # Reopen a clean view only. Never copy a cached row or a pending
+            # write into a different connection, partition or fallback backend.
+            def reconnect_local_store(config:)
+              database = local_database
+              if database && !@shared_store.pending_changes?
+                fresh = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: config[:agent_id].to_s)
+                return fresh if fresh.bound_to?(database: database) && current_binding?(store: fresh) && !@shared_store.pending_changes?
+              end
+
+              raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,
+                    'local store cannot be rebound'
+            end
 
             def storage_config
               memory = Legion::Extensions::Agentic::Memory.settings

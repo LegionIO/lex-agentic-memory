@@ -33,6 +33,7 @@ module Legion
                 @associations = {}
                 @dirty_ids    = Set.new
                 @deleted_ids  = Set.new
+                @legacy_fault_ids = Set.new
                 @assoc_dirty  = false
                 @partition_id = (partition_id || Legion::Extensions::Agentic::Memory.settings[:agent_id]).to_s.dup.freeze
                 # Global legacy cache keys cannot establish agent ownership and must not be hydrated.
@@ -42,13 +43,15 @@ module Legion
               end
 
               def write_trace(trace:, **)
-                return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
+                return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_trace?(trace: trace)
 
                 normalized_trace = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.normalize_trace_affect(trace)
                 normalized_trace[:partition_id] ||= @partition_id
                 return unless normalized_trace[:partition_id].to_s == @partition_id
 
                 @mutex.synchronize do
+                  return if @legacy_fault_ids.include?(normalized_trace[:trace_id])
+
                   @deleted_ids.delete(normalized_trace[:trace_id])
                   @traces[normalized_trace[:trace_id]] = normalized_trace
                   @dirty_ids << normalized_trace[:trace_id]
@@ -61,7 +64,11 @@ module Legion
               end
 
               def delete_trace(trace_id:, **)
-                @mutex.synchronize { remove_traces!(ids: Set[trace_id]) }
+                @mutex.synchronize do
+                  return 0 if @legacy_fault_ids.include?(trace_id)
+
+                  remove_traces!(ids: Set[trace_id])
+                end
                 1
               end
 
@@ -138,6 +145,10 @@ module Legion
                 @traces.size
               end
 
+              def quota_count(**)
+                @mutex.synchronize { @traces.size + @legacy_fault_ids.size }
+              end
+
               def synchronize(**, &) = @mutex.synchronize(&)
 
               def firmware_traces(**)
@@ -200,6 +211,7 @@ module Legion
               # Pull latest state from cache
               def reload(**)
                 @traces.clear
+                @legacy_fault_ids.clear
                 @associations = {}
                 @dirty_ids.clear
                 @deleted_ids.clear
@@ -214,6 +226,17 @@ module Legion
                 "#{@cache_prefix}trace:#{trace_id}"
               end
 
+              def cached_trace(id)
+                trace = cache_get(trace_key(id))
+                return unless trace.is_a?(Hash) && trace[:trace_id] == id
+                return if trace[:partition_id] && trace[:partition_id].to_s != @partition_id
+                return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
+                return trace unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
+
+                @legacy_fault_ids << id
+                nil
+              end
+
               def load_index
                 legacy_index = cache_get('legion:memory:trace_index')
                 if legacy_index.is_a?(Array) && !legacy_index.empty?
@@ -225,10 +248,8 @@ module Legion
 
                 loaded = 0
                 index.each do |id|
-                  trace = cache_get(trace_key(id))
-                  next unless trace.is_a?(Hash) && trace[:trace_id] == id
-                  next if trace[:partition_id] && trace[:partition_id].to_s != @partition_id
-                  next unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
+                  trace = cached_trace(id)
+                  next unless trace
 
                   @traces[id] = trace
                   loaded += 1
@@ -306,7 +327,8 @@ module Legion
               def flush_index(ttl:)
                 return if @dirty_ids.empty? && @deleted_ids.empty?
 
-                raise IOError, 'memory cache index write failed' unless cache_set("#{@cache_prefix}index", @traces.keys, ttl: ttl)
+                ids = @traces.keys + @legacy_fault_ids.to_a
+                raise IOError, 'memory cache index write failed' unless cache_set("#{@cache_prefix}index", ids, ttl: ttl)
               end
 
               def strip_default_procs(hash)

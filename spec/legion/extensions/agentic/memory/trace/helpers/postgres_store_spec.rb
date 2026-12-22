@@ -14,6 +14,20 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
   let(:store) { described_class.new(tenant_id: tenant_id) }
   let(:trace_helper) { Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace }
 
+  it 'suppresses legacy log payloads from SQL reads before selecting the returned page' do
+    id = store.write_trace(trace: episodic_trace)
+    rows = Legion::Data::Model::Memory::Trace.where(trace_id: id)
+    rows.update(domain_tags: Legion::JSON.dump(%w[error worker]), content: '[Worker] historical failure', unresolved: true, strength: 1.0)
+    visible = trace_helper.new_trace(type: :episodic, content_payload: 'operator report', domain_tags: %w[error worker], unresolved: true)
+    expect(store.write_trace(trace: visible)).to eq(visible[:trace_id])
+    expect(store.trace(trace_id: id)).to be_nil
+    expect(store.record_coactivation!(trace_id_a: id, trace_id_b: visible[:trace_id])).to be(false)
+    expect(store.update_trace(trace_id: id, fields: { reinforcement_count: 2 })).to be_nil
+    expect(store.traces_by_domain(domain_tag: 'error', limit: 1)).to contain_exactly(include(trace_id: visible[:trace_id]))
+    expect(store.all_traces).to contain_exactly(include(trace_id: visible[:trace_id]))
+    expect(rows.get(:content)).to eq('[Worker] historical failure')
+  end
+
   let(:semantic_trace) do
     trace_helper.new_trace(
       type:            :semantic,

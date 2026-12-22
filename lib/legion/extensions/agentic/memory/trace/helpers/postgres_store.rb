@@ -46,7 +46,7 @@ module Legion
               # Returns the trace_id on success, nil if the DB is not ready.
               def write_trace(trace:, **)
                 return if trace[:trace_id].nil?
-                return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
+                return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_trace?(trace: trace)
 
                 return nil unless db_ready?
 
@@ -120,7 +120,7 @@ module Legion
                                     **)
                 return [] unless db_ready?
 
-                origin = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: trace_id).select(:domain_tags).first
+                origin = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: trace_id).first
                 return [] unless origin && public_tags?(row: origin)
 
                 links = Legion::Data::Model::Memory::Association.where(tenant_id: @tenant_id)
@@ -207,7 +207,7 @@ module Legion
                   # Lock in a stable order. A caller using the old positional
                   # protocol must pass the same ownership checks as a runner.
                   rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: ids)
-                  endpoints = rows.select(:trace_id, :domain_tags).order(:trace_id).for_update.all
+                  endpoints = rows.select(:trace_id, :domain_tags, :trace_type, :unresolved, :origin, :content).order(:trace_id).for_update.all
                   next false unless endpoints.size == 2 && endpoints.all? { |row| public_tags?(row: row) }
 
                   now = Time.now.utc
@@ -377,6 +377,11 @@ module Legion
                 raw = row[:domain_tags]
                 tags = raw.nil? ? [] : Legion::JSON.load(raw)
                 return false unless tags.is_a?(Array) && Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: tags)
+
+                if tags.first == 'error' && row[:unresolved]
+                  trace = { domain_tags: tags, trace_type: row[:trace_type], origin: row[:origin], unresolved: true, content: parse_json_or_raw(row[:content]) }
+                  return false if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
+                end
 
                 domain_tag.nil? || tags.include?(domain_tag)
               rescue Legion::JSON::ParseError => e

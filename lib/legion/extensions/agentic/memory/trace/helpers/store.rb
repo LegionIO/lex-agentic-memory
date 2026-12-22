@@ -47,6 +47,8 @@ module Legion
               end
 
               def write_trace(trace:, **)
+                return if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
+
                 persisted_trace = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.normalize_trace_affect(trace)
                 persisted_trace[:partition_id] ||= @partition_id
                 raise ArgumentError, 'mismatched trace owner' unless @scope.permits?(tags: persisted_trace[:domain_tags])
@@ -182,6 +184,7 @@ module Legion
                   next unless trace.is_a?(Hash) && trace[:trace_id]
 
                   return false if trace[:partition_id] && trace[:partition_id].to_s != @partition_id
+                  return false if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
 
                   restored = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.normalize_trace_affect(trace)
                   restored[:partition_id] ||= @partition_id

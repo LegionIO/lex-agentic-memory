@@ -86,7 +86,7 @@ module Legion
                 result = yield state
                 # A deferred attempt can advance its retry time without
                 # returning a claim. Persist that change in the same transaction.
-                persist_state!(state: state, row: row, owner: row[:owner_key])
+                persist_state!(state: state, row: row, owner: row[:owner_key], skip_unchanged: result.nil?)
                 result
               end
             rescue Legion::Extensions::Agentic::Memory::WorkRepository::InvalidSnapshot => e
@@ -105,14 +105,16 @@ module Legion
 
           # Share the index projection with ordinary observations so a lease,
           # retry or withdrawal never diverges from its persisted snapshot.
-          def persist_state!(state:, row:, owner:)
+          def persist_state!(state:, row:, owner:, skip_unchanged: false)
             snapshot = encode_snapshot(state: state, owner: owner)
             values = {
-              snapshot:   snapshot,
-              pending:    state[:contexts].any? { |context| context[:pending] },
-              work_due:   state[:contexts].filter_map { |context| context[:work_due] }.min,
-              updated_at: Time.now.to_i
+              snapshot: snapshot,
+              pending:  state[:contexts].any? { |context| context[:pending] },
+              work_due: state[:contexts].filter_map { |context| context[:work_due] }.min
             }
+            return if skip_unchanged && row && values.all? { |key, value| row[key] == value }
+
+            values[:updated_at] = Time.now.to_i
             return @minds.on(database: @db).insert(values.merge(agent_key: @agent_key, owner_key: owner)) unless row
 
             current = work_rows.where(owner_key: owner, revision: row[:revision])

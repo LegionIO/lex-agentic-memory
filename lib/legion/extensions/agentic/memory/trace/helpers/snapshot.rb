@@ -330,8 +330,10 @@ module Legion
                   return { success: false, reason: :local_store_unavailable } unless db
 
                   db.transaction(mode: :immediate) do
+                    scope = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(agent_id: agent_id)
+                    next { success: false, reason: :existing_state } unless scope.rows(db: db).empty?
+
                     store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: agent_id)
-                    next { success: false, reason: :existing_state } unless store.traces.empty?
                     next { success: false, reason: :restore_failed } unless store.restore_traces!(traces: traces)
 
                     { success: true }
@@ -395,7 +397,7 @@ module Legion
 
                 def private_trace?(trace:)
                   return true unless trace.is_a?(Hash)
-                  return true unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
+                  return true unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_trace?(trace: trace)
 
                   private_fields?(value: trace, depth: 0)
                 end
