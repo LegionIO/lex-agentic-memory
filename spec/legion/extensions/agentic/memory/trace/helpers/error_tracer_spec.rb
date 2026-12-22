@@ -3,32 +3,18 @@
 require 'spec_helper'
 
 RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer do
-  # Capture originals before any example runs so we can restore after each
-  original_error = Legion::Logging.method(:error)
-  original_fatal = Legion::Logging.method(:fatal)
-
   before do
-    # Reset state between examples
-    described_class.instance_variable_set(:@active, nil)
-    described_class.instance_variable_set(:@recent, nil)
-    described_class.instance_variable_set(:@recent_mutex, nil)
-    described_class.instance_variable_set(:@runner, nil)
-    described_class.instance_variable_set(:@write_queue, nil)
-    old_worker = described_class.instance_variable_get(:@worker)
-    old_worker&.kill
+    stub_const('Legion::Logging::Hooks', Legion::Logging::Hooks.dup)
+    Legion::Logging::Hooks.clear_hooks!
+    described_class.instance_variable_set(:@hooks_registered, false)
+    described_class.instance_variable_set(:@active, false)
     described_class.instance_variable_set(:@worker, nil)
   end
 
   after do
-    # Restore logging singleton methods to prevent cross-test side effects
-    Legion::Logging.define_singleton_method(:error, &original_error)
-    Legion::Logging.define_singleton_method(:fatal, &original_fatal)
-    # Stop worker thread if still alive
-    worker = described_class.instance_variable_get(:@worker)
-    if worker&.alive?
-      described_class.instance_variable_get(:@write_queue)&.push(:stop)
-      worker.join(1)
-    end
+    described_class.shutdown if described_class.instance_variable_get(:@worker)
+    described_class.instance_variable_set(:@active, false)
+    described_class.instance_variable_set(:@hooks_registered, false)
   end
 
   describe '.setup' do
@@ -41,6 +27,20 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
       described_class.setup
       described_class.setup
       expect(described_class.active?).to be true
+    end
+
+    it 'uses native logging hooks without overriding the logger or duplicating callbacks across restarts' do
+      original = Legion::Logging.method(:error)
+      described_class.setup
+      described_class.shutdown
+      described_class.setup
+      expect(Legion::Logging.method(:error)).to eq(original)
+      expect(described_class).to receive(:record_trace).once.with('test', :error)
+      expect(described_class).to receive(:record_trace).once.with('fatal', :fatal)
+      Legion::Logging::Hooks.fire(:error, 'test', {})
+      Legion::Logging::Hooks.fire(:fatal, 'fatal', {})
+      described_class.shutdown
+      Legion::Logging::Hooks.fire(:error, 'inactive', {})
     end
 
     it 'starts a single background worker thread' do
@@ -102,9 +102,45 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
       described_class.send(:record_trace, 'total meltdown', :fatal)
       payload = write_queue.pop
       expect(payload).to include(
-        emotional_valence:   Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer::FATAL_VALENCE,
-        emotional_intensity: Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer::FATAL_INTENSITY
+        emotional_valence:   -0.8,
+        emotional_intensity: 0.9,
+        confidence:          0.9
       )
+    end
+
+    it 'reads the current error and fatal scores and honors a zero debounce window' do
+      overrides = { fatal_intensity: 0.5, error_valence: 0, error_intensity: 0, confidence: 0, debounce_window: 0 }
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { error_tracer: overrides } } }) do
+        2.times { described_class.send(:record_trace, 'repeat', :error) }
+        described_class.send(:record_trace, 'fatal', :fatal)
+      end
+      expect(write_queue.size).to eq(3)
+      2.times { expect(write_queue.pop).to include(emotional_intensity: 0, emotional_valence: 0, confidence: 0) }
+      expect(write_queue.pop).to include(emotional_intensity: 0.5, emotional_valence: -0.8, confidence: 0)
+    end
+
+    it 'uses the configured number of characters to group repeated messages' do
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { error_tracer: { debounce_prefix_length: 3 } } } }) do
+        described_class.send(:record_trace, 'abc-one', :error)
+        described_class.send(:record_trace, 'abc-two', :error)
+        described_class.send(:record_trace, 'def-two', :error)
+      end
+      expect(write_queue.size).to eq(2)
+    end
+
+    it 'applies a changed debounce window to the next message' do
+      live = Legion::Extensions::Agentic::Memory.default_settings[:error_tracer]
+      allow(Legion::Settings).to receive(:[]).and_call_original
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { error_tracer: live } })
+      now = Time.utc(2026, 12, 19)
+      allow(Time).to receive(:now).and_return(now)
+      described_class.send(:record_trace, 'same', :error)
+      allow(Time).to receive(:now).and_return(now + 2)
+      described_class.send(:record_trace, 'same', :error)
+      expect(write_queue.size).to eq(1)
+      live[:debounce_window] = 1
+      described_class.send(:record_trace, 'same', :error)
+      expect(write_queue.size).to eq(2)
     end
 
     it 'does not enqueue (debounced) when same message is within the window' do
@@ -119,46 +155,24 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     end
 
     it 'does not propagate errors from store_trace' do
-      worker_queue = Queue.new
-      described_class.instance_variable_set(:@write_queue, worker_queue)
-      allow(runner_double).to receive(:store_trace).and_raise(StandardError, 'db down')
-
-      # rubocop:disable-next ThreadSafety/NewThread
-      worker = Thread.new do
-        payload = worker_queue.pop
-        break if payload == :stop
-
-        runner_double.store_trace(**payload)
-      rescue StandardError
-        nil
-      end
-
+      allow(runner_double).to receive(:store_trace).and_raise(IOError, 'db down')
+      expect(described_class).to receive(:handle_exception).with(
+        an_instance_of(Legion::Extensions::Agentic::Memory::Trace::StorageError), level: :warn, operation: :memory_error_trace_write
+      )
       described_class.send(:record_trace, 'store failure', :error)
-      expect { worker.join(2) }.not_to raise_error
+      write_queue.push(:stop)
+
+      expect { described_class.send(:drain_queue) }.not_to raise_error
+      expect(runner_double).to have_received(:store_trace).once
+      expect(write_queue).to be_empty
     end
 
     it 'the background worker calls store_trace with the enqueued payload' do
-      dedicated_queue = Queue.new
-      described_class.instance_variable_set(:@write_queue, dedicated_queue)
-
-      # rubocop:disable-next ThreadSafety/NewThread
-      worker = Thread.new do
-        loop do
-          payload = dedicated_queue.pop
-          break if payload == :stop
-
-          runner_double.store_trace(**payload)
-          store = runner_double.send(:default_store)
-          store.flush if store.respond_to?(:flush)
-        rescue StandardError
-          nil
-        end
-      end
-
       described_class.send(:record_trace, '[mycomponent] disk full', :error)
-      dedicated_queue.push(:stop)
-      worker.join(2)
+      write_queue.push(:stop)
+      described_class.send(:drain_queue)
 
+      expect(runner_double).not_to have_received(:default_store)
       expect(runner_double).to have_received(:store_trace).with(
         hash_including(
           type:            :episodic,

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/actors/every'
+require 'legion/extensions/agentic/memory/settings'
 
 module Legion
   module Extensions
@@ -9,35 +10,39 @@ module Legion
         module Trace
           module Actor
             class Decay < Legion::Extensions::Actors::Every
-              def runner_class
+              # This timer runs maintenance locally and must forward its explicit
+              # maintenance argument without creating a task or a subtask chain.
+              def runner_class(**)
                 Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation
               end
 
-              def runner_function
+              def runner_function(**)
                 'decay_cycle'
               end
 
-              def args
+              def args(**)
                 { maintenance: true }
               end
 
-              def time
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::Decay::TICK_INTERVAL
+              def time(**)
+                trace = Legion::Extensions::Agentic::Memory.settings[:trace]
+                Legion::Extensions::Agentic::Memory::Validation.trace!(trace: trace)
+                trace[:tick_interval]
               end
 
-              def run_now?
+              def run_now?(**)
                 false
               end
 
-              def use_runner?
+              def use_runner?(**)
                 false
               end
 
-              def check_subtask?
+              def check_subtask?(**)
                 false
               end
 
-              def generate_task?
+              def generate_task?(**)
                 false
               end
             end

@@ -1,0 +1,253 @@
+# frozen_string_literal: true
+
+module Legion
+  module Extensions
+    module Agentic
+      module Memory
+        class PartnerKnowledge
+          module Reducer
+            FEEDBACK = { 'corrected' => 'correct', 'confirmed' => 'confirm', 'rejected' => 'reject', 'forgotten' => 'forget',
+                         'resolved' => 'resolved' }.freeze
+
+            private
+
+            def working_copy(state, scope)
+              unless valid_snapshot?(state, scope)
+                raise Legion::Extensions::Agentic::Memory::PartnerKnowledge::InvalidState, 'invalid partner knowledge scope or state'
+              end
+
+              return copy(state) if state
+
+              { schema: Legion::Extensions::Agentic::Memory::PartnerKnowledge::SCHEMA, scope: scope.dup,
+                entries: [], episodes: [], seen: [], vetoes: [] }
+            end
+
+            def usable_turn?(turn)
+              return false unless turn.is_a?(Hash)
+              return false unless %w[human user].include?(turn.fetch(:role, 'user').to_s)
+              return false unless turn.fetch(:source_type, 'human_direct').to_s == 'human_direct'
+
+              turn.values_at(:quoted, :forwarded, :document, :incognito, :replay, :replayed, :tool_call_id, :tool_result,
+                             :attachment, :attachments, :sensitive, :internal, :generated, :system_generated).none?
+            end
+
+            def replay?(state, token)
+              state[:seen].include?(token) || state[:entries].any? do |row|
+                row[:first] == token || row[:last] == token || row[:evidence].any? { |item| item[:id] == token }
+              end
+            end
+
+            def reduce(state, turn, token, conversation)
+              return state unless usable_turn?(turn) && digest?(token) && digest?(conversation)
+              return state if replay?(state, token)
+
+              concepts = turn.fetch(:concepts, [])
+              return state unless concepts.is_a?(Array) && concepts.size <= Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS
+
+              policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
+
+              Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
+              applied = concepts.filter_map do |concept|
+                next if copied_label?(concept, turn[:content])
+
+                apply_concept(state, concept, token, conversation)
+              end
+              mentioned = mentioned_ids(turn)
+              current = state[:entries].map { |row| row[:id] }
+              references = ((applied + mentioned) & current).first(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS)
+              return state if applied.empty? && references.empty?
+
+              state[:seen] = (state[:seen] << token).last(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_SEEN)
+              if references.any?
+                episode = { id: token, conversation: conversation, fact_ids: references }
+                state[:episodes] << episode
+              end
+              trim(state, policy: policy)
+              state
+            end
+
+            def copied_label?(concept, text)
+              return false unless concept.is_a?(Hash) && text.is_a?(String) && text.bytesize.between?(1, 8192)
+              return true unless text.valid_encoding? && (text.encoding == Encoding::UTF_8 || text.ascii_only?)
+
+              terms = canonical(text).scan(/[\p{L}\p{M}\p{N}]+/)
+              labels = concept.values_at(:topic, :value)
+              labels.concat(concept[:cues].first(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUES)) if concept[:cues].is_a?(Array)
+              labels.any? do |item|
+                label?(item, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES) &&
+                  canonical(item).scan(/[\p{L}\p{M}\p{N}]+/) == terms
+              end
+            end
+
+            def normalize_concept(input)
+              return unless input.is_a?(Hash)
+
+              concept = input.slice(:kind, :action, :scope, :topic, :value, :cues, :ref, :source, :confidence)
+              %i[kind action scope source].each { |field| concept[field] = concept[field].to_s }
+              return unless Legion::Extensions::Agentic::Memory::PartnerKnowledge::KINDS.include?(concept[:kind])
+              return unless Legion::Extensions::Agentic::Memory::PartnerKnowledge::SCOPES.include?(concept[:scope])
+              return unless Legion::Extensions::Agentic::Memory::PartnerKnowledge::SOURCES.include?(concept[:source]) && confidence?(concept[:confidence])
+
+              concept[:ref] = nil if concept[:ref] == ''
+              return if concept[:ref] && !digest?(concept[:ref])
+              return if copied_label?(concept, input[:evidence])
+
+              concept[:approach] = input[:approach] if reviewed_approach?(concept, input[:approach])
+              concept
+            end
+
+            # The Language reviewer supplies this optional category independently
+            # of the original wording. Never infer it from the label or cues.
+            def reviewed_approach?(concept, approach)
+              concept[:kind] == 'preference' && direct?(concept) &&
+                %w[assert correct].include?(concept[:action]) && Legion::Extensions::Agentic::Memory::PartnerKnowledge::APPROACHES.include?(approach)
+            end
+
+            def apply_concept(state, input, token, conversation)
+              concept = normalize_concept(input)
+              return unless concept
+
+              evidence = { id: token, conversation: conversation, source: concept[:source], confidence: concept[:confidence].to_f }
+              if concept[:action] == 'assert'
+                return unless valid_claim?(concept)
+                return if concept[:ref] && !same_claim?(target(state, concept), concept)
+
+                return assert_claim(state, concept, evidence)
+              end
+              return unless direct?(concept)
+
+              row = target(state, concept)
+              revise(state, concept, row, evidence) if row
+            end
+
+            def valid_claim?(concept)
+              label?(concept[:topic], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES) &&
+                label?(concept[:value], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES) &&
+                cues?(concept.fetch(:cues, []))
+            end
+
+            def same_claim?(row, concept)
+              row && topic_key(row) == topic_key(concept) && canonical(row[:value]) == canonical(concept[:value])
+            end
+
+            # A stale reference may never fall back to a similar topic or to
+            # whichever fact happens to be most recent.
+            def target(state, concept)
+              if concept[:ref]
+                return state[:entries].find do |row|
+                  row[:id] == concept[:ref] && row[:scope] == concept[:scope] && row[:kind] == concept[:kind]
+                end
+              end
+              return unless label?(concept[:topic], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES)
+
+              matches = state[:entries].select { |row| topic_key(row) == topic_key(concept) }
+              matches.first if matches.one?
+            end
+
+            def revise(state, concept, row, evidence)
+              case concept[:action]
+              when 'forget', 'reject', 'resolved'
+                return if concept[:action] == 'resolved' && !%w[need opportunity].include?(row[:kind])
+
+                retire(state, row, veto: concept[:action] != 'forget')
+                row[:id]
+              when 'confirm'
+                discard_alternatives(state, row)
+                support(state, row, evidence, [])
+              when 'correct'
+                replacement = row.slice(:topic, :scope, :kind).merge(concept.slice(:value, :cues, :approach))
+                return unless valid_claim?(replacement)
+
+                discard_alternatives(state, row)
+                retire(state, row, veto: false)
+                assert_claim(state, replacement, evidence)
+              end
+            end
+
+            def discard_alternatives(state, row)
+              state[:entries].dup.each do |other|
+                next if other == row || topic_key(row) != topic_key(other)
+
+                retire(state, other, veto: false)
+              end
+            end
+
+            def assert_claim(state, claim, evidence)
+              fingerprint = veto_id(state, claim)
+              siblings = state[:entries].select { |row| topic_key(row) == topic_key(claim) }
+              row = siblings.find { |item| same_claim?(item, claim) }
+              if direct?(evidence)
+                state[:vetoes].delete(fingerprint)
+                siblings.each { |other| retire(state, other, veto: false) unless other == row || explicit?(other) }
+              elsif state[:vetoes].include?(fingerprint) || (!row && siblings.any? { |other| explicit?(other) })
+                return
+              end
+
+              if claim[:approach] && row && row[:approach] != claim[:approach]
+                retire(state, row, veto: false)
+                row = nil
+              end
+              row ||= new_entry(state, claim, evidence[:id])
+              support(state, row, evidence, claim.fetch(:cues, []))
+            end
+
+            def new_entry(state, claim, token)
+              row = claim.slice(:kind, :scope, :topic, :value, :approach).merge(first: token, last: token, evidence: [], cues: [])
+              row[:id] = fact_id(row, state[:scope])
+              row
+            end
+
+            # Repetition inside one conversation can clarify a claim but cannot
+            # give it a second independent vote.
+            def support(state, row, evidence, cues)
+              existing = row[:evidence].find { |item| item[:conversation] == evidence[:conversation] }
+              if !existing || weight(evidence) > weight(existing)
+                row[:evidence].delete(existing)
+                row[:evidence] << evidence
+              end
+              row[:last] = evidence[:id]
+              row[:cues] = (row[:cues] + cues).uniq { |text| canonical(text) }.last(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUES)
+              state[:entries].delete(row)
+              state[:entries] << row
+              row[:id]
+            end
+
+            def weight(evidence)
+              (direct?(evidence) ? 2 : 0) + evidence[:confidence]
+            end
+
+            def veto_id(state, row)
+              digest([state[:scope], *topic_key(row), canonical(row[:value])])
+            end
+
+            def retire(state, row, veto:)
+              state[:entries].delete(row)
+              state[:episodes].each { |episode| episode[:fact_ids].delete(row[:id]) }
+              state[:episodes].reject! { |episode| episode[:fact_ids].empty? }
+              return unless veto
+
+              state[:vetoes] = (state[:vetoes] | [veto_id(state, row)]).last(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_ENTRIES)
+            end
+
+            def trim(state, policy:)
+              # Apply a smaller retention budget on the next accepted update.
+              # Keep the full replay and veto ledgers even when inferences expire.
+              state[:episodes] = state[:episodes].last(policy[:max_episodes])
+              window = state[:seen].last(policy[:inference_window])
+              state[:entries].dup.each do |row|
+                [row[:evidence].size - policy[:max_evidence], 0].max.times do
+                  row[:evidence].delete(row[:evidence].min_by { |item| weight(item) })
+                end
+                retire(state, row, veto: false) unless explicit?(row) || window.include?(row[:last])
+              end
+              [state[:entries].size - policy[:max_entries], 0].max.times do
+                victim = state[:entries].find { |row| !explicit?(row) } || state[:entries].first
+                retire(state, victim, veto: false)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+end

@@ -1,27 +1,30 @@
 # frozen_string_literal: true
 
-require_relative 'memory/version'
-require_relative 'memory/archaeology'
-require_relative 'memory/paleontology'
-require_relative 'memory/palimpsest'
-require_relative 'memory/compression'
-require_relative 'memory/hologram'
-require_relative 'memory/offloading'
-require_relative 'memory/nostalgia'
-require_relative 'memory/echo'
-require_relative 'memory/echo_chamber'
-require_relative 'memory/immune_memory'
-require_relative 'memory/reserve'
-require_relative 'memory/consolidation'
-require_relative 'memory/trace'
-require_relative 'memory/episodic'
-require_relative 'memory/semantic'
-require_relative 'memory/semantic_priming'
-require_relative 'memory/semantic_satiation'
-require_relative 'memory/source_monitoring'
-require_relative 'memory/transfer'
-require_relative 'memory/communication_pattern'
-require_relative 'memory/diary'
+require 'legion/extensions/agentic/memory/settings'
+require 'legion/extensions/agentic/memory/version'
+require 'legion/extensions/agentic/memory/archaeology'
+require 'legion/extensions/agentic/memory/paleontology'
+require 'legion/extensions/agentic/memory/palimpsest'
+require 'legion/extensions/agentic/memory/compression'
+require 'legion/extensions/agentic/memory/hologram'
+require 'legion/extensions/agentic/memory/offloading'
+require 'legion/extensions/agentic/memory/nostalgia'
+require 'legion/extensions/agentic/memory/echo'
+require 'legion/extensions/agentic/memory/echo_chamber'
+require 'legion/extensions/agentic/memory/immune_memory'
+require 'legion/extensions/agentic/memory/reserve'
+require 'legion/extensions/agentic/memory/consolidation'
+require 'legion/extensions/agentic/memory/trace'
+require 'legion/extensions/agentic/memory/episodic'
+require 'legion/extensions/agentic/memory/semantic'
+require 'legion/extensions/agentic/memory/partner_knowledge'
+require 'legion/extensions/agentic/memory/work_repository'
+require 'legion/extensions/agentic/memory/semantic_priming'
+require 'legion/extensions/agentic/memory/semantic_satiation'
+require 'legion/extensions/agentic/memory/source_monitoring'
+require 'legion/extensions/agentic/memory/transfer'
+require 'legion/extensions/agentic/memory/communication_pattern'
+require 'legion/extensions/agentic/memory/diary'
 
 module Legion
   module Extensions
@@ -29,60 +32,38 @@ module Legion
       module Memory
         extend Legion::Extensions::Core if Legion::Extensions.const_defined? :Core, false
 
-        def self.remote_invocable?
-          false
-        end
+        def self.transport_required?(**) = false
+        def self.skills_required?(**) = false
+        def self.remote_invocable?(**) = false
+        def self.mcp_tools?(**) = false
+        def self.mcp_tools_deferred?(**) = false
+        def self.sticky_tools?(**) = false
 
-        def self.mcp_tools?
-          false
-        end
+        def self.handle_pre_compact_event(event:, **)
+          return unless settings[:pre_compact][:enabled] == true
 
-        def self.mcp_tools_deferred?
-          false
-        end
-
-        def self.transport_required?
-          false
-        end
-
-        def self.handle_pre_compact_event(event)
           agent_id = event[:agent_id] || event[:agent]
           session = event[:session] || event[:transcript] || event[:messages]
-          Consolidation::PreCompact.before_compact(session: session, agent_id: agent_id)
+          Legion::Extensions::Agentic::Memory::Consolidation::PreCompact.before_compact(session: session, agent_id: agent_id)
         end
       end
     end
   end
 end
 
-# Snapshot lifecycle hooks
+# LegionIO supplies the optional event bus. Standalone clients do not load it.
 if defined?(Legion::Events)
-  settings_loaded = defined?(Legion::Settings)
-  snapshot_enabled = settings_loaded ? Legion::Settings.dig(:snapshot, :enabled) : true
-  if snapshot_enabled
+  config = Legion::Extensions::Agentic::Memory.settings
+  Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
+  if config[:snapshot][:enabled]
     require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
 
-    Legion::Events.on('service.shutting_down') do
-      auto_save = settings_loaded ? Legion::Settings.dig(:snapshot, :auto_save_on_shutdown) : true
-      next unless auto_save
-
-      agent_id = (settings_loaded ? Legion::Settings.dig(:agent, :id) : nil) || 'default'
-      Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.save_snapshot(agent_id: agent_id)
-    end
-
-    Legion::Events.once('gaia.started') do
-      auto_restore = settings_loaded ? Legion::Settings.dig(:snapshot, :auto_restore_on_boot) : true
-      next unless auto_restore
-
-      agent_id = (settings_loaded ? Legion::Settings.dig(:agent, :id) : nil) || 'default'
-      Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.restore_snapshot(agent_id: agent_id)
-    end
+    Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.register_hooks(events: Legion::Events)
   end
 
-  pre_compact_enabled = settings_loaded ? Legion::Settings.dig(:memory, :pre_compact, :enabled) != false : true
-  if pre_compact_enabled
+  if config[:pre_compact][:enabled]
     %w[chat.pre_compact context.pre_compact conversation.pre_compact].each do |event_name|
-      Legion::Events.on(event_name) { |event| Legion::Extensions::Agentic::Memory.handle_pre_compact_event(event) }
+      Legion::Events.on(event_name) { |event| Legion::Extensions::Agentic::Memory.handle_pre_compact_event(event: event) }
     end
   end
 end

@@ -21,6 +21,25 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot do
   end
 
   describe '.save_snapshot' do
+    it 'omits older tagged records even if returned by a shared backend' do
+      shared = double('shared store', all_traces: [{ domain_tags: ['owner:person'] }, { domain_tags: ['partner:person'] }, { domain_tags: ['public'] }])
+      allow(Legion::Extensions::Agentic::Memory::Trace).to receive(:shared_store).and_return(shared)
+
+      state = described_class.send(:gather_state, agent_id)
+      expect(state[:memory_traces]).to eq([{ domain_tags: ['public'] }])
+    end
+
+    it 'omits nested principal or session data even when a backend supplies string keys' do
+      public_row = { content_payload: { summary: 'public' } }
+      traces = [
+        public_row,
+        { content_payload: { nested: [{ 'principal_id' => 'private' }] } },
+        { content: { data: { self_session: 'private' } } }
+      ]
+      allow(Legion::Extensions::Agentic::Memory::Trace).to receive(:shared_store).and_return(double(all_traces: traces))
+      expect(described_class.send(:gather_state, agent_id)[:memory_traces]).to eq([public_row])
+    end
+
     it 'creates a snapshot file' do
       result = described_class.save_snapshot(agent_id: agent_id)
       expect(result[:success]).to be true
@@ -35,6 +54,48 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot do
   end
 
   describe '.restore_snapshot' do
+    it 'rejects a signed snapshot from another agent' do
+      saved = described_class.save_snapshot(agent_id: agent_id)
+      allow(described_class).to receive(:latest_snapshot_path).and_return(saved[:path])
+      expect(described_class.restore_snapshot(agent_id: 'another-agent')).to include(success: false, reason: :agent_mismatch)
+    end
+
+    it 'rejects legacy snapshots that could revive an erased private trace' do
+      state = { agent_id: agent_id, memory_traces: [{ domain_tags: ['partner:person'] }] }
+      allow(described_class).to receive(:gather_state).and_return(state)
+      described_class.save_snapshot(agent_id: agent_id)
+      expect(described_class.restore_snapshot(agent_id: agent_id)).to include(success: false, reason: :private_trace)
+    end
+
+    it 'restores standalone personality and reflection data using explicit keywords' do
+      provider = Module.new
+      stub_const('Legion::Extensions::Agentic::Self', provider)
+      allow(provider).to receive(:personality_snapshot).and_return(style: 'brief')
+      allow(provider).to receive(:reflection_snapshot).and_return(['review'])
+      expect(provider).to receive(:restore_personality).with(data: { style: 'brief' }).and_return(true)
+      expect(provider).to receive(:restore_reflections).with(data: ['review']).and_return(true)
+      described_class.save_snapshot(agent_id: agent_id)
+      expect(described_class.restore_snapshot(agent_id: agent_id)).to include(success: true)
+    end
+
+    it 'propagates a programmer error from a collaborator' do
+      described_class.save_snapshot(agent_id: agent_id)
+      allow(described_class).to receive(:distribute_state).and_raise(ArgumentError, 'incorrect call')
+      expect { described_class.restore_snapshot(agent_id: agent_id) }.to raise_error(ArgumentError, 'incorrect call')
+    end
+
+    it 'reports a malformed snapshot without publishing its bytes' do
+      result = described_class.save_snapshot(agent_id: agent_id)
+      File.binwrite(result[:path], described_class.send(:sign_data, "\xc1".b, agent_id))
+      expect(described_class).to receive(:handle_exception) do |error, level:, operation:|
+        expect(error).to be_a(Legion::Extensions::Agentic::Memory::Trace::StorageError)
+        expect(error.cause).to be_nil
+        expect(level).to eq(:warn)
+        expect(operation).to eq(:memory_snapshot_restore)
+      end
+      expect(described_class.restore_snapshot(agent_id: agent_id)).to include(success: false, reason: :error)
+    end
+
     it 'restores from latest snapshot' do
       described_class.save_snapshot(agent_id: agent_id)
       result = described_class.restore_snapshot(agent_id: agent_id)
@@ -75,6 +136,15 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot do
   end
 
   describe '.prune_snapshots' do
+    it 'honors the configured retention count when saving snapshots' do
+      allow(Legion::Settings).to receive(:[]).and_call_original
+      config = Legion::Extensions::Agentic::Memory.default_settings
+      config[:snapshot][:max_count] = 2
+      allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: config })
+      3.times { described_class.save_snapshot(agent_id: agent_id) }
+      expect(described_class.list_snapshots(agent_id: agent_id)[:snapshots].size).to eq(2)
+    end
+
     it 'removes excess snapshots keeping newest' do
       15.times { described_class.save_snapshot(agent_id: agent_id) }
       result = described_class.prune_snapshots(agent_id: agent_id, max_count: 5)

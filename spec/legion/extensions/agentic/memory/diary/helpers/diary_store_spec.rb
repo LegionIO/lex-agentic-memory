@@ -2,27 +2,7 @@
 
 require 'spec_helper'
 require 'sequel'
-require 'json'
-
-unless defined?(Legion::Data::Local)
-  module Legion
-    module Data
-      module Local
-        class << self
-          attr_reader :connection
-
-          def connected?
-            !@connection.nil?
-          end
-
-          def respond_to?(method, *)
-            super
-          end
-        end
-      end
-    end
-  end
-end
+require 'legion/json'
 
 RSpec.describe Legion::Extensions::Agentic::Memory::Diary::Helpers::DiaryStore do
   let(:db) do
@@ -46,11 +26,11 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Diary::Helpers::DiaryStore d
   let(:store) { described_class.new(agent_id: 'test-agent') }
 
   before do
-    allow(Legion::Data::Local).to receive(:respond_to?).and_call_original
-    allow(Legion::Data::Local).to receive(:respond_to?).with(:connected?).and_return(true)
     allow(Legion::Data::Local).to receive(:connected?).and_return(true)
     allow(Legion::Data::Local).to receive(:connection).and_return(db)
   end
+
+  after { db.disconnect }
 
   describe '#db_ready?' do
     it 'returns true when local DB is connected and table exists' do
@@ -77,11 +57,11 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Diary::Helpers::DiaryStore d
 
     it 'persists the entry to the database' do
       store.write(session_id: 'sess-1', content: 'session notes', tags: %w[decisions])
-      row = db[:memory_diary_entries].first
+      row = Legion::Data::Model::Local::Memory::DiaryEntry.on(database: db).first
       expect(row[:agent_id]).to eq('test-agent')
       expect(row[:session_id]).to eq('sess-1')
       expect(row[:content]).to eq('session notes')
-      expect(JSON.parse(row[:tags])).to eq(['decisions'])
+      expect(Legion::JSON.load(row[:tags])).to eq(['decisions'])
     end
 
     it 'returns nil when db is not ready' do
@@ -91,14 +71,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Diary::Helpers::DiaryStore d
 
     it 'strips null bytes from content' do
       store.write(session_id: 'sess-1', content: "hello\x00world")
-      row = db[:memory_diary_entries].first
+      row = Legion::Data::Model::Local::Memory::DiaryEntry.on(database: db).first
       expect(row[:content]).to eq('helloworld')
     end
 
-    it 'truncates content beyond MAX_CONTENT_SIZE' do
+    it 'truncates content at the default character limit' do
       long_content = 'x' * 100_000
       store.write(session_id: 'sess-1', content: long_content)
-      row = db[:memory_diary_entries].first
+      row = Legion::Data::Model::Local::Memory::DiaryEntry.on(database: db).first
       expect(row[:content].length).to eq(65_536)
     end
   end
@@ -122,7 +102,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Diary::Helpers::DiaryStore d
       expect(entries.size).to eq(2)
     end
 
-    it 'caps limit at MAX_LIMIT' do
+    it 'returns all available entries when fewer than the cap exist' do
       entries = store.read(limit: 500)
       expect(entries.size).to eq(3)
     end

@@ -1,5 +1,63 @@
 # Changelog
 
+## [0.2.5] - 2026-12-22
+### Fixed
+- Raise `WriteConflict` when a SQLite-backed trace store loses its connection before flush. Keep pending writes and coactivations available for retry.
+- Keep unresolved traces and firmware out of quota eviction under both policies. Scope direct in-memory quotas to the selected partition.
+- Return `quota_blocked` when protected or pending records prevent compliance. Report unavailable shared storage as a persistence failure.
+
+## [0.2.4] - 2026-12-18
+### Added
+- Move private preparation, due-work reservation and completion into `Legion::Extensions::Agentic::Memory::WorkRepository`. It uses the existing local SQLite schema and introduces no actor, broker subscription or HTTP route.
+- Recheck ownership, generation and revision before storing results. Persist the earliest lease or retry time with its snapshot. Quarantine only the failed revision and queue after rollback.
+
+### Changed
+- Limit automatic quota enforcement to one `trace.local_batch_size` batch per tick. Keep the configured cap, eviction policy and timer interval. Report the number evicted and whether the store is within quota.
+- Recheck the scoped SQLite count and eligible IDs in the same transaction. Preserve pending writes and links, honor shutdown between batches, and surface persistence failures. Keep surviving references consistent after eviction and retry failed cache writes.
+- Bound local decay and tier migration by `trace.local_batch_size`. Release the writer and the store mutex after every batch. Recheck each record before applying maintenance and leave unrelated pending edits for their original writer.
+- Configure evidence thresholds, retention, recall defaults, work scans, trace scoring, decay, link budgets, cache lifetimes, quota and snapshot retention under `extensions.agentic.memory`. Existing snapshots keep their schema and replay protections.
+- Configure diary limits, initial trace strength and decay, query filters, persistent store confidence, error trace scores and maintenance timers through the same extension settings. Firmware remains permanent. Readers of `STARTING_STRENGTHS` and `BASE_DECAY_RATES` should use `trace.starting_strengths` and `trace.base_decay_rates`.
+- Support extra keyword context throughout diary operations. Unbound diary clients follow the active agent while explicitly supplied agents and stores stay pinned.
+- Configure trace query limits, walk depth and minimum strength across scoped runners, backends and positional readers. Direct SQL domain reads keep their separate default. Topic and cue relevance are configurable without weakening confirmation eligibility.
+- Read all Memory settings from `extensions.agentic.memory` for hosted and standalone clients. Move existing agent, tenant, storage, snapshot and pre-compaction settings to that namespace before upgrading. Changing the active configuration rebinds the default store while explicitly supplied stores remain bound.
+- Require `legion-data` 1.11.12 for shared Memory models and connection-bound local models, plus `legion-cache` 1.3.19 for Redis helpers. GAIA supplies its own named mind model to the work repository.
+
+### Fixed
+- Use the native settings helper, Redis operations, logging hooks and exception handling. Keep the logger intact across error tracer restarts and flush each recorded trace once.
+- Bind local traces, associations and diary entries to the active SQLite connection. Read learning readiness directly from the running GAIA agent. Preserve the public storage API and report failed SQL deletions and reinforcement writes.
+- Verify storage readiness through the named models on the active connection. Missing migrations and insufficient write privileges still prevent selection of an unavailable backend.
+- Register the diary migrations when a standalone diary client or runner loads, including before extension discovery.
+
+## [0.2.3] - 2026-12-18
+### Added
+- Add scoped, serializable partner knowledge over open Unicode topics, supporting independent evidence, relevant recall and bounded recent conversational references.
+- Restrict reviewed recall to explicitly grounded references and new evidence bound to the exact input and conversation. Exclude incidental word or substring overlap from independent retrieval.
+- Preserve a reviewed work approach only for explicit preferences. Older snapshots remain readable, and corrections or withdrawal clear the previous approach.
+- Separate tentative and contradictory hypotheses from facts. Support explicit confirmation, supersession, rejection and forgetting without retaining input transcripts or raw evidence spans.
+
+### Changed
+- Use the native nested extension settings in standalone and hosted memory clients. The native settings and logging helpers require `legion-settings` 1.4.5 and `legion-logging` 1.5.0 or later.
+- The scoped `trace` lookup accepts keyword arguments and retains `get_trace` for existing callers. Direct client and runner imports load their storage dependencies.
+- Store operations accept named arguments. The existing positional store protocol remains available to independently released clients.
+
+### Fixed
+- Report storage failures through the framework exception handler without publishing database text or private payloads. Programming errors propagate.
+- Check the authoritative shared SQL row before trusting a cached trace. Restrict updates by tenant, agent and current owner tags. Read associations in both directions and apply result limits only to visible rows.
+- Check both public endpoints before writing a shared link. Exclude hidden records from quota counts and protect firmware from automatic eviction. Legacy storage calls still accept positional trace hashes and optional context.
+- Preserve child IDs in existing metadata when a shared table lacks the dedicated column. Older optional GAIA hosts without a scoped mind or learning policy skip lifecycle snapshots.
+- Reject placeholder owners, malformed identifiers and nested private session data in snapshots. Restore optional Self state with explicit `data:` arguments.
+
+## [0.2.2] - 2026-12-18
+### Fixed
+- Keep private memory operations in local SQLite under a stable agent and a verified human. Match every owner tag exactly before ranking, linking, reinforcing, or erasing. Missing ownership or local storage fails closed.
+- Persist only dirty fields, explicit deletions and coactivation increments. Independent stores no longer replace an entire partition or resurrect a deleted trace on flush.
+- Bind startup and shutdown snapshots to the active GAIA agent even when extension discovery follows boot. Restore only public traces once per ready agent runtime, into an empty matching partition. Private sessions stay in GAIA storage.
+- Preserve the published 60-second decay interval for the actor and cumulative age calculations. Maintenance cannot increase trace strength.
+- Preserve Unicode and timestamp offsets through local restart. Run the SQLite persistence coverage as part of the full suite.
+
+### Compatibility
+- Private trace callers must supply `identity:` and `agent_id:` or a configured non-default agent ID. Unscoped reads omit private traces. Existing public trace callers keep their default storage behavior.
+
 ## [0.2.1] - 2026-12-16
 ### Fixed
 - Enforce trace-count quotas across mixed trace types in local, cache-backed, and SQL stores with least-recently-used or lowest-confidence eviction. Preserve optional type-restricted SQL eviction and tenant/agent isolation (#46).
@@ -15,6 +73,10 @@
 - Preserve ranked `{ trace:, score: }` results and legacy omitted-identity behavior. Explicit anonymous identity excludes partner/owner-scoped traces.
 - Derive default decay age from persisted last reinforcement time using the existing 60-second interval, preserving explicit age overrides and preventing maintenance from increasing strength.
 - Persist deletion of surviving association references and restore scoped coactivation progress across cache restarts.
+
+## [0.1.42] - 2026-08-03
+### Changed
+- Surface previously silent errors from trace recording, queue draining and shutdown as warnings to avoid recursive error capture.
 
 ## [0.1.41] - 2026-07-22
 ### Added

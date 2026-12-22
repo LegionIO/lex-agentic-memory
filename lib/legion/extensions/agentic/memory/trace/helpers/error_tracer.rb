@@ -1,5 +1,10 @@
 # frozen_string_literal: true
 
+require 'legion/logging'
+require 'legion/logging/hooks'
+require 'legion/extensions/agentic/memory/trace/runners/traces'
+require 'legion/extensions/agentic/memory/settings'
+
 module Legion
   module Extensions
     module Agentic
@@ -7,48 +12,47 @@ module Legion
         module Trace
           module Helpers
             module ErrorTracer
-              DEBOUNCE_WINDOW = 60 # seconds
-              ERROR_VALENCE   = -0.6
-              ERROR_INTENSITY = 0.7
-              FATAL_VALENCE   = -0.8
-              FATAL_INTENSITY = 0.9
-
               class << self
-                def setup
+                include Legion::Logging::Helper
+
+                def setup(**)
                   return if @active
+
+                  Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: Legion::Extensions::Agentic::Memory.settings[:error_tracer])
 
                   @recent       = {}
                   @recent_mutex = ::Mutex.new
-                  @runner       = Object.new.extend(Legion::Extensions::Agentic::Memory::Trace::Runners::Traces)
+                  @runner       = Legion::Extensions::Agentic::Memory::Trace::Runners::Traces
                   @write_queue  = ::Queue.new
                   @worker       = ::Thread.new { drain_queue }
                   @worker.name  = 'legion-error-tracer'
-                  wrap_logging_methods
+                  register_logging_hooks
                   @active = true
                   register_shutdown_hook
-                  Legion::Logging.info '[memory] ErrorTracer active — errors/fatals will become episodic traces'
+                  log.info '[memory] ErrorTracer active — errors/fatals will become episodic traces'
                 end
 
-                def active?
+                def active?(**)
                   @active == true
                 end
 
-                # Gracefully shut down the background worker and unregister the at_exit hook.
-                def shutdown
+                def shutdown(**)
                   return unless @active
 
-                  @write_queue&.push(:stop)
-                  @worker&.join(5) # wait up to 5 seconds for clean exit
                   @active = false
-                  Legion::Logging.info '[memory] ErrorTracer shut down'
-                rescue StandardError
-                  @active = false
+                  @write_queue.push(:stop)
+                  @worker.join(Legion::Extensions::Agentic::Memory.settings[:error_tracer][:shutdown_timeout])
+                  log.info '[memory] ErrorTracer shut down'
+                rescue ThreadError => e
+                  handle_exception(e, level: :warn, operation: :memory_error_tracer_shutdown)
                 end
 
                 private
 
                 def register_shutdown_hook
-                  @shutdown_hook = proc { ErrorTracer.shutdown }
+                  return if @shutdown_hook
+
+                  @shutdown_hook = proc { shutdown }
                   at_exit(&@shutdown_hook)
                 end
 
@@ -57,29 +61,21 @@ module Legion
                     payload = @write_queue.pop
                     break if payload == :stop
 
+                    # The runner flushes its public store exactly once.
                     @runner.store_trace(**payload)
-                    store = @runner.send(:default_store)
-                    store.flush if store.respond_to?(:flush)
-                  rescue StandardError
-                    nil
+                  rescue IOError, SystemCallError, Sequel::Error, Legion::JSON::ParseError => e
+                    handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                     level: :warn, operation: :memory_error_trace_write)
                   end
                 end
 
-                def wrap_logging_methods
-                  original_error = Legion::Logging.method(:error)
-                  original_fatal = Legion::Logging.method(:fatal)
-
-                  Legion::Logging.define_singleton_method(:error) do |message = nil, &block|
-                    message = block.call if message.nil? && block
-                    original_error.call(message)
-                    ErrorTracer.send(:record_trace, message, :error) if message.is_a?(String) && !ErrorTracer.send(:tracing?)
+                def register_logging_hooks
+                  unless @hooks_registered
+                    Legion::Logging::Hooks.on_error { |message, _event| record_trace(message, :error) if active? }
+                    Legion::Logging::Hooks.on_fatal { |message, _event| record_trace(message, :fatal) if active? }
+                    @hooks_registered = true
                   end
-
-                  Legion::Logging.define_singleton_method(:fatal) do |message = nil, &block|
-                    message = block.call if message.nil? && block
-                    original_fatal.call(message)
-                    ErrorTracer.send(:record_trace, message, :fatal) if message.is_a?(String) && !ErrorTracer.send(:tracing?)
-                  end
+                  Legion::Logging::Hooks.enable_hooks!
                 end
 
                 def tracing?
@@ -94,19 +90,21 @@ module Legion
 
                   Thread.current[:error_tracer_active] = true
                   begin
+                    policy = Legion::Extensions::Agentic::Memory.settings[:error_tracer]
+                    Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: policy)
                     now = Time.now.utc
-                    key = "#{level}:#{message[0..100]}"
+                    key = "#{level}:#{message[0, policy[:debounce_prefix_length]]}"
 
                     @recent_mutex.synchronize do
-                      return if @recent[key] && (now - @recent[key]) < DEBOUNCE_WINDOW
+                      return if @recent[key] && (now - @recent[key]) < policy[:debounce_window]
 
                       @recent[key] = now
-                      @recent.delete_if { |_, t| (now - t) > DEBOUNCE_WINDOW } if @recent.size > 500
+                      @recent.delete_if { |_, t| (now - t) > policy[:debounce_window] } if @recent.size > policy[:cleanup_threshold]
                     end
 
                     component = message.match(/\A\[([^\]]+)\]/)&.captures&.first || 'unknown'
-                    valence   = level == :fatal ? FATAL_VALENCE : ERROR_VALENCE
-                    intensity = level == :fatal ? FATAL_INTENSITY : ERROR_INTENSITY
+                    valence   = level == :fatal ? policy[:fatal_valence] : policy[:error_valence]
+                    intensity = level == :fatal ? policy[:fatal_intensity] : policy[:error_intensity]
 
                     @write_queue.push(
                       type:                :episodic,
@@ -116,13 +114,13 @@ module Legion
                       emotional_valence:   valence,
                       emotional_intensity: intensity,
                       unresolved:          true,
-                      confidence:          0.9
+                      confidence:          policy[:confidence]
                     )
                   ensure
                     Thread.current[:error_tracer_active] = false
                   end
-                rescue StandardError
-                  nil
+                rescue ThreadError, ClosedQueueError => e
+                  handle_exception(e, level: :warn, operation: :memory_error_trace_queue)
                 end
               end
             end

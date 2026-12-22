@@ -1,0 +1,269 @@
+# frozen_string_literal: true
+
+require 'sequel'
+require 'legion/json'
+require 'legion/extensions/agentic/memory/work_repository'
+
+RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
+  let(:db) { Sequel.sqlite }
+  let(:agent) { 'a' * 64 }
+  let(:owner) { 'b' * 64 }
+  let(:generation) { 'c' * 64 }
+  let(:table) { MemoryWorkHost::Mind.on(database: db) }
+  let(:store) { store_class.new(database: db, agent_key: agent) }
+
+  # Minimal host with a real immediate transaction and a checked codec. The
+  # repository owns all queue selection, scheduling and revision checks.
+  let(:store_class) do
+    Class.new do
+      include Legion::Extensions::Agentic::Memory::WorkRepository
+
+      def initialize(database:, agent_key:, **)
+        @db = database
+        @minds = MemoryWorkHost::Mind
+        @agent_key = agent_key
+      end
+
+      def insert_state!(state:, **)
+        write_transaction { persist_state!(state: state, row: nil, owner: state.fetch(:owner)) }
+      end
+
+      private
+
+      def write_transaction(**, &)
+        @db.transaction(mode: :immediate, **, &)
+      end
+
+      def decode_snapshot(row:)
+        state = Legion::JSON.load(row.fetch(:snapshot))
+        return state if state[:owner] == row[:owner_key]
+
+        raise Legion::Extensions::Agentic::Memory::WorkRepository::InvalidSnapshot, 'invalid owner'
+      rescue Legion::JSON::ParseError
+        raise Legion::Extensions::Agentic::Memory::WorkRepository::InvalidSnapshot, 'invalid snapshot', cause: nil
+      end
+
+      def encode_snapshot(state:, owner:)
+        raise IOError, 'invalid update' unless state[:owner] == owner && state[:contexts].is_a?(Array)
+
+        Legion::JSON.dump(state)
+      end
+    end
+  end
+
+  before do
+    db.create_table(:gaia_minds) do
+      String :agent_key, null: false
+      String :owner_key, null: false
+      Integer :revision, null: false, default: 0
+      String :snapshot, text: true, null: false
+      TrueClass :pending, null: false, default: false
+      TrueClass :blocked, null: false, default: false
+      Integer :updated_at, null: false
+      Integer :work_due
+      primary_key %i[agent_key owner_key]
+    end
+    allow(Legion::Data::Local).to receive(:connection).and_return(db)
+    require 'legion/extensions/agentic/memory/fixtures/work_host'
+  end
+
+  after { db.disconnect }
+
+  def seed(key: owner, agent_key: agent, contexts: [{ pending: true }], **)
+    target = store_class.new(database: db, agent_key: agent_key)
+    target.insert_state!(state: { generation: generation, owner: key, contexts: contexts })
+    table.where(agent_key: agent_key, owner_key: key)
+  end
+
+  private :seed
+
+  it 'exposes just the four local work operations with extensible keyword contracts' do
+    expect(described_class.public_instance_methods(false)).to contain_exactly(:prepare_next, :reserve_work, :current_work?, :finish_work)
+    described_class.public_instance_methods(false).each do |name|
+      kinds = described_class.instance_method(name).parameters.map(&:first)
+      expect(kinds).to include(:keyrest)
+      expect(kinds & %i[req opt rest]).to be_empty
+    end
+  end
+
+  it 'selects the oldest eligible owner, breaks ties deterministically and does only one preparation' do
+    other = seed(key: 'd' * 64)
+    mine = seed
+    table.update(updated_at: 4)
+    seed(agent_key: 'e' * 64).update(updated_at: 0)
+    seed(key: 'f' * 64).update(updated_at: 0, blocked: true)
+    result = store.prepare_next(extra_context: true) do |state|
+      expect(db.in_transaction?).to be(true)
+      expect(state[:owner]).to eq(owner)
+      state[:contexts].first[:pending] = false
+      { status: :prepared }
+    end
+    expect(result).to eq(status: :prepared)
+    expect(mine.first).to include(revision: 1, pending: false, work_due: nil)
+    expect(other.first).to include(revision: 0, pending: true)
+    expect(table.where(updated_at: 0).select_map(:revision)).to eq([0, 0])
+  end
+
+  it 'orders due work first and projects the earliest remaining context independently of pending preparation' do
+    row = seed(contexts: [{ work_due: 60, pending: false }, { work_due: 30, pending: true }])
+    seed(key: 'd' * 64, contexts: [{ work_due: 40, pending: false }]).update(updated_at: 0)
+    seed(agent_key: 'e' * 64, contexts: [{ work_due: 1, pending: false }])
+    expect(store.reserve_work(now: 29) { raise 'early' }).to be_nil
+
+    claim = store.reserve_work(now: 50) do |state|
+      expect(db.in_transaction?).to be(true)
+      state[:contexts].last.merge!(work_due: 170, lease: 'claim')
+      { owner: state[:owner], lease: 'claim' }
+    end
+    expect(db.in_transaction?).to be(false)
+    expect(claim).to eq(owner: owner, lease: 'claim')
+    expect(row.first).to include(revision: 1, pending: true, work_due: 60)
+    expect(Legion::JSON.load(row.get(:snapshot))[:contexts].last[:lease]).to eq('claim')
+  end
+
+  it 'commits retry timing even without a claim and keeps a live lease across a new store instance' do
+    row = seed(contexts: [{ pending: false, work_due: 0 }])
+    expect(store.reserve_work(now: 10) do |state|
+      state[:contexts].first[:work_due] = 70
+      nil
+    end).to be_nil
+    expect(row.first).to include(work_due: 70, revision: 1)
+    resumed = store_class.new(database: db, agent_key: agent)
+    expect(resumed.reserve_work(now: 69) { raise 'early' }).to be_nil
+    resumed.reserve_work(now: 70) { |state| state[:contexts].first.merge!(work_due: 190, lease: 'first') }
+    expect(store.reserve_work(now: 189) { raise 'still leased' }).to be_nil
+    store.reserve_work(now: 190) { |state| state[:contexts].first.merge!(work_due: 310, lease: 'next') }
+    expect(resumed.current_work?(owner: owner, generation: generation) { |state| state[:contexts].first[:lease] == 'first' }).to be(false)
+    expect(row.first).to include(work_due: 310, revision: 3)
+  end
+
+  it 'checks a fresh generation and epoch, committing only the accepted completion' do
+    row = seed(contexts: [{ pending: false, work_due: 20, work_epoch: 2 }])
+    prior = row.first
+    expect(store.current_work?(owner: owner, generation: 'stale') { raise 'wrong generation' }).to be(false)
+    expect(store.finish_work(owner: owner, generation: 'stale') { raise 'wrong generation' }).to be_nil
+    expect(store.finish_work(owner: owner, generation: generation) do |state|
+      state[:contexts].first[:pending] = true
+      next unless state[:contexts].first[:work_epoch] == 1
+
+      raise 'stale epoch'
+    end).to be_nil
+    expect(row.first).to eq(prior)
+    result = store.finish_work(owner: owner, generation: generation) do |state|
+      expect(db.in_transaction?).to be(true)
+      state[:contexts].first.delete(:work_due)
+      { status: :complete }
+    end
+    expect(result).to eq(status: :complete)
+    expect(row.first).to include(work_due: nil, pending: false, revision: 1)
+  end
+
+  it 'never decodes a tombstone or recreates a missing owner on a late completion' do
+    row = seed(contexts: [{ pending: true, work_due: 0 }])
+    row.update(blocked: true, snapshot: '{}')
+    expect(store.prepare_next { raise 'blocked' }).to be_nil
+    expect(store.reserve_work(now: 40) { raise 'blocked' }).to be_nil
+    expect(store.current_work?(owner: owner, generation: generation) { raise 'blocked' }).to be(false)
+    expect(store.finish_work(owner: owner, generation: generation) { raise 'blocked' }).to be_nil
+    expect(row.get(:snapshot)).to eq('{}')
+    row.delete
+    expect(store.finish_work(owner: owner, generation: generation) { raise 'missing' }).to be_nil
+    expect(table.count).to eq(0)
+  end
+
+  it 'rolls back failed validation and conflicting revisions with every change in the transaction' do
+    row = seed
+    before = row.first
+    expect do
+      store.finish_work(owner: owner, generation: generation) do |state|
+        state[:owner] = 'different'
+        true
+      end
+    end.to raise_error(IOError, 'invalid update')
+    expect(row.first).to eq(before)
+    expect do
+      store.prepare_next do |state|
+        row.update(revision: 9)
+        state[:contexts].first[:pending] = false
+      end
+    end.to raise_error(IOError, /concurrent/)
+    expect(row.first).to eq(before)
+  end
+
+  it 'quarantines only the failed queue after rollback and suppresses raw error details' do
+    bad = seed(contexts: [{ pending: true, work_due: 0 }])
+    healthy = seed(key: 'd' * 64, contexts: [{ pending: false, work_due: 1 }])
+    before = bad.first
+    expect(store).to receive(:handle_exception) do |error, level:, operation:|
+      expect(error.message).not_to include('private marker')
+      expect(error.cause).to be_nil
+      expect(level).to eq(:warn)
+      expect(operation).to eq('gaia.mind.quarantine')
+    end
+    result = store.reserve_work(now: 2) do |state|
+      if state[:owner] == owner
+        bad.update(snapshot: 'uncommitted')
+        raise Legion::Extensions::Agentic::Memory::WorkRepository::InvalidSnapshot, 'private marker'
+      end
+      state[:contexts].first[:work_due] = 100
+      :reserved
+    end
+    expect(result).to eq(:reserved)
+    expect(bad.first).to eq(before.merge(work_due: nil))
+    expect(healthy.first).to include(work_due: 100, revision: 1)
+  end
+
+  it 'does not suppress a newer revision after a failed reservation' do
+    row = seed
+    allow(store).to receive(:handle_exception)
+    attempts = 0
+    store.prepare_next do |state|
+      attempts += 1
+      if attempts == 1
+        db.after_rollback { row.update(revision: 1) }
+        raise Legion::Extensions::Agentic::Memory::WorkRepository::InvalidSnapshot
+      end
+      state[:contexts].first[:pending] = false
+    end
+    expect(attempts).to eq(2)
+    expect(row.first).to include(revision: 2, pending: false)
+  end
+
+  it 'applies the current scan budget to both work queues and ignores caller overrides' do
+    settings = { work_repository: { max_pending_scan: 1 } }
+    allow(Legion::Settings).to receive(:[]).and_call_original
+    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: settings })
+    seed(key: 'a' * 64, contexts: [{ pending: true, work_due: 0 }]).update(snapshot: '{broken', updated_at: 0)
+    healthy = seed(contexts: [{ pending: true, work_due: 1 }])
+    expect(store).to receive(:handle_exception).twice
+    expect(store.prepare_next(max_pending_scan: 8) { raise 'scan exceeded' }).to be_nil
+    expect(healthy.get(:pending)).to be(true)
+    settings[:work_repository][:max_pending_scan] = 2
+    expect(store.reserve_work(now: 2) { :reserved }).to eq(:reserved)
+    expect(healthy.get(:revision)).to eq(1)
+  end
+
+  it 'caps the number of corrupt rows scanned per attempt and resumes on the next call' do
+    8.times { |index| seed(key: index.to_s * 64).update(updated_at: 0, snapshot: '{broken') }
+    healthy = seed
+    expect(store).to receive(:handle_exception).exactly(8).times
+    expect(store.prepare_next { raise 'scan limit exceeded' }).to be_nil
+    expect(healthy.get(:pending)).to be(true)
+    expect(store.prepare_next { :prepared }).to eq(:prepared)
+  end
+
+  it 'propagates operational and programming failures without quarantining healthy work' do
+    row = seed
+    before = row.first
+    expect(store).not_to receive(:handle_exception)
+    [IOError, NoMethodError].each do |error|
+      expect do
+        store.prepare_next do
+          row.update(updated_at: 1)
+          raise error, 'transient'
+        end
+      end.to raise_error(error)
+      expect(row.first).to eq(before)
+    end
+  end
+end

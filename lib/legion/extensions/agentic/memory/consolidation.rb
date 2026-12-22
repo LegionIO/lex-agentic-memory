@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
-require_relative 'consolidation/helpers/extractor'
-require_relative 'consolidation/pre_compact'
+require 'legion/extensions/agentic/memory/consolidation/helpers/extractor'
+require 'legion/extensions/agentic/memory/consolidation/pre_compact'
 
 module Legion
   module Extensions

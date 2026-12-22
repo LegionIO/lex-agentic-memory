@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/agentic/memory/diary/helpers/diary_store'
+
 module Legion
   module Extensions
     module Agentic
@@ -7,8 +9,8 @@ module Legion
         module Diary
           module Runners
             module Diary
-              include Legion::Extensions::Helpers::Lex if Legion::Extensions.const_defined?(:Helpers, false) &&
-                                                          Legion::Extensions::Helpers.const_defined?(:Lex, false)
+              extend self
+              include Legion::Logging::Helper
 
               def write_diary(session_id:, content:, tags: [], metadata: {}, store: nil, **)
                 s = store || diary_store
@@ -21,7 +23,7 @@ module Legion
                 end
               end
 
-              def read_diary(limit: Helpers::Constants::DEFAULT_LIMIT, since: nil, store: nil, **)
+              def read_diary(limit: Legion::Extensions::Agentic::Memory.settings[:diary][:default_limit], since: nil, store: nil, **)
                 s = store || diary_store
                 return { success: false, error: 'diary store not available' } unless s.db_ready?
 
@@ -30,12 +32,12 @@ module Legion
                 { success: true, entries: entries, count: entries.size }
               end
 
-              def search_diary(query:, limit: Helpers::Constants::DEFAULT_LIMIT, store: nil, **)
+              def search_diary(query:, limit: Legion::Extensions::Agentic::Memory.settings[:diary][:default_limit], store: nil, **)
                 s = store || diary_store
                 return { success: false, error: 'diary store not available' } unless s.db_ready?
 
                 entries = s.search(query: query, limit: limit)
-                log.debug("[diary] search query=#{query} found=#{entries.size} agent=#{s.agent_id}")
+                log.debug("[diary] search found=#{entries.size}")
                 { success: true, entries: entries, count: entries.size }
               end
 
@@ -47,7 +49,7 @@ module Legion
               private
 
               def diary_store
-                @diary_store ||= Helpers::DiaryStore.new
+                @diary_store || Legion::Extensions::Agentic::Memory::Diary::Helpers::DiaryStore.new
               end
             end
           end

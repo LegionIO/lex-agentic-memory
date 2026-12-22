@@ -2,27 +2,6 @@
 
 require 'spec_helper'
 
-# Legion::Cache::RedisHash lives in legion-cache. The installed gem version may not have it
-# yet, so we define a minimal stub for testing HotTier in isolation.
-unless defined?(Legion::Cache::RedisHash)
-  module Legion
-    module Cache
-      module RedisHash
-        module_function
-
-        def redis_available? = false
-        def hset(_key, _hash) = false
-        def hgetall(_key) = nil
-        def hdel(_key, *_fields) = 0
-        def zadd(_key, _score, _member) = false
-        def zrangebyscore(_key, _min, _max, **) = []
-        def zrem(_key, _member) = false
-        def expire(_key, _seconds) = false
-      end
-    end
-  end
-end
-
 RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
   subject(:mod) { described_class }
 
@@ -45,43 +24,27 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
   # --- available? ---
 
   describe '.available?' do
-    context 'when Legion::Cache::RedisHash is not defined' do
-      it 'returns a falsy value gracefully' do
-        hide_const('Legion::Cache::RedisHash')
-        expect(mod.available?).to be_falsy
-      end
+    it 'returns false when Redis is not connected' do
+      allow(mod).to receive(:cache_redis?).and_return(false)
+      expect(mod.available?).to be(false)
     end
 
-    context 'when Legion::Cache::RedisHash is defined but not connected' do
-      before do
-        stub_const('Legion::Cache::RedisHash', Module.new)
-        allow(Legion::Cache::RedisHash).to receive(:redis_available?).and_return(false)
-      end
-
-      it 'returns false' do
-        expect(mod.available?).to be false
-      end
+    it 'returns true when Redis is connected' do
+      allow(mod).to receive(:cache_redis?).and_return(true)
+      expect(mod.available?).to be(true)
     end
 
-    context 'when Legion::Cache::RedisHash is defined and connected' do
-      before do
-        stub_const('Legion::Cache::RedisHash', Module.new)
-        allow(Legion::Cache::RedisHash).to receive(:redis_available?).and_return(true)
-      end
-
-      it 'returns true' do
-        expect(mod.available?).to be true
-      end
+    it 'reports an operational failure without publishing raw errors' do
+      allow(mod).to receive(:cache_redis?).and_raise(IOError, 'boom')
+      expect(mod).to receive(:handle_exception).with(
+        an_instance_of(Legion::Extensions::Agentic::Memory::Trace::StorageError), level: :warn, operation: :memory_hot_tier_readiness
+      )
+      expect(mod.available?).to be(false)
     end
 
-    context 'when an exception is raised' do
-      before { allow(mod).to receive(:available?).and_call_original }
-
-      it 'returns false without raising' do
-        stub_const('Legion::Cache::RedisHash', Module.new)
-        allow(Legion::Cache::RedisHash).to receive(:redis_available?).and_raise(RuntimeError, 'boom')
-        expect(mod.available?).to be false
-      end
+    it 'does not hide programming errors' do
+      allow(mod).to receive(:cache_redis?).and_raise(NoMethodError)
+      expect { mod.available? }.to raise_error(NoMethodError)
     end
   end
 
@@ -213,7 +176,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
       before { allow(mod).to receive(:available?).and_return(false) }
 
       it 'returns nil without calling RedisHash' do
-        expect(Legion::Cache::RedisHash).not_to receive(:hset)
+        expect(mod).not_to receive(:cache_hset)
         expect(mod.cache_trace(trace, tenant_id: tenant_id)).to be_nil
       end
     end
@@ -221,38 +184,45 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
     context 'when available' do
       before do
         allow(mod).to receive(:available?).and_return(true)
-        allow(Legion::Cache::RedisHash).to receive(:hset).and_return(true)
-        allow(Legion::Cache::RedisHash).to receive(:expire).and_return(true)
-        allow(Legion::Cache::RedisHash).to receive(:zadd).and_return(true)
+        allow(mod).to receive(:cache_hset).and_return(true)
+        allow(mod).to receive(:cache_expire).and_return(true)
+        allow(mod).to receive(:cache_zadd).and_return(true)
       end
 
       it 'calls hset with the correct key and serialized data' do
         key = mod.trace_key(tenant_id, trace_id)
-        expect(Legion::Cache::RedisHash).to receive(:hset).with(key, hash_including('trace_id' => trace_id))
+        expect(mod).to receive(:cache_hset).with(key, hash_including('trace_id' => trace_id)).and_return(true)
         mod.cache_trace(trace, tenant_id: tenant_id)
       end
 
-      it 'calls expire with HOT_TTL' do
+      it 'uses a configured hot tier lifetime' do
+        allow(Legion::Settings).to receive(:[]).and_call_original
+        allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: { trace: { hot_ttl: 900 } } })
+        expect(mod).to receive(:cache_expire).with(mod.trace_key(tenant_id, trace_id), 900)
+        mod.cache_trace(trace, tenant_id: tenant_id)
+      end
+
+      it 'calls expire with the default hot tier lifetime' do
         key = mod.trace_key(tenant_id, trace_id)
-        expect(Legion::Cache::RedisHash).to receive(:expire).with(key, described_class::HOT_TTL)
+        expect(mod).to receive(:cache_expire).with(key, 86_400)
         mod.cache_trace(trace, tenant_id: tenant_id)
       end
 
       it 'adds to the sorted-set index' do
         index_key = "legion:tier:hot:#{tenant_id}"
-        expect(Legion::Cache::RedisHash).to receive(:zadd).with(index_key, anything, trace_id)
+        expect(mod).to receive(:cache_zadd).with(index_key, anything, trace_id)
         mod.cache_trace(trace, tenant_id: tenant_id)
       end
 
       it 'falls back to partition_id when tenant_id is not provided' do
         key = mod.trace_key(trace[:partition_id], trace_id)
-        expect(Legion::Cache::RedisHash).to receive(:hset).with(key, anything)
+        expect(mod).to receive(:cache_hset).with(key, anything).and_return(true)
         mod.cache_trace(trace)
       end
 
       it 'uses a combined tenant and agent scope when both are provided' do
         key = mod.trace_key('tenant-abc:agent-1', trace_id)
-        expect(Legion::Cache::RedisHash).to receive(:hset).with(key, anything)
+        expect(mod).to receive(:cache_hset).with(key, anything).and_return(true)
         mod.cache_trace(trace, tenant_id: tenant_id, agent_id: 'agent-1')
       end
     end
@@ -272,7 +242,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
     context 'when available but key is missing' do
       before do
         allow(mod).to receive(:available?).and_return(true)
-        allow(Legion::Cache::RedisHash).to receive(:hgetall).and_return({})
+        allow(mod).to receive(:cache_hgetall).and_return({})
       end
 
       it 'returns nil' do
@@ -297,7 +267,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
 
       before do
         allow(mod).to receive(:available?).and_return(true)
-        allow(Legion::Cache::RedisHash).to receive(:hgetall).and_return(cached_data)
+        allow(mod).to receive(:cache_hgetall).and_return(cached_data)
       end
 
       it 'returns a deserialized trace hash' do
@@ -317,7 +287,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
       before { allow(mod).to receive(:available?).and_return(false) }
 
       it 'returns nil without calling Cache.delete' do
-        expect(Legion::Cache).not_to receive(:delete)
+        expect(mod).not_to receive(:cache_delete)
         expect(mod.evict_trace(trace_id, tenant_id: tenant_id)).to be_nil
       end
     end
@@ -325,29 +295,27 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
     context 'when available' do
       before do
         allow(mod).to receive(:available?).and_return(true)
-        allow(Legion::Cache).to receive(:delete).and_return(true)
-        allow(Legion::Cache::RedisHash).to receive(:zrem).and_return(true)
+        allow(mod).to receive(:cache_delete).and_return(true)
+        allow(mod).to receive(:cache_zrem).and_return(true)
       end
 
       it 'deletes the trace key from Cache' do
         key = mod.trace_key(tenant_id, trace_id)
-        expect(Legion::Cache).to receive(:delete).with(key)
+        expect(mod).to receive(:cache_delete).with(key)
         mod.evict_trace(trace_id, tenant_id: tenant_id)
       end
 
       it 'removes the entry from the sorted-set index' do
         index_key = "legion:tier:hot:#{tenant_id}"
-        expect(Legion::Cache::RedisHash).to receive(:zrem).with(index_key, trace_id)
+        expect(mod).to receive(:cache_zrem).with(index_key, trace_id)
         mod.evict_trace(trace_id, tenant_id: tenant_id)
       end
     end
   end
 
-  # --- HOT_TTL constant ---
-
-  describe 'HOT_TTL' do
+  describe 'the default hot tier lifetime' do
     it 'is 86400 (24 hours in seconds)' do
-      expect(described_class::HOT_TTL).to eq(86_400)
+      expect(Legion::Extensions::Agentic::Memory.settings[:trace][:hot_ttl]).to eq(86_400)
     end
   end
 end
