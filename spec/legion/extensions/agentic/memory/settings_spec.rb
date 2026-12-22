@@ -25,7 +25,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Validation do
     expect(settings[:trace]).to include(coactivation_threshold: 3, tick_interval: 60, max_associations: 20)
     expect(settings[:work_repository]).to eq(max_pending_scan: 8)
     expect(settings[:trace_query]).to eq(type_limit: 100, domain_limit: 100, sql_domain_limit: 50, association_limit: 20,
-                                         reinforcement_limit: 10, max_hops: 12, min_strength: 0.1, filter_min_strength: 0.0)
+                                         reinforcement_limit: 10, contact_sample_limit: 32, max_hops: 12, min_strength: 0.1, filter_min_strength: 0.0)
     initial = memory.default_settings
     expect(settings[:trace]).not_to be_frozen
     settings[:trace][:tick_interval] = 120

@@ -36,7 +36,7 @@ module Legion
             },
             trace_query:       {
               type_limit: 100, domain_limit: 100, sql_domain_limit: 50,
-              association_limit: 20, reinforcement_limit: 10,
+              association_limit: 20, reinforcement_limit: 10, contact_sample_limit: 32,
               max_hops: 12, min_strength: 0.1, filter_min_strength: 0.0
             },
             trace:             {

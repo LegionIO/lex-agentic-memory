@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.6] - 2026-12-22
+### Added
+- Read bounded contact intervals from retained local interaction traces through `Trace::Client#contact_pattern`. The read requires an exact agent, person, context and relationship generation. It validates event identifiers, ignores replays and returns no message text.
+- Configure `extensions.agentic.memory.trace_query.contact_sample_limit` from 1 to 400, with a default of 32. A fresh read reflects committed erasures without a second stored history.
+
 ## [0.2.5] - 2026-12-22
 ### Fixed
 - Raise `WriteConflict` when a SQLite-backed trace store loses its connection before flush. Keep pending writes and coactivations available for retry.

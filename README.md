@@ -4,7 +4,7 @@ Memory storage, retrieval and consolidation under `Legion::Extensions::Agentic::
 
 ## Overview
 
-`lex-agentic-memory` 0.2.5 provides agent-scoped trace storage, partner
+`lex-agentic-memory` 0.2.6 provides agent-scoped trace storage, partner
 knowledge, a session diary and private work reservations.
 
 ## Sub-Modules
@@ -172,6 +172,43 @@ matching row and its links in one transaction, including records tagged
 with both prefixes. A successful erase acknowledges this local partition.
 Historical backups and records already written to other systems are outside
 that acknowledgment.
+
+### Contact history
+
+After verifying the person, current project access and relationship generation,
+the host can read a bounded interval sample through the in-process trace client.
+This method has no runner, HTTP or tool entry point.
+
+```ruby
+pattern = client.contact_pattern(
+  agent_id: agent_id, identity: identity,
+  context_key: context_key, generation: generation
+)
+```
+
+Use the current project digest or the explicit `'global'` context and the
+current relationship generation digest. Both digests use 64 lowercase hex
+characters. A missing or invalid scope fails before any lookup. A project
+read never falls back to another project or the global context.
+
+Memory reads retained local `partner_interaction` episodes from direct
+experience with the exact partner tag and matching payload identity, context
+and generation. It verifies the accepted input event digest against the
+recorded conversation and exchange. Replays share the first event timestamp.
+Older rows lacking an event or generation cannot establish a baseline.
+
+On success, `sample_count` is the number of sampled contacts. `intervals`
+contains elapsed seconds between consecutive samples, oldest first.
+`last_contact_at` is a UTC `Time`, `last_event_id` is the accepted input
+digest, and `contact_id` additionally binds it to the agent, owner, context
+and generation. All three are nil for an empty sample. Storage failure
+returns `success: false`. No message text or raw conversation IDs are returned.
+
+The sample is rebuilt from committed traces. Forgetting a source or erasing
+the partner therefore removes its contribution on the next read. A contact
+sample grants no permission, records no new observation and sends nothing.
+The host must recheck current authorization and the event before acting.
+Installation counts, firmware and imported documents supply no contact credit.
 
 ### Store clients
 
@@ -348,6 +385,7 @@ for clients, runners and direct store calls. Counts are positive integers.
 | --- | --- | --- |
 | `type_limit` | 100 | Type queries across all stores |
 | `domain_limit` | 100 | Runner domain queries and direct local or cache reads |
+| `contact_sample_limit` | 32 | Most recent distinct contacts considered for a scoped sample, from 1 to 400 |
 | `sql_domain_limit` | 50 | Direct SQL domain reads, including positional calls |
 | `association_limit` | 20 | Direct neighbors |
 | `reinforcement_limit` | 10 | Strongest traces to reinforce |
