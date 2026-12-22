@@ -24,6 +24,7 @@ Gem::Specification.new do |spec|
   end
   spec.require_paths = ['lib']
 
+  spec.add_dependency 'concurrent-ruby', '>= 1.2'
   spec.add_dependency 'legion-cache', '>= 1.3.19'
   spec.add_dependency 'legion-crypt', '>= 1.4.9'
   spec.add_dependency 'legion-data', '>= 1.11.12'

@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'concurrent/atomic/atomic_reference'
 require 'legion/extensions/agentic/memory/settings'
 require 'legion/logging'
 require 'legion/cache'
@@ -11,13 +12,16 @@ require 'legion/extensions/agentic/memory/trace/helpers/decay'
 require 'legion/extensions/agentic/memory/trace/helpers/store'
 require 'legion/extensions/agentic/memory/trace/helpers/cache_store'
 require 'legion/extensions/agentic/memory/trace/helpers/postgres_store'
+require 'legion/extensions/agentic/memory/trace/helpers/scheduled_maintenance'
 
 module Legion
   module Extensions
     module Agentic
       module Memory
         module Trace
-          @store_lock = Mutex.new
+          StoreBinding = ::Data.define(:version, :config, :store, :summary, :boot, :host_summary, :database)
+          private_constant :StoreBinding
+          @binding = Concurrent::AtomicReference.new(StoreBinding.new(Object.new.freeze, nil, nil, nil, nil, nil, nil))
 
           class << self
             include Legion::Logging::Helper
@@ -35,17 +39,45 @@ module Legion
 
               config = memory.slice(:agent_id, :tenant_id, :trace_store)
               Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
-              @store_lock.synchronize do
-                if @store_config != config
-                  @shared_store = create_store(config: config)
-                  @store_config = config.transform_values(&:dup).freeze
-                  @maintenance_summary = nil
-                elsif !current_binding?(store: @shared_store)
-                  @maintenance_summary = nil
-                  @shared_store = reconnect_local_store(config: config)
-                end
-                @shared_store
+              prior = @binding.get
+              previous = prior.store
+              if previous && prior.config == config && current_binding?(store: previous)
+                log.debug { "[memory] operation=shared_store status=warm backend=#{previous.class.name}" }
+                return previous
               end
+
+              # Loading a local view or a cache index can be slow. Publish a
+              # finished candidate once, preserving any concurrent winner.
+              started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
+              log.debug { "[memory] operation=shared_store event=start status=#{previous ? :rebind : :cold} requested=#{config[:trace_store]}" }
+              store = if previous && prior.config == config
+                        reconnect_local_store(config: config, store: previous)
+                      else
+                        create_store(config: config)
+                      end
+              config = config.transform_values { |value| value.dup.freeze }.freeze
+              if current_binding?(store: store)
+                version = Object.new.freeze
+                @binding.update do |active|
+                  next active unless active.version.equal?(prior.version)
+
+                  active.with(version: version, config: config, store: store, summary: nil, host_summary: nil, database: nil)
+                end
+              end
+
+              winner = @binding.get
+              selected = winner.store
+              if selected && winner.config == config && current_binding?(store: selected)
+                log.info do
+                  elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - started) * 1000).round(3)
+                  "[memory] operation=shared_store event=finish backend=#{selected.class.name} " \
+                    "status=#{selected.equal?(store) ? :installed : :reused} elapsed_ms=#{elapsed}"
+                end
+                return selected
+              end
+
+              log.warn('[memory] operation=shared_store event=finish status=blocked reason=binding_changed')
+              raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict, 'store binding changed during load'
             end
 
             def cached_store(**)
@@ -54,14 +86,8 @@ module Legion
 
               config = memory.slice(:agent_id, :tenant_id, :trace_store)
               Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
-              @store_lock.synchronize { @shared_store if @store_config == config && current_binding?(store: @shared_store) }
-            end
-
-            def current_binding?(store:, **)
-              return true unless store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
-              return true if store.bound_to?(database: nil)
-
-              local_data_connected? && store.bound_to?(database: local_data_connection)
+              current = @binding.get
+              current.store if current.config == config && current_binding?(store: current.store)
             end
 
             # Scoped data is never delegated to the shared cache or SQL backend.
@@ -83,55 +109,56 @@ module Legion
                               config: config.transform_values { |value| value.dup.freeze }.freeze }.freeze
                 end
               end
-              @store_lock.synchronize do
-                unless @maintenance_boot == current
-                  @maintenance_boot = current
-                  @host_summary = nil
-                end
-                !current.nil?
+              @binding.update do |prior|
+                prior.boot == current ? prior : prior.with(boot: current, host_summary: nil)
               end
+              log.debug { "[memory] operation=bind_maintenance requested=#{!boot.nil?} bound=#{!current.nil?}" }
+              !current.nil?
             end
 
-            # The timer always serves the configured store. Only an additional
-            # host partition needs a bounded, freshly scoped local view.
-            def scheduled_decay(**)
-              boot = @store_lock.synchronize { @maintenance_boot }
-              primary = yield nil
-              return primary unless boot && primary[:maintained_at] && current_maintenance?(boot: boot)
+            # A cold timer must not hydrate the default store or its associations.
+            def scheduled_maintenance(kind:, store: nil, **, &operation)
+              return { deferred: true, reason: :shutting_down } if Legion::Settings[:client][:shutting_down]
 
-              if boot[:agent_id] == boot[:config][:agent_id].to_s
-                measured = last_maintenance_summary(agent_id: boot[:agent_id])
-                return primary unless measured && measured[:maintained_at] == primary[:maintained_at]
-              else
-                policy = Legion::Extensions::Agentic::Memory.settings[:trace]
-                Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
-                page = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(
-                  partition_id: boot[:agent_id], selection: { public_decay: true, limit: policy[:local_batch_size] }
-                )
-                selected = page.count
-                return primary unless selected.positive? && page.bound_to?(database: boot[:database]) && current_maintenance?(boot: boot)
+              source = timer_source(store: store)
+              return { deferred: true, reason: :storage_unavailable } unless source
 
-                measured = yield page
-                return primary unless measured[:maintained_at] && measured.values_at(:total, :decayed, :remaining, :pruned) == [selected, selected, selected, 0]
-              end
-              @store_lock.synchronize do
-                next unless current_maintenance?(boot: boot)
-                next if @host_summary && @host_summary[:maintained_at] >= measured[:maintained_at]
+              binding = @binding.get
+              boot = binding.boot if !store && kind == :decay && binding.boot && current_maintenance?(boot: binding.boot, binding: binding)
+              primary = source[:primary]
+              current = ->(partition) { current_timer?(source: source, partition: partition, binding: binding, boot: boot) }
+              policy = Legion::Extensions::Agentic::Memory.settings[:trace]
+              Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
+              schedule = Legion::Extensions::Agentic::Memory::Trace::Helpers::ScheduledMaintenance.new(
+                source: source, kind: kind, host: boot&.fetch(:agent_id), limit: policy[:local_batch_size],
+                current: current, last_run: binding.summary&.fetch(:maintained_at)
+              )
+              reports = schedule.run(&operation)
+              publish_scheduled(reports: reports, primary: primary, boot: boot, binding: binding) if kind == :decay && !store
 
-                @host_summary = measured.slice(:decayed, :pruned, :total, :remaining)
-                                        .merge(maintained_at: measured.fetch(:maintained_at).dup.freeze).freeze
-              end
-              primary
+              reports[primary] || { deferred: true, reason: reports.empty? ? :interrupted : :batch_limit, more: true }
+            end
+
+            def scheduled_quota_store(**)
+              source = timer_source(store: nil)
+              return unless source
+              return source[:store] if source[:store]
+
+              store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(
+                partition_id: source[:primary], selection: { trace_ids: [], quota_only: true }
+              )
+              store if store.bound_to?(database: source[:database])
             end
 
             def last_maintenance_summary(agent_id: Legion::Extensions::Agentic::Memory.settings[:agent_id], generation: nil, **)
+              current = @binding.get
               unless generation.nil?
-                return @store_lock.synchronize do
-                  boot = @maintenance_boot
-                  next unless boot && boot[:agent_id] == agent_id && boot[:generation].equal?(generation)
+                boot = current.boot
+                return unless boot && boot[:agent_id] == agent_id && boot[:generation].equal?(generation)
 
-                  @host_summary if current_maintenance?(boot: boot)
-                end
+                return current.host_summary if current_maintenance?(boot: boot, binding: current)
+
+                return
               end
 
               memory = Legion::Extensions::Agentic::Memory.settings
@@ -141,7 +168,9 @@ module Legion
               Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
               return unless agent_id && agent_id.to_s == config[:agent_id].to_s
 
-              @store_lock.synchronize { @maintenance_summary if @store_config == config && current_binding?(store: @shared_store) }
+              return if current.database && (!local_data_connected? || !local_data_connection.equal?(current.database))
+
+              current.summary if current.config == config && current_binding?(store: current.store)
             end
 
             def record_maintenance_summary(summary:, store: nil, **)
@@ -150,48 +179,125 @@ module Legion
 
               config = memory.slice(:agent_id, :tenant_id, :trace_store)
               Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
-              @store_lock.synchronize do
-                next unless store && @shared_store.equal?(store) && @store_config == config && current_binding?(store: store)
-                next if @maintenance_summary && @maintenance_summary[:maintained_at] > summary[:maintained_at]
+              return unless store && current_binding?(store: store)
 
-                @maintenance_summary = summary.slice(:decayed, :pruned, :total, :remaining)
-                                              .merge(maintained_at: summary.fetch(:maintained_at).dup.freeze).freeze
+              receipt = summary.slice(:decayed, :pruned, :total, :remaining)
+                               .merge(maintained_at: summary.fetch(:maintained_at).dup.freeze).freeze
+              updated = @binding.update do |current|
+                next current unless current.store.equal?(store) && current.config == config
+                next current if current.summary && current.summary[:maintained_at] > receipt[:maintained_at]
+
+                current.with(summary: receipt)
               end
+              updated.summary if updated.summary.equal?(receipt)
             end
 
             def reset_store!(**)
-              @store_lock.synchronize do
-                @store_config = nil
-                @shared_store = nil
-                @maintenance_summary = nil
-                @maintenance_boot = nil
-                @host_summary = nil
-              end
+              @binding.set(StoreBinding.new(Object.new.freeze, nil, nil, nil, nil, nil, nil))
+              nil
             end
 
             private
 
-            def current_maintenance?(boot:)
-              return false if Legion::Settings[:client][:shutting_down] || !@maintenance_boot.equal?(boot)
-              return false unless @store_config == boot[:config] && local_data_connected? && local_data_connection.equal?(boot[:database])
-              return false unless @shared_store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
-              return false unless current_binding?(store: @shared_store)
+            def timer_source(store:)
+              config = Legion::Extensions::Agentic::Memory.settings.slice(:agent_id, :tenant_id, :trace_store)
+              Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
+              backend = store || cached_store
+              local = backend.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
+              return if local && (backend.identity || !current_binding?(store: backend))
+
+              database = local_database if local || (!backend && config[:trace_store].to_s == 'local')
+              unless backend || database
+                # The legacy cache hydrates all keys at client startup.
+                return if !shared_sql_adapter? && cache_connected?
+
+                backend = shared_store
+              end
+              return unless backend || bind_cold_database?(database: database, config: config)
+
+              { store: backend, database: database, primary: backend ? backend.partition_id : config[:agent_id].to_s,
+                config: config, explicit: !store.nil? }
+            end
+
+            def bind_cold_database?(database:, config:)
+              config = config.transform_values { |value| value.dup.freeze }.freeze
+              current = @binding.get
+              return true if !current.store && current.config == config && current.database.equal?(database)
+              return false if current.store && current.config == config && (current_binding?(store: current.store) || current.store.pending_changes?)
+
+              replacement = current.with(version: Object.new.freeze, config: config, store: nil, database: database, summary: nil, host_summary: nil)
+              @binding.compare_and_set(current, replacement)
+            end
+
+            def current_timer?(source:, partition:, binding:, boot:)
+              return false if Legion::Settings[:client][:shutting_down]
+              return false if source[:database] && (!local_data_connected? || !local_data_connection.equal?(source[:database]))
+              return true if source[:explicit]
+
+              current = @binding.get
+              return false unless current.version.equal?(binding.version) && current.store.equal?(source[:store])
+              return false unless Legion::Extensions::Agentic::Memory.settings.slice(:agent_id, :tenant_id, :trace_store) == source[:config]
+              return true if partition == source[:primary]
+
+              boot && current_maintenance?(boot: boot, binding: current)
+            end
+
+            def publish_scheduled(reports:, primary:, boot:, binding:)
+              report = reports[primary]
+              if report && report[:total].positive?
+                @binding.update do |current|
+                  next current unless current.version.equal?(binding.version)
+                  next current if current.summary && current.summary[:maintained_at] >= report[:maintained_at]
+
+                  current.with(summary: report)
+                end
+              end
+              return unless boot
+
+              measured = reports[boot[:agent_id]]
+              return unless measured && measured[:total].positive?
+              return unless measured[:total] == measured[:decayed] + measured[:pruned]
+
+              record_host_summary(boot: boot, measured: measured)
+            end
+
+            def record_host_summary(boot:, measured:)
+              observed = @binding.get
+              return unless current_maintenance?(boot: boot, binding: observed)
+
+              receipt = measured.slice(:decayed, :pruned, :total, :remaining, :examined, :more)
+                                .merge(maintained_at: measured.fetch(:maintained_at).dup.freeze).freeze
+              @binding.update do |latest|
+                next latest unless latest.boot.equal?(boot) && latest.store.equal?(observed.store)
+                next latest if latest.host_summary && latest.host_summary[:maintained_at] >= receipt[:maintained_at]
+
+                latest.with(host_summary: receipt)
+              end
+            end
+
+            def current_maintenance?(boot:, binding: @binding.get)
+              return false if Legion::Settings[:client][:shutting_down] || !binding.boot.equal?(boot)
+              return false unless binding.config == boot[:config] && local_data_connected? && local_data_connection.equal?(boot[:database])
+              return false unless Legion::Extensions::Agentic::Memory.settings.slice(:agent_id, :tenant_id, :trace_store) == boot[:config]
+              return binding.database.equal?(boot[:database]) unless binding.store
+              return false unless binding.store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
+              return false unless current_binding?(store: binding.store)
 
               # A separate default store can predate SQLite. Reusing the same
               # agent's pass requires that store to own the authorized handle.
-              return false if boot[:agent_id] == @store_config[:agent_id].to_s && !@shared_store.bound_to?(database: boot[:database])
+              return false if boot[:agent_id] == binding.config[:agent_id].to_s && !binding.store.bound_to?(database: boot[:database])
 
-              Legion::Extensions::Agentic::Memory.settings.slice(:agent_id, :tenant_id, :trace_store) == boot[:config]
+              true
             end
 
             # A host reload replaces the SQLite handle even on the same path.
             # Reopen a clean view only. Never copy a cached row or a pending
             # write into a different connection, partition or fallback backend.
-            def reconnect_local_store(config:)
+            def reconnect_local_store(config:, store:)
               database = local_database
-              if database && !@shared_store.pending_changes?
+              if database && !store.pending_changes?
                 fresh = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: config[:agent_id].to_s)
-                return fresh if fresh.bound_to?(database: database) && current_binding?(store: fresh) && !@shared_store.pending_changes?
+                return fresh if fresh.bound_to?(database: database) && current_binding?(store: fresh) && !store.pending_changes?
               end
 
               raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,

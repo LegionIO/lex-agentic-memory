@@ -40,12 +40,13 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay'
     rows.where(trace_id: ids).update(last_decayed: old)
     expect(described_class.bind_maintenance!(boot: boot)).to be(true)
 
-    [2, 4].each do |processed|
+    (1..4).each do |processed|
       primary = runner.decay_cycle(scheduled: true)
       expect(primary).to include(total: 1, remaining: 1)
       expect(described_class.last_maintenance_summary).to eq(primary)
       measured = described_class.last_maintenance_summary(**boot)
-      expect(measured).to include(total: 2, remaining: 2, decayed: 2, pruned: 0)
+      expect(measured).to include(total: 1, remaining: 1, decayed: 1, pruned: 0)
+      expect(primary[:examined] + measured[:examined]).to eq(config[:trace][:local_batch_size])
       expect(measured).to be_frozen
       expect(measured[:maintained_at]).to be_frozen
       expect(rows.where(trace_id: ids).exclude(last_decayed: old).count).to eq(processed)
@@ -159,7 +160,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay'
       allow(Legion::Data::Local).to receive(:connected?).and_return(true)
       id = seed
       expect(described_class.bind_maintenance!(boot: boot)).to be(true)
-      expect(runner.decay_cycle(scheduled: true)).to include(total: 3, remaining: 3)
+      expect(runner.decay_cycle(scheduled: true)).to include(total: 2, remaining: 2, more: true)
+      expect(described_class.last_maintenance_summary(**boot)).to be_nil
+      expect(runner.decay_cycle(scheduled: true)).to include(total: 1, remaining: 1, more: false)
       expect(described_class.last_maintenance_summary(**boot)).to include(total: 1, decayed: 1, pruned: 0)
       expect(client.store).to equal(original)
       expect(original.all_traces.map { |row| row[:trace_id] }).to match_array(legacy)

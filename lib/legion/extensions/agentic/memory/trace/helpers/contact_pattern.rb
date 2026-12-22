@@ -21,10 +21,7 @@ module Legion
                 return { success: false, reason: :invalid_scope } unless agent_id.is_a?(String) && identity.is_a?(String)
 
                 scope = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(agent_id: agent_id, identity: identity)
-                receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
-                unless scope.valid? && receipt.digest?(value: generation) && (context_key == 'global' || receipt.digest?(value: context_key))
-                  return { success: false, reason: :invalid_scope }
-                end
+                return { success: false, reason: :invalid_scope } unless valid_contact_scope?(scope: scope, context_key: context_key, generation: generation)
                 return { success: false, reason: :scope_mismatch } unless store_matches?(store: @default_store, scope: scope)
 
                 limit = Legion::Extensions::Agentic::Memory.settings[:trace_query][:contact_sample_limit]
@@ -32,7 +29,13 @@ module Legion
                 db = Legion::Extensions::Agentic::Memory::Trace.local_database
                 return { success: false, reason: :local_store_unavailable } unless db
 
+                started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
                 samples = contact_samples(db: db, scope: scope, context_key: context_key, generation: generation, limit: limit)
+                log.debug do
+                  elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - started) * 1000).round(3)
+                  "[memory] operation=contact_pattern scope=#{context_key == 'global' ? :global : :project} " \
+                    "samples=#{samples.size} limit=#{limit} elapsed_ms=#{elapsed}"
+                end
                 latest = samples.last
                 key = [scope.agent_id, scope.identity, context_key, generation, latest[:event_id]] if latest
                 {
@@ -50,6 +53,11 @@ module Legion
               end
 
               private
+
+              def valid_contact_scope?(scope:, context_key:, generation:)
+                receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
+                scope.valid? && receipt.digest?(value: generation) && (context_key == 'global' || receipt.digest?(value: context_key))
+              end
 
               def contact_samples(db:, scope:, context_key:, generation:, limit:)
                 # Use only the scalar contact fields. A replay cannot move

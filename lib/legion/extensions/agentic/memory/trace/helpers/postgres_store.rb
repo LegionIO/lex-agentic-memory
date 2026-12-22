@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
+require 'legion/extensions/agentic/memory/trace/helpers/maintenance_window'
 require 'legion/extensions/agentic/memory/trace/quota'
 require 'legion/extensions/agentic/memory/trace/helpers/store_compatibility'
 require 'legion/extensions/agentic/memory/trace/helpers/hot_tier'
@@ -22,8 +23,28 @@ module Legion
             # Scoped by tenant_id and agent_id so multiple agents can share the same DB tables safely.
             class PostgresStore
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::StoreCompatibility
+              include Legion::Extensions::Agentic::Memory::Trace::Helpers::MaintenanceWindow::Slices
               include Legion::Logging::Helper
               include Legion::Data::Helper
+
+              MAINTENANCE_FIELDS = %i[id trace_id agent_id tenant_id partition_id trace_type domain_tags unresolved strength peak_strength base_decay_rate
+                                      emotional_intensity last_reinforced last_decayed reinforcement_count storage_tier created_at].freeze
+              # Retain the SQL comparison fields without exposing the row ID
+              # or copying large payloads and associations into a timer job.
+              class MaintenanceRecord < Hash
+                attr_reader :source, :database
+
+                def initialize(row:, **)
+                  super()
+                  @database = row.class.db
+                  @source = row.values.transform_values(&:freeze).freeze
+                  merge!(@source.except(:id, :agent_id, :tenant_id, :domain_tags))
+                  self[:trace_type] = self[:trace_type].to_sym
+                  self[:storage_tier] = self[:storage_tier]&.to_sym
+                  freeze
+                end
+              end
+              private_constant :MAINTENANCE_FIELDS, :MaintenanceRecord
 
               MUTABLE_FIELDS = %i[
                 trace_type content content_payload significance confidence associations associated_traces domain_tags
@@ -38,6 +59,7 @@ module Legion
                 Legion::Extensions::Agentic::Memory::Validation.identifier!(value: tenant_id, name: :tenant_id) unless tenant_id.nil?
                 @tenant_id = tenant_id.to_s.dup.freeze unless tenant_id.nil?
                 @agent_id = agent_id.to_s.dup.freeze
+                @cursors = Concurrent::Map.new
               end
 
               def partition_id(**) = @agent_id.to_s
@@ -142,6 +164,36 @@ module Legion
 
                 selected_traces(rows: Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id), min_strength: min_strength,
                                 limit: nil)
+              end
+
+              # Never upsert a deleted trace or replay a stale payload over
+              # a foreground edit. Call the policy outside any transaction.
+              def maintain_batch(traces:, **)
+                raise IOError, 'shared memory unavailable' unless db_ready?
+
+                counts = { updated: 0, removed: 0 }
+                traces.each do |trace|
+                  next unless trace.is_a?(MaintenanceRecord)
+
+                  delta = yield trace
+                  next unless delta && trace.database.equal?(Legion::Data::Model::Memory::Trace.db)
+
+                  target = maintenance_rows.where(trace.source)
+                  if delta == :prune
+                    next unless prune_maintenance_trace(target: target, trace_id: trace[:trace_id])
+
+                    counts[:removed] += 1
+                  else
+                    columns = map_update_fields(delta.slice(:strength, :last_decayed, :storage_tier))
+                    next if columns.empty? || target.update(columns).zero?
+
+                    counts[:updated] += 1
+                  end
+                  Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier.evict_trace(
+                    trace[:trace_id], tenant_id: @tenant_id, agent_id: @agent_id
+                  )
+                end
+                counts
               end
 
               def delete_trace(trace_id:, eviction: false, **)
@@ -316,6 +368,44 @@ module Legion
               end
 
               private
+
+              def maintenance_rows
+                Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id)
+                                                  .exclude(trace_id: nil).exclude(trace_type: 'operational_fault')
+              end
+
+              def maintenance_page(cursor:, limit:, **)
+                raise IOError, 'shared memory unavailable' unless db_ready?
+
+                rows = maintenance_rows
+                finish = cursor ? cursor.fetch(:finish) : rows.order(Sequel.desc(:id)).get(:id)
+                return [[], nil, 0] unless finish
+
+                window = rows.where(Sequel[:id] <= finish)
+                window = window.where(Sequel[:id] > cursor.fetch(:after)) if cursor
+                page = window.select(*MAINTENANCE_FIELDS).order(:id).limit(limit).all
+                following = { after: page.last[:id], finish: finish }.freeze if page.size == limit && page.last[:id] < finish
+                records = page.filter_map do |row|
+                  # Charge protected rows to this wake without reading any
+                  # payloads, including historical unresolved log entries.
+                  next if row[:unresolved] || row[:trace_type] == 'firmware'
+                  next if row[:partition_id] && row[:partition_id] != @agent_id
+                  next unless public_tags?(row: row)
+
+                  MaintenanceRecord.new(row: row)
+                end
+                [records, following, page.size]
+              end
+
+              def prune_maintenance_trace(target:, trace_id:)
+                target.db.transaction do
+                  next false unless target.delete == 1
+
+                  Legion::Data::Model::Memory::Association.where(tenant_id: @tenant_id)
+                                                          .where(Sequel.|({ trace_id_a: trace_id }, { trace_id_b: trace_id })).delete
+                  true
+                end
+              end
 
               def visible_count
                 visible = 0

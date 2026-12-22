@@ -30,6 +30,10 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Actor::TierMigration 
     end
   end
 
+  it 'requests a single scheduled maintenance page' do
+    expect(actor.args).to eq(scheduled: true)
+  end
+
   describe '#time' do
     it 'returns 300 seconds' do
       expect(actor.time).to eq(300)

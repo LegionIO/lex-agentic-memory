@@ -4,6 +4,7 @@ require 'legion/extensions/agentic/memory/partner_knowledge/schema'
 require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/partner_knowledge/reducer'
 require 'legion/extensions/agentic/memory/partner_knowledge/selection'
+require 'legion/logging/helper'
 
 module Legion
   module Extensions
@@ -15,6 +16,7 @@ module Legion
           class InvalidState < IOError; end
 
           class << self
+            include Legion::Logging::Helper
             include Legion::Extensions::Agentic::Memory::PartnerKnowledge::Schema
             include Legion::Extensions::Agentic::Memory::PartnerKnowledge::Reducer
             include Legion::Extensions::Agentic::Memory::PartnerKnowledge::Selection
@@ -29,13 +31,16 @@ module Legion
 
             def observe(state:, turn:, evidence_id:, conversation:, scope:, **)
               draft = working_copy(state, scope)
-              copy(reduce(draft, turn, evidence_id, conversation))
+              result = copy(reduce(draft, turn, evidence_id, conversation))
+              log.debug { "[memory] operation=partner_observe entries=#{result[:entries].size} episodes=#{result[:episodes].size}" }
+              result
             end
 
             def feedback(state:, scope:, id:, outcome:, evidence_id:, replacement: nil, conversation: nil, **)
               draft = working_copy(state, scope)
               row = draft[:entries].find { |entry| entry[:id] == id }
               action = Legion::Extensions::Agentic::Memory::PartnerKnowledge::Reducer::FEEDBACK[outcome.to_s]
+              log.debug { "[memory] operation=partner_feedback matched=#{!row.nil?} action=#{action || :unknown}" }
               return draft unless row && action
               return draft if action == 'correct' && !valid_value?(value: replacement)
 
@@ -50,13 +55,18 @@ module Legion
               draft = working_copy(state, scope)
               row = draft[:entries].find { |entry| entry[:id] == id }
               retire(draft, row, veto: false) if row
+              log.debug { "[memory] operation=partner_forget matched=#{!row.nil?} retained=#{draft[:entries].size}" }
               draft
             end
 
             def review(state:, scope:, **)
               policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
               Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
-              copy(review_entries(valid_snapshot?(state, scope) ? state : nil, policy: policy))
+              result = copy(review_entries(valid_snapshot?(state, scope) ? state : nil, policy: policy))
+              log.debug do
+                "[memory] operation=partner_review facts=#{result[:facts].size} hypotheses=#{result[:hypotheses].size} episodes=#{result[:episodes].size}"
+              end
+              result
             end
 
             def recall(state:, turn:, conversation:, scope:, limit: Legion::Extensions::Agentic::Memory.settings[:partner_knowledge][:recall_limit], **)
@@ -65,7 +75,9 @@ module Legion
               policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
 
               Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
-              copy(select_entries(state, turn, conversation, limit, mode: :facts, policy: policy))
+              result = copy(select_entries(state, turn, conversation, limit, mode: :facts, policy: policy))
+              log.debug { "[memory] operation=partner_recall facts=#{result.size}" }
+              result
             end
 
             def hypotheses(state:, turn:, conversation:, scope:, limit: Legion::Extensions::Agentic::Memory.settings[:partner_knowledge][:hypothesis_limit], **)
@@ -74,7 +86,9 @@ module Legion
               policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
 
               Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
-              copy(select_entries(state, turn, conversation, limit, mode: :hypotheses, policy: policy))
+              result = copy(select_entries(state, turn, conversation, limit, mode: :hypotheses, policy: policy))
+              log.debug { "[memory] operation=partner_hypotheses returned=#{result.size}" }
+              result
             end
 
             # The interpreter can resolve a follow-up against a hypothesis.
@@ -86,6 +100,7 @@ module Legion
 
               Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
               prior = select_entries(state, turn, conversation, limit, mode: :prior, policy: policy)
+              log.debug { "[memory] operation=partner_recent returned=#{prior.size}" }
               copy(prior.map { |row| describe_entry(row, policy: policy).slice(:id, :kind, :scope, :topic, :value, :source) })
             end
           end

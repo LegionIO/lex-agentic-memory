@@ -2,12 +2,16 @@
 
 ## [0.2.6] - 2026-12-22
 ### Added
+- Bound scheduled decay and tier changes to one configured page per wake. Resume local sweeps after restart with independent SQLite cursors and share the decay allowance with the active host partition.
+- Report runner decisions, retention pressure, scope, elapsed time and page progress through the native logger. Keep the explicit full-pass calls available.
+- Let foreground SQLite writes proceed while scheduled quota cleanup ranks candidates. Defer stale rankings and retry on the next wake.
 - Read bounded contact intervals from retained local interaction traces through `Trace::Client#contact_pattern`. The read requires an exact agent, person, context and relationship generation. It validates event identifiers, ignores replays and returns no message text.
 - Configure `extensions.agentic.memory.trace_query.contact_sample_limit` from 1 to 400, with a default of 32. A fresh read reflects committed erasures without a second stored history.
 - Accept scoped occurrence receipts for partner interactions and corrections. Retries reuse the retained trace and preserve the original contact time. Conflicting content cannot overwrite an earlier occurrence.
 - Let a private work scan include due initiatives, skip busy owners and rotate from the last owner in a single bounded selection.
 
 ### Fixed
+- Publish local trace views atomically during decay, tier changes, quota enforcement and flush. Preserve overlapping edits, deletes and coactivations across commits and rollbacks. Reject stale reinforcement after erasure. Use explicit writes for edits to local reads in place of the former store mutex.
 - Enforce local trace byte quotas using the stored content size. Count and byte eviction share one batch and preserve scoped ownership, firmware, unresolved evidence and pending edits.
 - Checkpoint enabled public snapshots after writers drain on cooperating hosts. Retry interrupted saves before storage teardown and publish complete files atomically.
 - Bind public recovery once per authorized boot, including late discovery. Reject unreadable snapshots before enabling saves. Event-only integrations now opt in with an explicit trusted bus.

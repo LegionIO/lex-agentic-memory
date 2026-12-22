@@ -252,11 +252,23 @@ The local, cache and SQL backends accept `write_trace(trace:)`, `trace(trace_id:
 Use `client.store` to access the injected or current default backend. Older applications can continue using the existing positional store methods.
 Use the trace client above for authenticated partner operations.
 
+The local store publishes immutable snapshots with `concurrent-ruby`. Point
+reads return detached records. To change one, read the current record,
+apply the edit with `merge`, then pass it to `write_trace(trace:)`. This keeps
+the in-process version needed to reject stale edits. Read again before the
+next edit. Collection results are read-only. The old local `synchronize`
+method is removed.
+
 A store bound to SQLite stages changes until `flush` succeeds. If its connection
 disappears or changes, `flush` raises `WriteConflict` and retains pending work.
 Retry on the original connection or reconcile against a fresh store before
 marking the work complete. A memory-only store without local storage returns
 `false` from `flush`. The shared SQL store writes through and its flush is a no-op.
+
+SQLite acknowledges only the edits, deletions and link increments submitted
+by the committed transaction. If the caller owns a larger transaction, its
+commit or rollback determines the outcome. Edits made during a flush remain
+available for the next flush. `pending_changes?` reports outstanding work.
 
 After a host reconnect, the default client opens a clean view on the active
 SQLite connection and invalidates the previous decay measurement. It loads
@@ -479,10 +491,27 @@ never increases strength.
 
 ### Background maintenance
 
-The Decay and TierMigration actors own their passes. Both release the store
-lock between batches of at most `extensions.agentic.memory.trace.local_batch_size`
-traces (400 by default). A shutdown request stops further batches. The next
-pass calculates age from the last reinforcement, including elapsed downtime.
+Decay and TierMigration examine **one page per scheduled wake**. Both use
+`extensions.agentic.memory.trace.local_batch_size` (400 by default). Their
+intervals are `tick_interval` (60 seconds) and `tier_migration_interval`
+(300 seconds). A backlog of 124,117 rows takes 311 decay wakes on one local
+partition at the defaults. Later arrivals enter the next sweep. Explicit
+`decay_cycle` and `migrate_tier` calls retain their full-pass behavior.
+
+SQLite stores a separate cursor for each partition and operation in
+`memory_maintenance_cursors`. A restart resumes after the last examined ID
+up to the original high-water mark. Rows excluded by ownership, firmware,
+or unresolved status count against the allowance without contributing
+content. Skipped rows cannot trap the cursor at the start of a partition.
+A failed checkpoint rolls back its write transaction. Cold timers read
+the page without hydrating the default store or its association graph.
+
+Other stores retain their cursor for the lifetime of the store instance.
+A cache-backed client initializes its index on first use. The timer defers
+while that index is unavailable. See `operation=decay` and `operation=tier`
+in the Memory logs for elapsed time, examined rows and pending work.
+`examined` is a page count. `more` refers to the current sweep.
+`remaining` counts selected traces retained after decay.
 
 For local SQLite traces each batch holds its own short write transaction.
 It rechecks ownership, timestamps and reinforcement before applying changed
@@ -490,19 +519,18 @@ strengths, decay times, tiers or prunes. Deleted or concurrently edited rows
 are skipped. Ordinary saves keep their original transaction boundaries and
 retain any unrelated pending edits.
 
-`Trace.last_maintenance_summary(agent_id:)` returns the last completed decay
-counts and UTC completion time for the matching default store. It returns
+`Trace.last_maintenance_summary(agent_id:)` returns the last acknowledged decay
+page counts and UTC completion time for the matching default store. It returns
 `nil` when the requested agent differs or no measurement is available.
 The receipt is immutable. Private views, explicitly supplied stores,
 interrupted passes and failed writes cannot publish a default measurement.
 
 On a cooperating host, `Trace.bind_maintenance!(boot:)` binds the active
 agent's public SQLite partition independently of snapshot settings. If
-Memory's `agent_id` is `default`, the existing decay timer also updates at
-most one local batch there. It starts with the oldest decay timestamps so
-later runs can reach the rest. This extra pass skips private, unresolved
-and firmware records and never prunes rows. It leaves the original store,
-quota limits and tier migration targets in place.
+Memory's `agent_id` is `default`, both partitions share the same allowance.
+The less recently serviced partition goes first. The other uses any
+remaining slots. The additional host partition never prunes rows or
+changes the configured store, quota limits or tier migration targets.
 
 Use `Trace.last_maintenance_summary(agent_id:, generation:)` with the
 host's process-local generation to read the completed batch counts. An

@@ -45,7 +45,8 @@ module Legion
           # Re-read inside the writer transaction. The caller verifies the
           # current project, epoch, lease and step before returning a result.
           def finish_work(owner:, generation:, **)
-            write_transaction(savepoint: true) do
+            started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
+            finished = write_transaction(savepoint: true) do
               row = work_rows.where(owner_key: owner).first
               next unless row
 
@@ -56,6 +57,11 @@ module Legion
               persist_state!(state: state, row: row, owner: row[:owner_key]) if result
               result
             end
+            log.debug do
+              elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - started) * 1000).round(3)
+              "[memory] operation=finish_work accepted=#{!finished.nil?} elapsed_ms=#{elapsed}"
+            end
+            finished
           end
 
           private
@@ -67,8 +73,12 @@ module Legion
           def prepare_one(eligible:, queue:, after_owner: nil)
             policy = Legion::Extensions::Agentic::Memory.settings[:work_repository]
             Legion::Extensions::Agentic::Memory::Validation.work_repository!(work_repository: policy)
-            return unless eligible.any?
+            unless eligible.any?
+              log.debug { "[memory] operation=prepare_work queue=#{queue} status=empty" }
+              return
+            end
 
+            started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
             ordered = if after_owner
                         eligible.order(Sequel.case({ (Sequel[:owner_key] > after_owner) => 0 }, 1), :owner_key)
                       elsif queue == :due
@@ -76,9 +86,9 @@ module Legion
                       else
                         eligible.order(queue, :updated_at, :revision, :owner_key)
                       end
-            policy[:max_pending_scan].times do
+            policy[:max_pending_scan].times do |attempt|
               row = nil
-              return write_transaction(savepoint: true) do
+              selected = write_transaction(savepoint: true) do
                 row = ordered.first
                 next unless row
 
@@ -89,6 +99,11 @@ module Legion
                 persist_state!(state: state, row: row, owner: row[:owner_key], skip_unchanged: result.nil?)
                 result
               end
+              log.debug do
+                elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - started) * 1000).round(3)
+                "[memory] operation=prepare_work queue=#{queue} attempts=#{attempt + 1} selected=#{!selected.nil?} elapsed_ms=#{elapsed}"
+              end
+              return selected
             rescue Legion::Extensions::Agentic::Memory::WorkRepository::InvalidSnapshot => e
               raise unless row
 
@@ -100,6 +115,7 @@ module Legion
               handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                level: :warn, operation: 'gaia.mind.quarantine')
             end
+            log.warn("[memory] operation=prepare_work queue=#{queue} status=deferred reason=scan_limit limit=#{policy[:max_pending_scan]}")
             nil
           end
 

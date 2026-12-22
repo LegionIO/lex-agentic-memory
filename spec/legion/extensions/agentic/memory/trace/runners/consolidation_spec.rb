@@ -206,6 +206,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
       id = client.store_trace(type: :sensory, content_payload: {})[:trace_id]
       trace = client.trace(trace_id: id)[:trace]
       trace[:last_reinforced] = (now - 3600).iso8601
+      client.store.write_trace(trace: trace)
       client.decay_cycle
 
       expected = 0.4 * (61**-0.1)
@@ -219,6 +220,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
       trace = client.get_trace(trace_id: stored[:trace_id])
       trace[:trace][:strength] = 0.005
       trace[:trace][:peak_strength] = 0.005
+      client.store.write_trace(trace: trace[:trace])
 
       result = client.decay_cycle(tick_count: 100_000)
       expect(result[:pruned]).to eq(1)
@@ -231,6 +233,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
       stored = client.store_trace(type: :semantic, content_payload: {})
       trace = client.get_trace(trace_id: stored[:trace_id])
       trace[:trace][:last_reinforced] = Time.now.utc - (50 * 86_400)
+      client.store.write_trace(trace: trace[:trace])
 
       result = client.migrate_tier
       expect(result[:migrated]).to be >= 1
