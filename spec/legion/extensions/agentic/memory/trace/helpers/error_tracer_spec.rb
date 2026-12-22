@@ -102,13 +102,33 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     expect(described_class.recent[:faults]).to be_empty
   end
 
+  { recent: :memory_error_trace_read, recover: :memory_error_trace_recover }.each do |method, operation|
+    it "reports the specific #{method} operation without publishing private data or recursively counting the error" do
+      backend = described_class.instance_variable_get(:@store)
+      allow(backend).to receive(method).and_raise(Sequel::DatabaseError, marker)
+      expect(described_class).to receive(:handle_exception) do |error, **options|
+        expect(options).to include(level: :warn, operation: operation, error_class: 'Sequel::DatabaseError')
+        expect(error.backtrace).not_to be_empty
+        expect(error.backtrace).to all(match(%r{\Alegion/.*\.rb:\d+\z}))
+        expect(error.cause).to be_nil
+        expect([error.message, error.backtrace, options].inspect).not_to include(marker)
+        report(level: :fatal)
+      end
+      result = described_class.public_send(method, fault_id: 'a' * 64, count: 1)
+      expect(result).to include(success: false, durable: false, reason: :persistence_failed)
+      expect(described_class.status).to include(pending: 0)
+    end
+  end
+
   it 'retains failed shutdown batches and suppresses recursive logging while retrying' do
     report
     backend = described_class.instance_variable_get(:@store)
     allow(backend).to receive(:persist).and_raise(Sequel::DatabaseError, marker)
     expect(described_class).to receive(:handle_exception) do |error, **options|
       expect(error.message).not_to include(marker)
-      expect(options[:level]).to eq(:warn)
+      expect(options).to include(level: :warn, operation: :memory_error_trace_write, error_class: 'Sequel::DatabaseError')
+      expect(error.backtrace).not_to be_empty
+      report(level: :fatal)
     end
     expect(described_class.shutdown).to include(success: false, reason: :persistence_failed)
     expect(described_class.status).to include(active: true, pending: 1)

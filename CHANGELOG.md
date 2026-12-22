@@ -13,6 +13,7 @@
 - Restrict immutable decay measurements to completed work on the configured public partition. Private, explicit and failed passes leave that measurement unchanged.
 - Reopen a clean default SQLite store after reconnect. Preserve pending and explicitly supplied views on their original connection and invalidate stale maintenance results.
 - Replace raw error episodes and the separate logging worker with bounded local operational counters. Exclude historical logger records from recall and snapshots without migrating or deleting them.
+- Report failed diagnostic reads, recovery acknowledgments and writes separately with the original error class and sanitized stack locations. Suppress recursive error capture.
 - Preserve the stored revision and timestamp on unchanged deferred preparations. Continue committing changed retry schedules and actual claims.
 
 ## [0.2.5] - 2026-12-22

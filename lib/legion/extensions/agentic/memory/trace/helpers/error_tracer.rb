@@ -51,7 +51,11 @@ module Legion
                     { success: true, faults: @store.recent(limit: config[:error_tracer][:cleanup_threshold]) }
                   end
                 rescue IOError, SystemCallError, Sequel::Error, Legion::JSON::ParseError => e
-                  storage_failure(e)
+                  without_recursion do
+                    handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                     level: :warn, operation: :memory_error_trace_read, error_class: e.class.name)
+                  end
+                  { success: false, durable: false, reason: :persistence_failed }
                 end
 
                 def recover(fault_id:, count:, **)
@@ -62,7 +66,11 @@ module Legion
                     { success: @store.recover(fault_id: fault_id, count: count) }
                   end
                 rescue IOError, SystemCallError, Sequel::Error, Legion::JSON::ParseError => e
-                  storage_failure(e)
+                  without_recursion do
+                    handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                     level: :warn, operation: :memory_error_trace_recover, error_class: e.class.name)
+                  end
+                  { success: false, durable: false, reason: :persistence_failed }
                 end
 
                 def flush(force: true, **)
@@ -185,7 +193,11 @@ module Legion
                       dropped: result[:dropped], durable: result[:dropped].zero? }
                   end
                 rescue IOError, SystemCallError, Sequel::Error, Legion::JSON::ParseError => e
-                  storage_failure(e)
+                  without_recursion do
+                    handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                     level: :warn, operation: :memory_error_trace_write, error_class: e.class.name)
+                  end
+                  { success: false, durable: false, reason: :persistence_failed }
                 end
 
                 # A hook may add an occurrence during the write. Acknowledge
@@ -211,12 +223,6 @@ module Legion
                   ensure
                     Thread.current[:error_tracer_active] = false
                   end
-                end
-
-                def storage_failure(error)
-                  handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: error),
-                                   level: :warn, operation: :memory_error_trace_write)
-                  { success: false, durable: false, reason: :persistence_failed }
                 end
               end
             end
