@@ -146,6 +146,54 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay'
     expect(described_class.last_maintenance_summary(**replacement)).to be_nil
   end
 
+  context 'when a client opens its store before local storage connects' do
+    before do
+      allow(described_class).to receive_messages(shared_sql_adapter?: false, cache_connected?: false)
+      allow(Legion::Data::Local).to receive(:connected?).and_return(false)
+    end
+
+    it 'keeps the early default in memory and measures only the separately bound SQLite page' do
+      original = client.store
+      legacy = Array.new(3) { seed(agent_id: nil) }
+      expect(original.bound_to?(database: nil)).to be(true)
+      allow(Legion::Data::Local).to receive(:connected?).and_return(true)
+      id = seed
+      expect(described_class.bind_maintenance!(boot: boot)).to be(true)
+      expect(runner.decay_cycle(scheduled: true)).to include(total: 3, remaining: 3)
+      expect(described_class.last_maintenance_summary(**boot)).to include(total: 1, decayed: 1, pruned: 0)
+      expect(client.store).to equal(original)
+      expect(original.all_traces.map { |row| row[:trace_id] }).to match_array(legacy)
+      expect(rows.select_map(:trace_id)).to eq([id])
+
+      replacement = boot.merge(generation: Object.new.freeze)
+      described_class.bind_maintenance!(boot: replacement)
+      expect(described_class.last_maintenance_summary(**boot)).to be_nil
+      expect(described_class.last_maintenance_summary(**replacement)).to be_nil
+      runner.decay_cycle(scheduled: true)
+      expect(described_class.last_maintenance_summary(**replacement)).to include(total: 1)
+      expect(described_class.last_maintenance_summary(**boot)).to be_nil
+      allow(Legion::Data::Local).to receive(:connected?).and_return(false)
+      expect(described_class.last_maintenance_summary(**replacement)).to be_nil
+    end
+
+    it 'never credits a memory-only store to a SQLite partition with the same agent ID' do
+      config[:agent_id] = boot[:agent_id]
+      original = client.store
+      legacy = seed(agent_id: nil)
+      allow(Legion::Data::Local).to receive(:connected?).and_return(true)
+      id = seed
+      before = rows.where(trace_id: id).first
+      described_class.bind_maintenance!(boot: boot)
+      result = runner.decay_cycle(scheduled: true)
+      expect(described_class.last_maintenance_summary(agent_id: boot[:agent_id])).to eq(result)
+      expect(described_class.last_maintenance_summary(**boot)).to be_nil
+      expect(client.store).to equal(original)
+      expect(original.bound_to?(database: nil)).to be(true)
+      expect(original.trace(trace_id: legacy)).to include(trace_id: legacy)
+      expect(rows.all).to eq([before])
+    end
+  end
+
   context 'after SQLite reconnects' do
     around do |example|
       Dir.mktmpdir('memory-hosted-') do |directory|

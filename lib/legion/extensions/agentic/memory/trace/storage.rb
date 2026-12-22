@@ -175,7 +175,11 @@ module Legion
               return false if Legion::Settings[:client][:shutting_down] || !@maintenance_boot.equal?(boot)
               return false unless @store_config == boot[:config] && local_data_connected? && local_data_connection.equal?(boot[:database])
               return false unless @shared_store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
-              return false unless @shared_store.bound_to?(database: boot[:database])
+              return false unless current_binding?(store: @shared_store)
+
+              # A separate default store can predate SQLite. Reusing the same
+              # agent's pass requires that store to own the authorized handle.
+              return false if boot[:agent_id] == @store_config[:agent_id].to_s && !@shared_store.bound_to?(database: boot[:database])
 
               Legion::Extensions::Agentic::Memory.settings.slice(:agent_id, :tenant_id, :trace_store) == boot[:config]
             end

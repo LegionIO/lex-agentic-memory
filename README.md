@@ -511,6 +511,11 @@ explicit agent reuses the normal pass. A different explicit agent or a
 shared backend disables hosted measurements. The host releases the binding
 before draining writers. Reconnecting SQLite requires a fresh binding.
 
+If a client opened the default store before SQLite connected, its rows
+stay in memory. A host can still measure a separate public SQLite
+partition. A memory-only pass never counts as a SQLite measurement, even
+when the agent IDs match.
+
 ## Trace quotas
 
 Configure `extensions.agentic.memory.quota` with positive integer
