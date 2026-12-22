@@ -20,9 +20,111 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
     ids
   end
 
-  def with_quota(policy: :lru, limit: 2, size: 2, &)
-    config = { quota: { max_traces: limit, eviction: policy }, trace: { local_batch_size: size } }
+  def seed_payloads(payloads:, backend: store, **)
+    tags = backend.identity ? ["owner:#{backend.identity}"] : []
+    ids = payloads.each_with_index.map do |payload, index|
+      row = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(
+        type: :semantic, content_payload: payload, domain_tags: tags, partition_id: backend.partition_id, confidence: index.fdiv(payloads.size)
+      )
+      backend.write_trace(trace: row.merge(last_reinforced: Time.utc(2026, 1, 1) + index))
+    end
+    expect(backend.flush).to be(true)
+    ids
+  end
+
+  def with_quota(policy: :lru, limit: 2, size: 2, bytes: nil, &)
+    config = { quota: { max_traces: limit, max_bytes: bytes, eviction: policy }.compact, trace: { local_batch_size: size } }
     Legion::Settings.with_overlay({ extensions: { agentic: { memory: config } } }, &)
+  end
+
+  it 'measures exact stored content bytes and skips empty traces for byte-only overage' do
+    document = { note: '日' }
+    cap = Legion::JSON.dump(document).bytesize + 2
+    blank, large, small, structured = seed_payloads(payloads: ['', '日本', "é\0", document])
+    expect(store_class.new.total_bytes).to eq(cap + 6)
+    with_quota(limit: 10, bytes: cap, size: 1) do
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 1, within_limits: true)
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 0, within_limits: true)
+    end
+    reader = store_class.new
+    expect(reader.total_bytes).to eq(cap)
+    expect(reader.trace(trace_id: large)).to be_nil
+    expect(reader.all_traces.map { |row| row[:trace_id] }).to contain_exactly(blank, small, structured)
+  end
+
+  it 'accounts for the bytes reclaimed by the count limit before ranking additional candidates' do
+    ids = seed_payloads(payloads: %w[é β old last])
+    with_quota(limit: 3, bytes: 7, size: 2, policy: :lowest_confidence) do
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 2, within_limits: true)
+    end
+    expect(store_class.new.all_traces.map { |row| row[:trace_id] }).to match_array(ids.last(2))
+    with_quota(limit: 1, bytes: 4) { expect(runner.enforce_quota).to include(success: true, evicted: 1, within_limits: true) }
+    expect(store_class.new.total_bytes).to eq(4)
+  end
+
+  it 'bounds byte-only eviction per scheduled tick and resumes from current storage after restart' do
+    ids = seed_payloads(payloads: %w[a b c d e f])
+    with_quota(limit: 10, bytes: 1) do
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 2, within_limits: false)
+      fresh = store_class.new
+      expect(fresh.total_bytes).to eq(4)
+      expect(described_class.enforce_quota(store: fresh)).to include(success: true, evicted: 3, within_limits: true)
+    end
+    expect(store_class.new.all_traces.map { |row| row[:trace_id] }).to eq([ids.last])
+  end
+
+  it 'does not use a stale writer view or reclaim pending changes prematurely' do
+    large, small = seed_payloads(payloads: %w[oversize x])
+    other = store_class.new
+    other.write_trace(trace: other.trace(trace_id: large).merge(content_payload: 'a'))
+    other.flush
+    with_quota(bytes: 2) do
+      expect(runner.enforce_quota(scheduled: true)).to include(evicted: 0, within_limits: true)
+      other.write_trace(trace: other.trace(trace_id: small).merge(content_payload: 'pending'))
+      expect(described_class.enforce_quota(store: other)).to include(reason: :quota_blocked, evicted: 0)
+      other.flush
+      other.write_trace(trace: other.trace(trace_id: small).merge(content_payload: 'b'))
+      expect(described_class.enforce_quota(store: other)).to include(reason: :quota_blocked, evicted: 0)
+      other.delete_trace(trace_id: small)
+      expect(described_class.enforce_quota(store: other)).to include(reason: :quota_blocked, evicted: 0)
+      expect(store_class.new.count).to eq(2)
+      other.flush
+      expect(runner.enforce_quota(scheduled: true)).to include(evicted: 0, within_limits: true)
+    end
+    expect(store_class.new.trace(trace_id: large)).to include(content_payload: 'a')
+  end
+
+  it 'checks protected status and byte usage only within the selected private scope' do
+    mine = store_class.new(partition_id: 'local', identity: 'a')
+    peer = store_class.new(partition_id: 'local', identity: 'a:b')
+    other = store_class.new(partition_id: 'other', identity: 'a')
+    shared = store_class.new(partition_id: 'local')
+    [peer, other, shared].each { |backend| seed_payloads(payloads: ['untouched'], backend: backend) }
+    first, second, last = seed_payloads(payloads: %w[firmware unresolved old], backend: mine)
+    writer = store_class.new(partition_id: 'local', identity: 'a')
+    writer.write_trace(trace: writer.trace(trace_id: first).merge(trace_type: :firmware))
+    writer.write_trace(trace: writer.trace(trace_id: second).merge(unresolved: true))
+    writer.flush
+    with_quota(limit: 10, bytes: 1) do
+      options = { store: mine, agent_id: 'local', identity: 'a', scheduled: true }
+      expect(runner.enforce_quota(**options)).to include(success: false, reason: :quota_blocked, evicted: 1)
+      expect(runner.enforce_quota(**options)).to include(success: false, reason: :quota_blocked, evicted: 0)
+    end
+    expect(store_class.new(partition_id: 'local', identity: 'a').trace(trace_id: last)).to be_nil
+    expect(store_class.new(partition_id: 'local', identity: 'a').total_bytes).to eq('firmwareunresolved'.bytesize)
+    [peer, other, shared].each do |backend|
+      expect(store_class.new(partition_id: backend.partition_id, identity: backend.identity).total_bytes).to eq('untouched'.bytesize)
+    end
+  end
+
+  it 'stages exact bytes for explicit Quota callers without using an eviction estimate' do
+    ids = seed_payloads(payloads: ['oversized' * 100, 'b', 'c'])
+    quota = Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_bytes: 2)
+    expect(quota.enforce!(store)).to eq(1)
+    expect(quota.within_limits?(store)).to be(true)
+    expect(store_class.new.count).to eq(3)
+    expect(store.flush).to be(true)
+    expect(store_class.new.all_traces.map { |row| row[:trace_id] }).to match_array(ids.last(2))
   end
 
   it 'reduces 10,004 traces to the default limit without losing unresolved evidence' do

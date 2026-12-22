@@ -156,6 +156,10 @@ module Legion
                 @mutex.synchronize { quota_traces.size }
               end
 
+              def total_bytes(**)
+                @mutex.synchronize { quota_traces.sum { |trace| content_bytes(trace) } }
+              end
+
               def synchronize(**, &) = @mutex.synchronize(&)
 
               def firmware_traces(**)
@@ -244,13 +248,16 @@ module Legion
                   victims = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(
                     traces: quota_traces, count: count, eviction: eviction, trace_type: trace_type
                   )
-                  ids = victims.map { |trace| trace[:trace_id] }
-                  persisted = ids.select { |id| @persisted_trace_rows.key?(id) }
-                  @deleted_trace_ids.merge(persisted)
-                  @quota_delete_ids.merge(persisted)
-                  remove_traces!(ids: ids.to_set) unless ids.empty?
-                  ids
+                  stage_evictions(ids: victims.map { |trace| trace[:trace_id] })
                 end
+              end
+
+              def stage_evictions(ids:)
+                persisted = ids.select { |id| @persisted_trace_rows.key?(id) }
+                @deleted_trace_ids.merge(persisted)
+                @quota_delete_ids.merge(persisted)
+                remove_traces!(ids: ids.to_set) unless ids.empty?
+                ids
               end
 
               def remove_traces!(ids:)
@@ -272,15 +279,24 @@ module Legion
                 value.is_a?(Time) ? value.getutc.iso8601(6) : value
               end
 
-              def serialize_trace_for_db(trace)
+              def content_bytes(trace)
+                id = trace[:trace_id]
+                stored = @persisted_trace_rows[id] unless @dirty_trace_ids.include?(id)
+                stored ? stored.fetch(:content).bytesize : serialized_content(trace).bytesize
+              end
+
+              def serialized_content(trace)
                 payload = trace.fetch(:content_payload) { trace[:content] }
                 content = payload.is_a?(Hash) || payload.is_a?(Array) ? Legion::JSON.dump(payload) : payload.to_s
-                content = content.dup.force_encoding('UTF-8').scrub.delete("\0")
+                content.dup.force_encoding('UTF-8').scrub.delete("\0")
+              end
+
+              def serialize_trace_for_db(trace)
                 valence = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.normalize_emotional_valence(trace[:emotional_valence])
                 {
                   trace_id:                trace[:trace_id],
                   trace_type:              trace[:trace_type].to_s,
-                  content:                 content,
+                  content:                 serialized_content(trace),
                   strength:                trace[:strength],
                   peak_strength:           trace[:peak_strength],
                   base_decay_rate:         trace[:base_decay_rate],

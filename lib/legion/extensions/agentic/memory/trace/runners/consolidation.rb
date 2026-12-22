@@ -36,8 +36,9 @@ module Legion
               end
 
               def decay_cycle(store: nil, tick_count: nil, maintenance: true, **)
+                publish = store.nil? && @default_store.nil?
                 unless maintenance
-                  deferred = deferred_decay_summary(store || cached_default_store)
+                  deferred = deferred_decay_summary(store || cached_default_store, shared: publish)
                   return { **deferred }
                 end
 
@@ -46,7 +47,7 @@ module Legion
                 Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
                 decayed = 0
                 pruned = 0
-                total = store.count
+                total = maintenance_count(store)
                 now = Time.now.utc
 
                 store.all_traces.each_slice(policy[:local_batch_size]) do |batch|
@@ -55,20 +56,23 @@ module Legion
                   end
 
                   counts = decay_batch(store: store, batch: batch, now: now, tick_count: tick_count, policy: policy)
+                  publish &&= batch.all? { |row| row[:partition_id].to_s == store.partition_id }
                   decayed += counts[:updated]
                   pruned += counts[:removed]
                   Thread.pass
                 end
 
-                remaining = store.count
+                remaining = maintenance_count(store)
                 summary = {
                   decayed:       decayed,
                   pruned:        pruned,
                   total:         total,
                   remaining:     remaining,
-                  maintained_at: now
+                  maintained_at: Time.now.utc
                 }
-                Legion::Extensions::Agentic::Memory::Trace.record_maintenance_summary(summary: summary.dup)
+                if publish && !Legion::Settings[:client][:shutting_down]
+                  Legion::Extensions::Agentic::Memory::Trace.record_maintenance_summary(summary: summary, store: store)
+                end
 
                 log.debug("[memory] decay cycle: decayed=#{decayed} pruned=#{pruned}")
                 summary
@@ -168,6 +172,10 @@ module Legion
 
               private
 
+              def maintenance_count(store)
+                store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStore) ? store.quota_count : store.count
+              end
+
               def decay_batch(store:, batch:, now:, tick_count:, policy:, **)
                 maintain_batch(store: store, batch: batch) do |trace|
                   next if trace[:base_decay_rate].zero?
@@ -191,10 +199,14 @@ module Legion
                     expired << trace
                     next false
                   end
-                  store.write_trace(trace: trace.merge(delta)) == trace[:trace_id]
+                  raise IOError, 'maintenance write not acknowledged' unless store.write_trace(trace: trace.merge(delta)) == trace[:trace_id]
+
+                  true
                 end
                 removed = expired.empty? ? 0 : delete_visible_traces(store: store, traces: expired)
-                store.flush if updates.positive? || removed.positive?
+                raise IOError, 'maintenance deletion not acknowledged' unless removed == expired.size
+                raise IOError, 'maintenance flush failed' if (updates.positive? || removed.positive?) && store.flush == false
+
                 { updated: updates, removed: removed }
               rescue Sequel::Error, IOError, Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
                 raise Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e), cause: nil
@@ -226,8 +238,9 @@ module Legion
                 end
               end
 
-              def deferred_decay_summary(store)
-                summary = Legion::Extensions::Agentic::Memory::Trace.last_maintenance_summary || {}
+              def deferred_decay_summary(store, shared:)
+                summary = shared && Legion::Extensions::Agentic::Memory::Trace.last_maintenance_summary
+                summary ||= {}
                 current_count = store ? store.count : 0
 
                 {

@@ -36,9 +36,36 @@ module Legion
               rows.exclude(trace_type: 'firmware').where(Sequel.|({ unresolved: false }, { unresolved: nil }))
             end
 
+            # Charge the exact bytes reclaimed by count eviction before
+            # requesting any more candidates. A zero-byte row cannot help the
+            # second pass. Both passes share the caller's single batch limit.
+            def eviction_ids(count:, bytes:, limit:, **)
+              removed = []
+              excess = bytes - max_bytes
+              required = [count - max_traces, limit].min
+              if required.positive?
+                yield(limit: required, positive_only: false, skip: []).each do |id, size|
+                  removed << id
+                  excess -= size
+                end
+              end
+              return removed unless excess.positive? && removed.size < limit
+
+              yield(limit: limit - removed.size, positive_only: true, skip: removed).each do |id, size|
+                removed << id
+                excess -= size
+                break unless excess.positive?
+              end
+              removed
+            end
+
             # Keep positional stores for existing direct callers. Runners pass
             # a keyword store and bound the scheduled count and byte work together.
             def enforce!(legacy_store = nil, store: legacy_store, limit: nil, **)
+              # The local adapter can rank individual stored sizes without
+              # estimating the number of rows from a configured density.
+              return store.stage_quota!(quota: self, limit: limit) if store.respond_to?(:stage_quota!)
+
               count = [trace_count(store) - max_traces, 0].max
               removed = evict!(store, limit ? [count, limit].min : count)
               return removed if limit && removed >= limit

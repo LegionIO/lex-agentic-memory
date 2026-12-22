@@ -42,6 +42,11 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
     { started: true, mode: :agent, persistence_ready: true, learning_ready: true, agent_id: 'running', mind: Object.new }
   end
 
+  it 'returns before the hook lock when a shutdown retries an outstanding checkpoint' do
+    expect(described_class).not_to receive(:dispatch_hook)
+    emit('service.shutting_down', checkpoint_deferred: true)
+  end
+
   it 'does not treat the optional settings namespace alone as a running agent' do
     stub_const('Legion::Gaia', Module.new)
     allow(Legion::Gaia).to receive(:settings).and_return(enabled: true, learning: { enabled: true })
@@ -146,7 +151,46 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
     it 'does not save stale state after an unannounced runtime switch' do
       described_class.register_hooks(events: events)
       runtime_status[:agent_id] = 'new'
+      expect(described_class.prepare_checkpoint).to be(false)
       emit('service.shutting_down')
+      expect(described_class).not_to have_received(:save_snapshot)
+    end
+
+    it 'reconciles a late ready signal once and honors a pause before the drain' do
+      runtime_status[:learning_ready] = false
+      described_class.register_hooks(events: events)
+      runtime_status[:learning_ready] = true
+      2.times { emit('service.ready') }
+      expect(described_class).to have_received(:restore_snapshot).once.with(agent_id: 'running', runtime: true)
+      runtime_status[:learning_ready] = false
+      expect(described_class.prepare_checkpoint).to be(false)
+      expect(described_class.checkpoint_after_drain).to include(success: true)
+      expect(described_class).not_to have_received(:save_snapshot)
+    end
+
+    it 'retries only the prepared boot after the runtime shuts down' do
+      described_class.register_hooks(events: events)
+      expect(described_class.prepare_checkpoint).to be(true)
+      emit('service.shutting_down', checkpoint_deferred: true)
+      runtime_status.clear
+      expect(Legion::Gaia).not_to receive(:status)
+      expect(Legion::Gaia).not_to receive(:agent_id)
+      expect(Legion::Gaia).not_to receive(:mind)
+      expect(described_class).to receive(:save_snapshot).with(agent_id: 'running', runtime: true)
+                                                        .twice.and_return({ success: false, reason: :storage_error }, { success: true })
+      expect(described_class.checkpoint_after_drain).to include(success: false, reason: :storage_error)
+      expect(described_class.prepare_checkpoint).to be(true)
+      expect(emit('gaia.started', agent_id: 'other')).to include(reason: :checkpoint_pending)
+      2.times { expect(described_class.checkpoint_after_drain).to include(success: true) }
+    end
+
+    it 'releases a pending checkpoint without saving if the operator disables it' do
+      described_class.register_hooks(events: events)
+      expect(described_class.prepare_checkpoint).to be(true)
+      config[:enabled] = false
+      expect(described_class.checkpoint_after_drain).to include(success: true)
+      config[:enabled] = true
+      expect(described_class.prepare_checkpoint).to be(false)
       expect(described_class).not_to have_received(:save_snapshot)
     end
   end
@@ -227,6 +271,28 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
 
     let(:client) { Legion::Extensions::Agentic::Memory::Trace::Client.new }
     let(:unsafe_id) { '../untrusted/../../name' }
+
+    %i[shutdown reload].each do |path|
+      it "checkpoints the final public writes once on #{path}" do
+        config[:enabled] = false
+        load File.expand_path('../../../../../lib/legion/extensions/agentic/memory.rb', __dir__)
+        config[:enabled] = true
+        emit('gaia.started', agent_id: 'active')
+        client.store_trace(agent_id: 'active', type: :semantic, content_payload: 'first')
+        expect(described_class.prepare_checkpoint).to be(true)
+        emit('service.shutting_down', checkpoint_deferred: true) if path == :shutdown
+        expect(Dir.children(config[:directory])).to be_empty
+        client.store_trace(agent_id: 'active', type: :semantic, content_payload: 'late')
+        client.store_trace(agent_id: 'active', identity: 'person', type: :semantic, content_payload: 'private', domain_tags: ['owner:person'])
+        client.store_trace(agent_id: 'other', type: :semantic, content_payload: 'foreign')
+        2.times { expect(described_class.checkpoint_after_drain).to eq(success: true) }
+        files = Dir.glob(File.join(config[:directory], '*', '*.snapshot'))
+        expect(files.size).to eq(1)
+        expect(File.stat(files.first).mode & 0o777).to eq(0o600)
+        state = MessagePack.unpack(File.binread(files.first)[0..-65], symbolize_keys: true)
+        expect(state[:memory_traces].map { |row| row[:content_payload] }).to contain_exactly('first', 'late')
+      end
+    end
 
     it 'uses a digest directory and restores only the same agent’s public records into an empty partition' do
       client.store_trace(agent_id: unsafe_id, type: :semantic, content_payload: { value: 'public' })

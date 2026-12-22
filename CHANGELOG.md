@@ -4,6 +4,13 @@
 ### Added
 - Read bounded contact intervals from retained local interaction traces through `Trace::Client#contact_pattern`. The read requires an exact agent, person, context and relationship generation. It validates event identifiers, ignores replays and returns no message text.
 - Configure `extensions.agentic.memory.trace_query.contact_sample_limit` from 1 to 400, with a default of 32. A fresh read reflects committed erasures without a second stored history.
+- Accept scoped occurrence receipts for partner interactions and corrections. Retries reuse the retained trace and preserve the original contact time. Conflicting content cannot overwrite an earlier occurrence.
+- Let a private work scan include due initiatives, skip busy owners and rotate from the last owner in a single bounded selection.
+
+### Fixed
+- Enforce local trace byte quotas using the stored content size. Count and byte eviction share one batch and preserve scoped ownership, firmware, unresolved evidence and pending edits.
+- Checkpoint enabled public snapshots after writers drain on cooperating hosts. Retry interrupted saves before storage teardown and publish complete files atomically.
+- Restrict immutable decay measurements to completed work on the configured public partition. Private, explicit and failed passes leave that measurement unchanged.
 
 ## [0.2.5] - 2026-12-22
 ### Fixed

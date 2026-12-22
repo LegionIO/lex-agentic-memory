@@ -55,11 +55,10 @@ end
 if defined?(Legion::Events)
   config = Legion::Extensions::Agentic::Memory.settings
   Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
-  if config[:snapshot][:enabled]
-    require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
+  require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
 
-    Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.register_hooks(events: Legion::Events)
-  end
+  # Ruby loads the extension once. A later service reload can enable snapshots.
+  Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.register_hooks(events: Legion::Events)
 
   if config[:pre_compact][:enabled]
     %w[chat.pre_compact context.pre_compact conversation.pre_compact].each do |event_name|

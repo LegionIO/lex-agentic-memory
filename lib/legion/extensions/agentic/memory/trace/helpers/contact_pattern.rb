@@ -4,6 +4,7 @@ require 'digest/sha2'
 require 'legion/json'
 require 'legion/logging/helper'
 require 'legion/extensions/agentic/memory/trace/storage'
+require 'legion/extensions/agentic/memory/trace/helpers/trace_receipt'
 
 module Legion
   module Extensions
@@ -20,7 +21,8 @@ module Legion
                 return { success: false, reason: :invalid_scope } unless agent_id.is_a?(String) && identity.is_a?(String)
 
                 scope = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(agent_id: agent_id, identity: identity)
-                unless scope.valid? && contact_digest?(generation) && (context_key == 'global' || contact_digest?(context_key))
+                receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
+                unless scope.valid? && receipt.digest?(value: generation) && (context_key == 'global' || receipt.digest?(value: context_key))
                   return { success: false, reason: :invalid_scope }
                 end
                 return { success: false, reason: :scope_mismatch } unless store_matches?(store: @default_store, scope: scope)
@@ -49,10 +51,6 @@ module Legion
 
               private
 
-              def contact_digest?(value)
-                value.is_a?(String) && value.ascii_only? && value.match?(/\A[0-9a-f]{64}\z/)
-              end
-
               def contact_samples(db:, scope:, context_key:, generation:, limit:)
                 # Use only the scalar contact fields. A replay cannot move
                 # the first occurrence forward or crowd out another event.
@@ -69,16 +67,9 @@ module Legion
                 rows.where(id: first_ids)
                     .select(:created_at, event.as(:event_id), Sequel.function(:json_extract, payload, '$.conversation_id').as(:conversation_id),
                             Sequel.function(:json_extract, payload, '$.exchange_id').as(:exchange_id))
-                    .order(Sequel.desc(:created_at), Sequel.desc(:id)).limit(limit).all.reverse.select { |row| bound_contact?(row) }
-              end
-
-              def bound_contact?(row)
-                ids = row.values_at(:conversation_id, :exchange_id)
-                unless ids.all? { |id| id.is_a?(String) && Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: id) }
-                  return false
+                    .order(Sequel.desc(:created_at), Sequel.desc(:id)).limit(limit).all.reverse.select do |row|
+                  Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt.accepted_input?(payload: row)
                 end
-
-                row[:event_id] == Digest::SHA256.hexdigest(Legion::JSON.dump(['input', *ids]))
               end
             end
           end

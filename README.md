@@ -79,6 +79,12 @@ Run external work only after that transaction returns. Before applying a result,
 The caller checks the project, epoch and lease inside the block. Returning
 `nil` leaves stale work uncommitted.
 
+Pass `due_by:` to `prepare_next` to consider pending work and due initiatives
+together. `exclude_owners:` keeps busy owners out of the scan. `after_owner:`
+continues in owner-key order and wraps once. A corrupt revision in a combined
+selection suspends both scheduling flags for that revision. Omitting these
+options keeps the original pending-only selection.
+
 ## Semantic partner memory
 
 `Legion::Extensions::Agentic::Memory::PartnerKnowledge` reduces structured
@@ -173,6 +179,24 @@ with both prefixes. A successful erase acknowledges this local partition.
 Historical backups and records already written to other systems are outside
 that acknowledgment.
 
+### Retrying accepted writes
+
+A trusted local host can pass `receipt_id:` to `store_trace` for a verified
+`partner_interaction` or `correction` episode. Each call must supply the
+authorized agent, person, exact partner tag, context and relationship
+generation. The receipt is a 64-character lowercase hexadecimal digest.
+Interactions use the accepted input event digest and may supply the original
+Unix time in seconds as `occurred_at:`. Corrections require a unique occurrence
+digest and the matching feedback and advisory IDs.
+
+The scoped SQLite transaction checks the retained row before inserting. A
+retry returns its original trace ID with `stored: true`, `durable: true` and
+`replayed: true`. A new write returns `replayed: false`. A changed correction
+or conflicting contact returns `receipt_conflict`. Missing transient bond and
+affect data on a recovered contact leaves the original row intact. Unscoped
+writes cannot use a receipt. The host must still authorize each attempt,
+including retries after withdrawal or erasure.
+
 ### Contact history
 
 After verifying the person, current project access and relationship generation,
@@ -237,6 +261,14 @@ snapshots for a ready GAIA agent. The default directory is
 options both default to `true` within that section. A disabled learning policy
 prevents automatic snapshots. Private sessions and owner-tagged traces are
 excluded. A restart restores public traces only into an empty public partition.
+
+On a host supporting the drain protocol, `Snapshot.prepare_checkpoint`
+validates the active boot before GAIA stops. The host calls
+`Snapshot.checkpoint_after_drain` once its writers have stopped, before
+disconnecting local storage on shutdown or reload. A failed save leaves the
+binding available for retry. A successful save publishes the complete file
+atomically. Older event-only hosts retain the early shutdown hook and cannot
+guarantee a checkpoint of later writes.
 
 Memory registers `default_settings` once with `legion-settings` for direct
 clients, including clients loaded before extension discovery. The hosted
@@ -417,14 +449,27 @@ strengths, decay times, tiers or prunes. Deleted or concurrently edited rows
 are skipped. Ordinary saves keep their original transaction boundaries and
 retain any unrelated pending edits.
 
+`Trace.last_maintenance_summary(agent_id:)` returns the last completed decay
+counts and UTC completion time for the matching default store. It returns
+`nil` when the requested agent differs or no measurement is available.
+The receipt is immutable. Private views, explicitly supplied stores,
+interrupted passes and failed writes cannot publish a default measurement.
+
 ## Trace quotas
 
 Configure `extensions.agentic.memory.quota` with positive integer
 `max_traces` and `max_bytes` values and an `eviction` policy. Defaults are
-10,000 traces, 52,428,800 bytes and `lru`. The byte limit applies to stores that
-report their total size. The quota actor reads `interval_seconds` (300 by default).
-The eviction estimate uses `estimated_traces_per_kib` (10 per KiB over budget).
-Both values are positive integers.
+10,000 traces, 52,428,800 bytes (50 MiB) and `lru`. The quota actor reads
+`interval_seconds` (300 by default).
+
+Since 0.2.6 the local SQLite and in-memory trace stores enforce both limits.
+Earlier versions enforced only the count on these backends. The byte budget
+covers the serialized `content` column in the authorized view. Strings use
+their stored UTF-8 bytes. Arrays and hashes use the bytes of their stored JSON.
+The budget excludes tags, links, indexes and SQLite file overhead.
+Shared cache and shared SQL trace adapters enforce the count limit. Legacy
+adapters exposing only an aggregate byte total use `estimated_traces_per_kib`
+(10 per KiB over budget) to estimate additional removals.
 
 `Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces:, eviction:)`
 supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible
@@ -444,14 +489,16 @@ default). Large backlogs drain over successive ticks. For example, with
 and 100 if no other writes occur. The return value includes `evicted` and
 `within_limits`. A full scheduled batch can succeed while more work remains.
 
-At 10,004 traces with the default cap, the actor removes four eligible
+At 10,004 traces within the byte budget, the default count cap removes four eligible
 records. If protected or pending records prevent reaching the target,
 the runner returns `success: false`, `reason: :quota_blocked` and
 `within_limits: false`. The `evicted` count includes completed removals.
 Explicit, authorized erasure remains available independently of quotas.
 
-SQLite checks the visible count and ranks eligible records inside one write
-transaction. The actor leaves staged writes, deletes and coactivations for
+SQLite checks the visible count, content bytes and eligible records inside
+one write transaction. Count removals credit their actual bytes before any
+additional records are selected. Byte-only eviction skips empty content.
+The actor leaves staged writes, deletes and coactivations for
 their original writer. Uncommitted inserts can leave an overage until the next
 flush and tick. The default actor sees only the public partition. To enforce
 a private quota explicitly, use the complete matching local store and pass
@@ -467,8 +514,6 @@ Direct `Quota#enforce!(store)` callers remain responsible for flushing
 local or cache changes. If a staged SQLite candidate becomes protected
 before flush, the transaction rolls back with `WriteConflict`. Reconcile
 the pending edits against a fresh store before retrying.
-The SQLite and cache trace stores enforce the count
-limit. Byte enforcement requires a store that reports `total_bytes`.
 
 ## Cache upgrade and rollback
 

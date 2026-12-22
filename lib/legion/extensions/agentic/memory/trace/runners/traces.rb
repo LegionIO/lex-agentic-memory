@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/agentic/memory/trace/helpers/scoped_access'
+require 'legion/extensions/agentic/memory/trace/helpers/trace_receipt'
 
 module Legion
   module Extensions
@@ -12,35 +13,31 @@ module Legion
               extend self
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::ScopedAccess
 
-              def store_trace(type:, content_payload:, store: nil, agent_id: nil, identity: nil, domain_tags: [], partition_id: nil, **)
+              def store_trace(type:, content_payload:, store: nil, agent_id: nil, identity: nil, domain_tags: [], receipt_id: nil, **attributes)
                 unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_tags?(tags: domain_tags)
                   return { success: false, stored: false, reason: :invalid_tags }
                 end
 
-                with_trace_store(agent_id: agent_id, identity: identity, store: store, tags: domain_tags, selection: { trace_ids: [] },
+                unless receipt_id.nil?
+                  receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt.new(
+                    receipt_id: receipt_id, agent_id: agent_id, identity: identity, content_payload: content_payload, domain_tags: domain_tags,
+                    occurred_at: attributes.delete(:occurred_at)
+                  )
+                  origin = attributes.fetch(:origin, :direct_experience)
+                  return { success: false, stored: false, reason: :invalid_receipt } unless receipt.valid?(type: type, origin: origin)
+
+                  attributes[:origin] = :direct_experience
+                end
+
+                selection = { trace_ids: receipt ? [receipt.trace_id] : [] }
+                with_trace_store(agent_id: agent_id, identity: identity, store: store, tags: domain_tags, selection: selection,
                                  write: true, failure: { stored: false }) do |backend|
                   if identity && !Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.private_tags?(tags: domain_tags)
                     next { success: false, stored: false, reason: :owner_tag_required }
                   end
 
-                  if identity || agent_id
-                    next { success: false, stored: false, reason: :scope_mismatch } if partition_id && partition_id.to_s != backend.partition_id
-
-                    partition_id = backend.partition_id
-                  end
-
-                  if local_view?(store: backend) || backend.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore) ||
-                     backend.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStore)
-                    partition_id ||= backend.partition_id
-                  end
-                  trace = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(
-                    type: type.to_sym, content_payload: content_payload, domain_tags: domain_tags, partition_id: partition_id, **
-                  )
-                  next { success: false, stored: false, reason: :persistence_failed } unless backend.write_trace(trace: trace) == trace[:trace_id]
-
-                  flush_public_store(store: backend, identity: identity, agent_id: agent_id)
-                  result = trace.slice(:trace_id, :trace_type, :strength)
-                  identity ? result.merge(stored: true, durable: true) : result
+                  attributes.merge!(type: type.to_sym, content_payload: content_payload, domain_tags: domain_tags)
+                  write_record(backend: backend, identity: identity, agent_id: agent_id, receipt: receipt, attributes: attributes)
                 end
               end
 
@@ -166,6 +163,31 @@ module Legion
               end
 
               private
+
+              def write_record(backend:, identity:, agent_id:, receipt:, attributes:)
+                partition_id = attributes[:partition_id]
+                if identity || agent_id
+                  return { success: false, stored: false, reason: :scope_mismatch } if partition_id && partition_id.to_s != backend.partition_id
+
+                  partition_id = backend.partition_id
+                end
+
+                if local_view?(store: backend) || backend.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore) ||
+                   backend.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStore)
+                  partition_id ||= backend.partition_id
+                end
+                existing = backend.trace(trace_id: receipt.trace_id) if receipt
+                return { **receipt.replay(trace: existing) } if existing
+
+                trace = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(**attributes, partition_id: partition_id)
+                receipt&.apply!(trace: trace)
+                return { success: false, stored: false, reason: :persistence_failed } unless backend.write_trace(trace: trace) == trace[:trace_id]
+
+                flush_public_store(store: backend, identity: identity, agent_id: agent_id)
+                result = trace.slice(:trace_id, :trace_type, :strength)
+                result[:replayed] = false if receipt
+                identity ? result.merge(stored: true, durable: true) : result
+              end
 
               def trace_candidates(store:, trace_ids:, domain_tag:, min_strength: nil)
                 traces = if trace_ids

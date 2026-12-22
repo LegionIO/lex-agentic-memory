@@ -53,6 +53,62 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
   end
 
   describe '#decay_cycle' do
+    let(:trace_module) { Legion::Extensions::Agentic::Memory::Trace }
+
+    it 'requires the shared adapter to acknowledge maintenance before publishing' do
+      row = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(type: :semantic, content_payload: 'value')
+      backend = instance_double(Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore,
+                                count: 1, all_traces: [row], write_trace: row[:trace_id], flush: false)
+      allow(trace_module).to receive(:create_store).and_return(backend)
+      expect { client.decay_cycle(tick_count: 1) }.to raise_error(Legion::Extensions::Agentic::Memory::Trace::StorageError)
+      expect(trace_module.last_maintenance_summary).to be_nil
+    end
+
+    it 'does not publish private, explicitly injected or mixed-partition counts' do
+      private_store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: 'one', identity: 'private')
+      isolated = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: private_store)
+      isolated.decay_cycle
+      expect(trace_module.last_maintenance_summary).to be_nil
+      client.store_trace(type: :semantic, partition_id: 'other', content_payload: 'foreign')
+      client.decay_cycle(tick_count: 1)
+      expect(trace_module.last_maintenance_summary).to be_nil
+      trace_module.reset_store!
+      client.decay_cycle
+      expect(isolated.decay_cycle(maintenance: false)).to include(maintained_at: nil)
+    end
+
+    it 'ignores interrupted or superseded cycles' do
+      client.store_trace(type: :semantic, content_payload: {})
+      Legion::Settings.with_overlay(client: { shutting_down: true }) do
+        expect(client.decay_cycle).to include(deferred: true)
+      end
+      expect(trace_module.last_maintenance_summary).to be_nil
+      allow(client.store).to receive(:maintain_batch).and_wrap_original do |method, **args, &block|
+        trace_module.reset_store!
+        method.call(**args, &block)
+      end
+      client.decay_cycle(tick_count: 10)
+      expect(trace_module.last_maintenance_summary).to be_nil
+    end
+
+    it 'exposes an immutable completed measurement only for the current default partition' do
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { agent_id: 'one' } } }) do
+        client.store_trace(type: :semantic, content_payload: 'public')
+        result = client.decay_cycle(tick_count: 10)
+        measured = trace_module.last_maintenance_summary(agent_id: 'one')
+        expect(measured).to eq(result)
+        expect(measured).to be_frozen
+        expect(measured[:maintained_at]).to be_frozen
+        expect(trace_module.last_maintenance_summary(agent_id: 'two')).to be_nil
+        expect(trace_module.last_maintenance_summary(agent_id: nil)).to be_nil
+        result[:total] = 1000
+        expect(measured[:total]).to eq(1)
+        client.decay_cycle(store: client.store, tick_count: 2)
+        expect(trace_module.last_maintenance_summary(agent_id: 'one')).to equal(measured)
+      end
+      expect(trace_module.last_maintenance_summary(agent_id: 'one')).to be_nil
+    end
+
     it 'does not initialize the shared store when Gaia defers heartbeat maintenance' do
       runner = Object.new.extend(described_class)
       allow(Legion::Extensions::Agentic::Memory::Trace).to receive(:shared_store)

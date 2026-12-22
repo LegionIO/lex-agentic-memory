@@ -19,7 +19,7 @@ module Legion
                 return enforce_memory_limit!(quota: quota, limit: scheduled ? batch_size : nil) unless @local_db
 
                 rows = @scope.rows(db: maintenance_database)
-                budget = scheduled ? batch_size : [rows.count - quota.max_traces, 0].max
+                budget = scheduled ? batch_size : rows.count
                 removed = 0
                 while budget.positive?
                   break if Legion::Settings[:client][:shutting_down]
@@ -32,9 +32,19 @@ module Legion
 
                   Thread.pass if budget.positive?
                 end
-                pending = @mutex.synchronize { @dirty_trace_ids.count { |id| !@persisted_trace_rows.key?(id) } }
-                remaining = quota.max_traces - pending
-                { evicted: removed, within_limits: remaining >= 0 && rows.select(:id).limit(1, remaining).empty? }
+                usage = @mutex.synchronize do
+                  maintenance_database.transaction(mode: :deferred) do
+                    local_usage(rows: rows, ceiling: quota.max_traces + 1, evicting: false)
+                  end
+                end
+                { evicted: removed, within_limits: usage[:count] <= quota.max_traces && usage[:bytes] <= quota.max_bytes }
+              end
+
+              # Direct Quota callers retain their normal explicit flush boundary.
+              def stage_quota!(quota:, limit: nil, **)
+                raise ArgumentError, 'quota requires a complete store view' unless @selection.empty?
+
+                enforce_memory_limit!(quota: quota, limit: limit)[:evicted]
               end
 
               def maintain_batch(traces:, **)
@@ -60,12 +70,20 @@ module Legion
               def enforce_memory_limit!(quota:, limit:)
                 @mutex.synchronize do
                   traces = quota_traces
-                  excess = traces.size - quota.max_traces
-                  victims = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(
-                    traces: traces, count: limit ? [limit, excess].min : excess, eviction: quota.eviction
-                  )
-                  remove_traces!(ids: victims.to_set { |trace| trace[:trace_id] }) unless victims.empty?
-                  { evicted: victims.size, within_limits: excess <= victims.size }
+                  sizes = traces.to_h { |trace| [trace[:trace_id], content_bytes(trace)] }
+                  bytes = sizes.values.sum
+                  # A direct caller can trim its own uncommitted inserts before
+                  # flushing. Preserve edits to rows already in the database.
+                  protected_ids = @local_db ? pending_trace_ids.keep_if { |id| @persisted_trace_rows.key?(id) } : Set.new
+                  ids = quota.eviction_ids(count: traces.size, bytes: bytes, limit: limit || traces.size) do |limit:, positive_only:, skip:|
+                    excluded = protected_ids | skip
+                    candidates = traces.reject { |row| excluded.include?(row[:trace_id]) || (positive_only && sizes.fetch(row[:trace_id]).zero?) }
+                    ranked = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(traces: candidates, count: limit, eviction: quota.eviction)
+                    ranked.map { |trace| [trace[:trace_id], sizes.fetch(trace[:trace_id])] }
+                  end
+                  stage_evictions(ids: ids)
+                  remaining = bytes - ids.sum { |id| sizes.fetch(id) }
+                  { evicted: ids.size, within_limits: traces.size - ids.size <= quota.max_traces && remaining <= quota.max_bytes }
                 end
               end
 
@@ -74,13 +92,11 @@ module Legion
                   db = maintenance_database
                   references = {}
                   ids = db.transaction(mode: :immediate) do
-                    # Count and select in the same reservation. Another store
-                    # can change the oldest trace or the overage between ticks.
-                    target = quota.max_traces + @deleted_trace_ids.size
-                    excess = rows.select(:id).limit(target + limit).from_self.count - target
-                    next [] unless excess.positive?
-
-                    batch = local_quota_ids(rows: rows, eviction: quota.eviction, count: excess)
+                    # Recheck scope, payload sizes and ranking in one reservation.
+                    usage = local_usage(rows: rows, ceiling: quota.max_traces + limit, evicting: true)
+                    batch = quota.eviction_ids(**usage, limit: limit) do |**selection|
+                      local_quota_candidates(rows: rows, eviction: quota.eviction, **selection)
+                    end
                     persist_deletes(db: db, rows: rows, trace_ids: batch, batch_size: limit, changes: references)
                     batch
                   end
@@ -91,13 +107,43 @@ module Legion
                 end
               end
 
-              def local_quota_ids(rows:, eviction:, count:)
+              # Reaching the ceiling already fills the batch by count alone.
+              # Below it, the same aggregate covers the entire authorized view.
+              def local_usage(rows:, ceiling:, evicting:)
+                rows = rows.exclude(trace_id: @deleted_trace_ids.to_a) if evicting && @deleted_trace_ids.any?
+                sample = rows.select(stored_bytes.as(:payload_bytes)).limit(ceiling).from_self
+                summary = sample.select(Sequel.function(:count, 1).as(:n), Sequel.function(:sum, :payload_bytes).as(:bytes)).first
+                usage = { count: summary[:n], bytes: summary[:bytes].to_i }
+                return usage if @dirty_trace_ids.empty? || usage[:count] >= ceiling
+
+                # A staged shrink must not cause an extra deletion. A staged
+                # increase counts toward the report only until it is committed.
+                current = rows.where(trace_id: @dirty_trace_ids.to_a).select_map([:trace_id, stored_bytes.as(:payload_bytes)]).to_h
+                @dirty_trace_ids.each do |id|
+                  delta = content_bytes(@traces.fetch(id)) - current.fetch(id, 0)
+                  usage[:count] += 1 unless evicting || current.key?(id)
+                  usage[:bytes] += evicting ? [delta, 0].min : [delta, 0].max
+                end
+                usage
+              end
+
+              def stored_bytes
+                Sequel.function(:length, Sequel.cast(:content, :blob))
+              end
+
+              def pending_trace_ids
                 protected_ids = @dirty_trace_ids | @deleted_trace_ids
                 @pending_links.each_key { |pair| protected_ids.merge(pair) }
+                protected_ids
+              end
+
+              def local_quota_candidates(rows:, eviction:, limit:, positive_only:, skip:)
+                protected_ids = pending_trace_ids | skip
                 eligible = Legion::Extensions::Agentic::Memory::Trace::Quota.evictable_rows(rows: rows)
                 eligible = eligible.exclude(trace_id: protected_ids.to_a) unless protected_ids.empty?
+                eligible = eligible.where(stored_bytes >= 1) if positive_only
                 order = eviction == :lru ? reinforcement_order(db: rows.db) : [Sequel.function(:coalesce, :confidence, 0.0)]
-                eligible.order(*order, :trace_id).limit(count).select_map(:trace_id)
+                eligible.order(*order, :trace_id).limit(limit).select_map([:trace_id, stored_bytes.as(:payload_bytes)])
               end
 
               # Legacy SQLite rows use local wall time, newer rows carry an

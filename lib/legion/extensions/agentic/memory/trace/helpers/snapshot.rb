@@ -7,6 +7,7 @@ require 'monitor'
 require 'msgpack'
 require 'fileutils'
 require 'securerandom'
+require 'tempfile'
 
 module Legion
   module Extensions
@@ -30,6 +31,7 @@ module Legion
                   @hook_lock.synchronize do
                     same_bus = @event_bus.equal?(events)
                     @hooks&.each { |name, callback| events.off(name, callback) } if same_bus
+                    @pending_boot = nil unless same_bus
                     @active_boot = nil unless same_bus && gaia_loaded?
                     @event_bus = events
                     registration = {}
@@ -37,10 +39,43 @@ module Legion
                     registration['gaia.started'] = events.on('gaia.started') do |event|
                       dispatch_hook(registration: registration) { |config| bind_agent(event: event, config: config) }
                     end
+                    registration['service.ready'] = events.on('service.ready') do
+                      dispatch_hook(registration: registration) { |config| bind_agent(event: nil, config: config) } if gaia_loaded?
+                    end
                     registration['service.shutting_down'] = events.on('service.shutting_down') do |event|
+                      next if event[:checkpoint_deferred] == true
+
                       dispatch_hook(registration: registration) { |config| save_bound_agent(event: event, config: config) }
                     end
                     dispatch_hook(registration: registration) { |config| bind_agent(event: nil, config: config) } if gaia_loaded?
+                  end
+                end
+
+                # The host checks the live boot before starting its drain. A
+                # retry may arrive after GAIA has released its runtime objects.
+                def prepare_checkpoint(**)
+                  @hook_lock.synchronize do
+                    return true if @pending_boot
+                    return false unless @active_boot
+                    return false unless eligible_boot?(boot: @active_boot, config: lifecycle_config)
+
+                    @pending_boot = @active_boot
+                    true
+                  end
+                end
+
+                def checkpoint_after_drain(**)
+                  @hook_lock.synchronize do
+                    return { success: true } unless @pending_boot
+
+                    policy = lifecycle_config[:snapshot]
+                    if policy[:enabled] && policy[:auto_save_on_shutdown]
+                      result = save_snapshot(agent_id: @pending_boot[:agent_id], runtime: true)
+                      return result unless result[:success] == true
+                    end
+                    @active_boot = nil if @active_boot == @pending_boot
+                    @pending_boot = nil
+                    { success: true }
                   end
                 end
 
@@ -57,7 +92,13 @@ module Legion
                   FileUtils.mkdir_p(dir, mode: 0o700)
                   filename = "#{'gaia-' if runtime}#{Time.now.utc.strftime('%Y%m%d%H%M%S%6N')}_#{SecureRandom.hex(4)}.snapshot"
                   path = File.join(dir, filename)
-                  File.open(path, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.binmode.write(bytes) }
+                  # A failed write cannot become the latest recovery image.
+                  ::Tempfile.create('.pending-', dir) do |file|
+                    file.binmode.write(bytes)
+                    file.fsync
+                    File.rename(file.path, path)
+                  end
+                  File.open(dir, File::RDONLY, &:fsync)
 
                   prune_snapshots(agent_id: agent_id, runtime: runtime)
                   { success: true, path: path, size: bytes.bytesize }
@@ -128,17 +169,23 @@ module Legion
 
                 private
 
+                def lifecycle_config
+                  config = Legion::Extensions::Agentic::Memory.settings
+                  Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
+                  config
+                end
+
                 def dispatch_hook(registration:)
                   @hook_lock.synchronize do
                     next unless @hooks.equal?(registration)
 
-                    config = Legion::Extensions::Agentic::Memory.settings
-                    Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
-                    yield config
+                    yield lifecycle_config
                   end
                 end
 
                 def bind_agent(event:, config:)
+                  return { success: false, reason: :checkpoint_pending } if @pending_boot
+
                   boot = snapshot_boot(event: event, config: config)
                   return { success: false, reason: :already_bound } if boot && boot == @active_boot
 
@@ -149,14 +196,20 @@ module Legion
                 end
 
                 def save_bound_agent(event:, config:)
+                  return if @pending_boot
+
                   boot = @active_boot
                   @active_boot = nil
-                  return unless boot && config[:snapshot][:auto_save_on_shutdown]
-                  return unless snapshots_enabled?(config: config)
+                  return unless eligible_boot?(boot: boot, config: config)
                   return if event[:agent_id] && event[:agent_id].to_s != boot[:agent_id]
-                  return if (boot[:instance] || gaia_loaded?) && live_boot != boot
 
                   save_snapshot(agent_id: boot[:agent_id], runtime: true)
+                end
+
+                def eligible_boot?(boot:, config:)
+                  return false unless boot && config[:snapshot][:auto_save_on_shutdown] && snapshots_enabled?(config: config)
+
+                  (!boot[:instance] && !gaia_loaded?) || live_boot == boot
                 end
 
                 # GAIA is an optional host. Standalone memory clients and older
