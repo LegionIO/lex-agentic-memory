@@ -2,6 +2,7 @@
 
 ## [0.2.5] - 2026-12-22
 ### Fixed
+- Raise `WriteConflict` when a SQLite-backed trace store loses its connection before flush. Keep pending writes and coactivations available for retry.
 - Keep unresolved traces and firmware out of quota eviction under both policies. Scope direct in-memory quotas to the selected partition.
 - Return `quota_blocked` when protected or pending records prevent compliance. Report unavailable shared storage as a persistence failure.
 

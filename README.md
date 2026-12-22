@@ -186,6 +186,12 @@ The local, cache and SQL backends accept `write_trace(trace:)`, `trace(trace_id:
 Use `client.store` to access the injected or current default backend. Older applications can continue using the existing positional store methods.
 Use the trace client above for authenticated partner operations.
 
+A store bound to SQLite stages changes until `flush` succeeds. If its connection
+disappears or changes, `flush` raises `WriteConflict` and retains pending work.
+Retry on the original connection or reconcile against a fresh store before
+marking the work complete. A memory-only store without local storage returns
+`false` from `flush`. The shared SQL store writes through and its flush is a no-op.
+
 ## Settings
 
 Set `extensions.agentic.memory.snapshot.enabled` to `true` to opt into public

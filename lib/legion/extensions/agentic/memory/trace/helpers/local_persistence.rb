@@ -47,11 +47,12 @@ module Legion
 
               def save_to_local(**)
                 db = Legion::Extensions::Agentic::Memory::Trace.local_database
-                return false unless db
+                # A missing handle is a normal no-op only for an unbound store.
                 if @local_db && !@local_db.equal?(db)
                   raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,
                         'local connection changed'
                 end
+                return false unless db
 
                 @mutex.synchronize do
                   return true if @dirty_trace_ids.empty? && @deleted_trace_ids.empty? && @pending_links.empty?

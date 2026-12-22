@@ -186,9 +186,33 @@ RSpec.describe 'lex-memory local SQLite persistence' do
       expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).where(trace_id: agent_two_trace[:trace_id]).count).to eq(1)
     end
 
-    it 'is a no-op when Local is not connected' do
+    it 'keeps memory-only writes usable without acknowledging local persistence' do
       allow(Legion::Data::Local).to receive(:connected?).and_return(false)
-      expect { store.save_to_local }.not_to raise_error
+      id = store.write_trace(trace: semantic_trace)
+      expect(store.flush).to be(false)
+      expect(store.trace(trace_id: id)).to include(content_payload: semantic_trace[:content_payload])
+    end
+
+    it 'raises on a lost SQLite connection and retains staged writes and links for one retry' do
+      first = store.write_trace(trace: semantic_trace)
+      second = store.write_trace(trace: episodic_trace)
+      store.record_coactivation!(trace_id_a: first, trace_id_b: second)
+      allow(Legion::Data::Local).to receive(:connected?).and_return(false)
+      expect { store.flush }.to raise_error(Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict)
+
+      allow(Legion::Data::Local).to receive(:connected?).and_return(true)
+      expect(store.class.new.count).to eq(0)
+      expect(store.flush).to be(true)
+      expect(store.flush).to be(true)
+      reader = store.class.new
+      expect(reader.count).to eq(2)
+      expect(reader.associations[first][second]).to eq(1)
+    end
+
+    it 'reports a failed public write when a previously available store loses its handle' do
+      client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store)
+      allow(Legion::Data::Local).to receive(:connection).and_return(nil)
+      expect(client.store_trace(type: :semantic, content_payload: {})).to include(success: false, stored: false, reason: :persistence_failed)
     end
   end
 
