@@ -23,6 +23,13 @@ module Legion
                 self.class.valid_identifier?(value: agent_id) && (identity.nil? || self.class.valid_identifier?(value: identity))
               end
 
+              def self.valid_host_boot?(boot:, **)
+                return false unless boot.is_a?(Hash) && boot[:agent_id].is_a?(String)
+
+                token = boot[:generation]
+                token.instance_of?(Object) && token.frozen? && valid_identifier?(value: boot[:agent_id])
+              end
+
               def self.valid_identifier?(value:, **)
                 return false unless value.is_a?(String) || value.is_a?(Symbol) || value.is_a?(Integer)
 

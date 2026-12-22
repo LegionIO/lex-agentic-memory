@@ -1,0 +1,178 @@
+# frozen_string_literal: true
+
+require 'legion/extensions/agentic/memory/trace/client'
+require 'legion/extensions/agentic/memory/trace/sqlite_context'
+require 'tmpdir'
+
+RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay' do
+  include_context 'with local memory SQLite'
+
+  let(:boot) { { agent_id: 'active', generation: Object.new.freeze }.freeze }
+  let(:config) { Legion::Extensions::Agentic::Memory.default_settings }
+  let(:client) { Legion::Extensions::Agentic::Memory::Trace::Client.new }
+  let(:runner) { Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation }
+  let(:store_class) { Legion::Extensions::Agentic::Memory::Trace::Helpers::Store }
+  let(:rows) { Legion::Data::Model::Local::Memory::Trace.on(database: db) }
+
+  before do
+    config[:trace][:local_batch_size] = 2
+    allow(Legion::Settings).to receive(:[]).and_call_original
+    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: config })
+  end
+
+  def seed(type: :semantic, agent_id: 'active', **)
+    client.store_trace(type: type, agent_id: agent_id, content_payload: 'fixture', **).fetch(:trace_id)
+  end
+
+  private :seed
+
+  it 'retains the existing default store while rotating one bounded public page per scheduled pass' do
+    original = client.store
+    shared = seed(agent_id: nil)
+    ids = Array.new(4) { seed }
+    protected_ids = [
+      seed(unresolved: true), seed(type: :firmware), seed(agent_id: 'different'),
+      seed(identity: 'one', domain_tags: ['owner:one']), seed(identity: 'two', domain_tags: ['partner:two'])
+    ]
+    protected_rows = rows.where(trace_id: protected_ids)
+    before = protected_rows.all
+    old = Time.utc(2021)
+    rows.where(trace_id: ids).update(last_decayed: old)
+    expect(described_class.bind_maintenance!(boot: boot)).to be(true)
+
+    [2, 4].each do |processed|
+      primary = runner.decay_cycle(scheduled: true)
+      expect(primary).to include(total: 1, remaining: 1)
+      expect(described_class.last_maintenance_summary).to eq(primary)
+      measured = described_class.last_maintenance_summary(**boot)
+      expect(measured).to include(total: 2, remaining: 2, decayed: 2, pruned: 0)
+      expect(measured).to be_frozen
+      expect(measured[:maintained_at]).to be_frozen
+      expect(rows.where(trace_id: ids).exclude(last_decayed: old).count).to eq(processed)
+      expect(described_class.bind_maintenance!(boot: boot.dup)).to be(true)
+      expect(described_class.last_maintenance_summary(**boot)).to equal(measured)
+    end
+
+    expect(client.store).to equal(original)
+    expect(client.trace(trace_id: shared)).to include(found: true)
+    expect(config[:agent_id]).to eq('default')
+    expect(config[:snapshot][:enabled]).to be(false)
+    expect(protected_rows.all).to eq(before)
+    expect(described_class.last_maintenance_summary(agent_id: 'active')).to be_nil
+    expect(described_class.last_maintenance_summary(**boot, agent_id: 'different')).to be_nil
+    expect(described_class.last_maintenance_summary(**boot, generation: Object.new.freeze)).to be_nil
+  end
+
+  it 'does not delete an additional public trace even below the ordinary prune threshold' do
+    id = seed
+    rows.where(trace_id: id).update(strength: 0.0)
+    described_class.bind_maintenance!(boot: boot)
+    runner.decay_cycle(scheduled: true)
+    expect(client.trace(trace_id: id, agent_id: 'active')).to include(found: true)
+    expect(described_class.last_maintenance_summary(**boot)).to include(pruned: 0, total: 1, remaining: 1)
+  end
+
+  it 'reuses the existing completed pass when the configured store already belongs to the host' do
+    config[:agent_id] = 'active'
+    seed(agent_id: nil)
+    described_class.bind_maintenance!(boot: boot)
+    expect(store_class).not_to receive(:new)
+    result = runner.decay_cycle(scheduled: true)
+    expect(described_class.last_maintenance_summary(**boot)).to eq(result)
+  end
+
+  it 'denies a different configured agent, a shared backend, an invalid token or missing SQLite' do
+    expect(described_class.bind_maintenance!(boot: boot.merge(generation: 'value'))).to be(false)
+    config[:agent_id] = 'other'
+    expect(described_class.bind_maintenance!(boot: boot)).to be(false)
+    config.merge!(agent_id: 'default', trace_store: :shared)
+    expect(described_class.bind_maintenance!(boot: boot)).to be(false)
+    config[:trace_store] = :local
+    allow(Legion::Data::Local).to receive(:connected?).and_return(false)
+    expect(described_class.bind_maintenance!(boot: boot)).to be(false)
+    expect(described_class.last_maintenance_summary(**boot)).to be_nil
+  end
+
+  it 'never credits an empty, deferred, explicit, injected or unscheduled run' do
+    described_class.bind_maintenance!(boot: boot)
+    runner.decay_cycle(scheduled: true)
+    seed
+    runner.decay_cycle(maintenance: false, scheduled: true)
+    client.decay_cycle
+    store = store_class.new(partition_id: 'active')
+    runner.decay_cycle(store: store, scheduled: true)
+    Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store).decay_cycle(scheduled: true)
+    expect(described_class.last_maintenance_summary(**boot)).to be_nil
+  end
+
+  it 'discards a partial page if another writer marks a candidate unresolved during selection' do
+    id = seed
+    seed
+    old = rows.where(trace_id: id).get(:last_decayed)
+    described_class.bind_maintenance!(boot: boot)
+    allow(store_class).to receive(:new).and_wrap_original do |constructor, **args|
+      constructor.call(**args).tap do
+        rows.where(trace_id: id).update(unresolved: true) if args.dig(:selection, :public_decay)
+      end
+    end
+    runner.decay_cycle(scheduled: true)
+    expect(rows.where(trace_id: id).first).to include(unresolved: true, last_decayed: old)
+    expect(described_class.last_maintenance_summary(**boot)).to be_nil
+  end
+
+  it 'discards an in-flight result on rebind, clears it at drain and refuses a changed configuration' do
+    seed
+    described_class.bind_maintenance!(boot: boot)
+    replacement = boot.merge(generation: Object.new.freeze)
+    allow(store_class).to receive(:new).and_wrap_original do |constructor, **args|
+      constructor.call(**args).tap do |store|
+        next unless args.dig(:selection, :public_decay)
+
+        allow(store).to receive(:maintain_batch).and_wrap_original do |action, **options, &block|
+          action.call(**options, &block).tap { described_class.bind_maintenance!(boot: replacement) }
+        end
+      end
+    end
+
+    runner.decay_cycle(scheduled: true)
+    expect(described_class.last_maintenance_summary(**boot)).to be_nil
+    expect(described_class.last_maintenance_summary(**replacement)).to be_nil
+    runner.decay_cycle(scheduled: true)
+    expect(described_class.last_maintenance_summary(**replacement)).to include(total: 1)
+    config[:tenant_id] = 'elsewhere'
+    expect(described_class.last_maintenance_summary(**replacement)).to be_nil
+    expect(described_class.bind_maintenance!(boot: nil)).to be(false)
+    config[:tenant_id] = nil
+    expect(described_class.last_maintenance_summary(**replacement)).to be_nil
+  end
+
+  context 'after SQLite reconnects' do
+    around do |example|
+      Dir.mktmpdir('memory-hosted-') do |directory|
+        @path = File.join(directory, 'memory.sqlite')
+        example.run
+      end
+    end
+
+    let(:db) { Sequel.sqlite(@path) }
+
+    it 'requires a fresh binding on the new handle even when the path and agent match' do
+      seed
+      described_class.bind_maintenance!(boot: boot)
+      runner.decay_cycle(scheduled: true)
+      expect(described_class.last_maintenance_summary(**boot)).to include(total: 1)
+      db.disconnect
+      replacement = Sequel.sqlite(@path)
+      allow(Legion::Data::Local).to receive(:connection).and_return(replacement)
+      expect(described_class.last_maintenance_summary(**boot)).to be_nil
+      runner.decay_cycle(scheduled: true)
+      expect(described_class.last_maintenance_summary(**boot)).to be_nil
+      described_class.bind_maintenance!(boot: boot)
+      expect(described_class.last_maintenance_summary(**boot)).to be_nil
+      runner.decay_cycle(scheduled: true)
+      expect(described_class.last_maintenance_summary(**boot)).to include(total: 1)
+    ensure
+      replacement&.disconnect
+    end
+  end
+end

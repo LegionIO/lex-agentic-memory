@@ -36,14 +36,24 @@ module Legion
                 end
               end
 
-              def decay_cycle(store: nil, tick_count: nil, maintenance: true, **)
+              def decay_cycle(store: nil, tick_count: nil, maintenance: true, scheduled: false, **)
                 publish = store.nil? && @default_store.nil?
                 unless maintenance
                   deferred = deferred_decay_summary(store || cached_default_store, shared: publish)
                   return { **deferred }
                 end
 
-                store ||= default_store
+                if scheduled && publish
+                  result = Legion::Extensions::Agentic::Memory::Trace.scheduled_decay do |page|
+                    decay_pass(store: page || default_store, publish: page.nil?, tick_count: nil, prune: page.nil?)
+                  end
+                  return { **result }
+                end
+
+                decay_pass(store: store || default_store, publish: publish, tick_count: tick_count, prune: true)
+              end
+
+              def decay_pass(store:, publish:, tick_count:, prune:)
                 policy = Legion::Extensions::Agentic::Memory.settings[:trace]
                 Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
                 Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer.flush(force: false) if publish && !Legion::Settings[:client][:shutting_down]
@@ -59,7 +69,7 @@ module Legion
                     return { deferred: true, reason: :shutting_down, decayed: decayed, pruned: pruned, total: total, remaining: store.count }
                   end
 
-                  counts = decay_batch(store: store, batch: batch, now: now, tick_count: tick_count, policy: policy)
+                  counts = decay_batch(store: store, batch: batch, now: now, tick_count: tick_count, policy: policy, prune: prune)
                   publish &&= batch.all? { |row| row[:partition_id].to_s == store.partition_id }
                   decayed += counts[:updated]
                   pruned += counts[:removed]
@@ -81,6 +91,7 @@ module Legion
                 log.debug("[memory] decay cycle: decayed=#{decayed} pruned=#{pruned}")
                 summary
               end
+              private :decay_pass
 
               def migrate_tier(store: nil, **)
                 store ||= default_store
@@ -180,12 +191,12 @@ module Legion
                 store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStore) ? store.quota_count : store.count
               end
 
-              def decay_batch(store:, batch:, now:, tick_count:, policy:, **)
+              def decay_batch(store:, batch:, now:, tick_count:, policy:, prune:, **)
                 maintain_batch(store: store, batch: batch) do |trace|
                   next if trace[:base_decay_rate].zero?
 
                   strength = decayed_strength(trace: trace, tick_count: tick_count, now: now, policy: policy)
-                  next :prune if strength <= policy[:prune_threshold]
+                  next :prune if prune && strength <= policy[:prune_threshold]
 
                   { strength: strength, last_decayed: now }
                 end

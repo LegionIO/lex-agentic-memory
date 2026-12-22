@@ -496,6 +496,21 @@ counts and UTC completion time for the matching default store. It returns
 The receipt is immutable. Private views, explicitly supplied stores,
 interrupted passes and failed writes cannot publish a default measurement.
 
+On a cooperating host, `Trace.bind_maintenance!(boot:)` binds the active
+agent's public SQLite partition independently of snapshot settings. If
+Memory's `agent_id` is `default`, the existing decay timer also updates at
+most one local batch there. It starts with the oldest decay timestamps so
+later runs can reach the rest. This extra pass skips private, unresolved
+and firmware records and never prunes rows. It leaves the original store,
+quota limits and tier migration targets in place.
+
+Use `Trace.last_maintenance_summary(agent_id:, generation:)` with the
+host's process-local generation to read the completed batch counts. An
+empty or partially updated batch produces no new measurement. A matching
+explicit agent reuses the normal pass. A different explicit agent or a
+shared backend disables hosted measurements. The host releases the binding
+before draining writers. Reconnecting SQLite requires a fresh binding.
+
 ## Trace quotas
 
 Configure `extensions.agentic.memory.quota` with positive integer

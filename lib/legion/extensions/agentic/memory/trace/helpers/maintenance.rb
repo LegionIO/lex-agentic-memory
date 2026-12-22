@@ -188,6 +188,7 @@ module Legion
               end
 
               def filter_stale!(rows:, changes:)
+                rows = rows.where(unresolved: false).exclude(trace_type: 'firmware') if @selection[:public_decay]
                 fields = %i[strength peak_strength emotional_intensity base_decay_rate reinforcement_count storage_tier]
                 valid = {}
                 # SQLite can resolve the partition and row IDs together. An

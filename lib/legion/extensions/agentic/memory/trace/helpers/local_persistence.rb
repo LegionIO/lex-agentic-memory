@@ -144,6 +144,15 @@ module Legion
 
               def selected_rows(rows:)
                 rows = rows.select_append(*TIMESTAMPS.map { |field| Sequel.cast(field, String).as(:"raw_#{field}") })
+                if @selection[:public_decay]
+                  raise ArgumentError, 'public decay requires a named public scope' if @identity || !@scope.valid?
+
+                  # The existing last-decayed timestamp rotates eligible public
+                  # rows across restarts without a second progress table.
+                  return rows.where(unresolved: false).exclude(trace_type: 'firmware').exclude(base_decay_rate: 0)
+                             .order(:last_decayed, :id).limit(@selection.fetch(:limit))
+                end
+
                 rows = rows.where(trace_id: @selection[:trace_ids]) if @selection[:trace_ids]
                 rows = rows.where(trace_type: @selection[:type].to_s) if @selection[:type]
                 if @selection[:domain_tag]

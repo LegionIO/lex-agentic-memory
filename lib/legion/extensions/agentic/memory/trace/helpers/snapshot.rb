@@ -34,7 +34,9 @@ module Legion
                     detach_hooks
                     @active_boot = nil
                     return { success: true, bound: false } if boot.nil?
-                    return { success: false, bound: false, reason: :invalid_boot } unless valid_host_boot?(boot: boot)
+                    unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_host_boot?(boot: boot)
+                      return { success: false, bound: false, reason: :invalid_boot }
+                    end
 
                     config = Legion::Extensions::Agentic::Memory.settings
                     Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
@@ -91,7 +93,8 @@ module Legion
                     return false unless @active_boot
 
                     if @active_boot.key?(:generation)
-                      return false unless valid_host_boot?(boot: boot) && @active_boot[:generation].equal?(boot[:generation])
+                      return false unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_host_boot?(boot: boot)
+                      return false unless @active_boot[:generation].equal?(boot[:generation])
                       return false unless @active_boot[:agent_id] == boot[:agent_id]
                     elsif boot
                       return false
@@ -224,14 +227,6 @@ module Legion
                     Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
                     yield config
                   end
-                end
-
-                def valid_host_boot?(boot:)
-                  return false unless boot.is_a?(Hash) && boot[:agent_id].is_a?(String)
-
-                  token = boot[:generation]
-                  token.instance_of?(Object) && token.frozen? &&
-                    Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: boot[:agent_id])
                 end
 
                 def detach_hooks

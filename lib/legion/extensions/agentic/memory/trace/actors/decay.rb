@@ -21,7 +21,7 @@ module Legion
               end
 
               def args(**)
-                { maintenance: true }
+                { maintenance: true, scheduled: true }
               end
 
               def time(**)
