@@ -26,9 +26,37 @@ module Legion
                 payload[:event_id] == Digest::SHA256.hexdigest(Legion::JSON.dump(['input', *ids]))
               end
 
+              def self.valid_contact?(contact:, identity:, domain_tag:, **)
+                return false unless identity.is_a?(String) && domain_tag == "partner:#{identity}" && contact.is_a?(Hash)
+                return false unless contact[:context_key] == 'global' || digest?(value: contact[:context_key])
+                return false unless digest?(value: contact[:generation])
+
+                events = contact[:events]
+                limit = Legion::Extensions::Agentic::Memory.settings[:trace_query][:contact_sample_limit]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: limit, name: 'trace_query.contact_sample_limit', range: 1..400)
+                events.is_a?(Array) && events.size <= limit && events.all? { |id| digest?(value: id) }
+              end
+
+              def self.matches_contact?(trace:, identity:, contact:, **)
+                return false unless trace[:trace_type] == :episodic && trace[:origin] == :direct_experience && trace[:storage_tier] != :erased
+
+                tags = trace[:domain_tags]
+                return false unless tags.include?('partner_interaction') && tags.include?("partner:#{identity}")
+
+                data = trace[:content_payload]
+                data.is_a?(Hash) && data[:identity] == identity && data[:context_key] == contact[:context_key] &&
+                  data[:generation] == contact[:generation] && contact[:events].include?(data[:event_id]) && accepted_input?(payload: data)
+              end
+
+              def self.trace_id_for(kind:, scope:, payload:, event_id:, **)
+                key = [kind, scope.agent_id, scope.identity, payload[:context_key], payload[:generation], event_id]
+                Digest::SHA256.hexdigest(Legion::JSON.dump(key))
+              end
+
               def initialize(receipt_id:, agent_id:, identity:, content_payload:, domain_tags:, occurred_at:, **)
                 @owner = identity
                 @agent = agent_id
+                @scope = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(agent_id: agent_id, identity: identity)
                 @receipt = receipt_id
                 @payload = content_payload
                 @tags = domain_tags
@@ -38,7 +66,7 @@ module Legion
               def valid?(type:, origin:, **)
                 return false unless type.to_s == 'episodic' && origin.to_s == 'direct_experience'
                 return false unless @agent.is_a?(String) && @owner.is_a?(String) && @payload.is_a?(Hash)
-                return false unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(agent_id: @agent, identity: @owner).valid?
+                return false unless @scope.valid?
                 return false unless @payload[:identity] == @owner && self.class.digest?(value: @receipt)
                 return false unless self.class.digest?(value: @payload[:generation])
                 return false unless @payload[:context_key] == 'global' || self.class.digest?(value: @payload[:context_key])
@@ -47,8 +75,7 @@ module Legion
               end
 
               def trace_id(**)
-                key = [@tags.first, @agent, @owner, @payload[:context_key], @payload[:generation], @receipt]
-                Digest::SHA256.hexdigest(Legion::JSON.dump(key))
+                self.class.trace_id_for(kind: @tags.first, scope: @scope, payload: @payload, event_id: @receipt)
               end
 
               def apply!(trace:, **)

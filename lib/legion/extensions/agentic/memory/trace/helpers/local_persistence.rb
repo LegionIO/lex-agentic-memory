@@ -5,6 +5,7 @@ require 'legion/data/local'
 require 'legion/data/helper'
 require 'legion/json'
 require 'legion/extensions/agentic/memory/trace/helpers/trace'
+require 'legion/extensions/agentic/memory/trace/helpers/trace_receipt'
 
 module Legion
   module Extensions
@@ -202,13 +203,27 @@ module Legion
 
                 rows = rows.where(trace_id: @selection[:trace_ids]) if @selection[:trace_ids]
                 rows = rows.where(trace_type: @selection[:type].to_s) if @selection[:type]
-                if @selection[:domain_tag]
+                if @selection[:contact]
+                  rows = contact_selection(rows: rows, contact: @selection[:contact])
+                elsif @selection[:domain_tag]
                   rows = rows.where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value = ?)', @selection[:domain_tag].to_s))
                 end
                 rows = rows.where(Sequel[:strength] >= @selection[:min_strength]) if @selection[:min_strength]
                 return rows unless @selection[:limit]
 
                 rows.order(Sequel.desc(:strength), Sequel.desc(:id)).limit(@selection[:limit])
+              end
+
+              # Receipt-backed interactions have indexed IDs. Older interactions
+              # used random IDs, so match their original events before limiting.
+              def contact_selection(rows:, contact:)
+                receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
+                events = contact.fetch(:events).uniq
+                ids = events.map { |event| receipt.trace_id_for(kind: 'partner_interaction', scope: @scope, payload: contact, event_id: event) }
+                indexed = rows.where(trace_id: ids)
+                return indexed if indexed.count == ids.size
+
+                @scope.contact_rows(rows: rows, context_key: contact.fetch(:context_key), generation: contact.fetch(:generation), events: events)
               end
 
               # An older store may have linked owners. Do not expose even the

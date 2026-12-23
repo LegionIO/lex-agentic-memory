@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.7] - 2026-12-23
+
+### Fixed
+- Select the accepted contacts behind a goal before applying the domain result limit. Unrelated projects, relationship generations and replayed events can no longer crowd those contacts out of a dream audit.
+- Use the existing trace index for receipt-backed contacts. Match historical interactions by their stored input event without rewriting them. Ordinary domain reads retain their existing behavior.
+
 ## [0.2.6] - 2026-12-22
 ### Added
 - Bound scheduled decay and tier changes to one configured page per wake. Resume local sweeps after restart with independent SQLite cursors and share the decay allowance with the active host partition.

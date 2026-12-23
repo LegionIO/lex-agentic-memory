@@ -85,12 +85,21 @@ module Legion
 
               def retrieve_by_domain(domain_tag:, store: nil,
                                      min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
-                                     limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], agent_id: nil, identity: nil, **)
+                                     limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit],
+                                     agent_id: nil, identity: nil, contact: nil, **)
                 limit = Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit] if limit.nil? && identity.nil?
                 selection = { domain_tag: domain_tag, min_strength: min_strength, limit: limit }
+                unless contact.nil?
+                  receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
+                  unless receipt.valid_contact?(contact: contact, identity: identity, domain_tag: domain_tag)
+                    return { success: false, reason: :invalid_contact, count: 0, traces: [] }
+                  end
+
+                  selection[:contact] = contact
+                end
                 started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
                 result = with_trace_store(agent_id: agent_id, identity: identity, store: store, tags: [domain_tag], selection: selection) do |backend|
-                  traces = backend.traces_by_domain(domain_tag: domain_tag, min_strength: min_strength, limit: limit)
+                  traces = backend.traces_by_domain(**selection)
                   visible_results(store: backend, traces: traces)
                 end
                 log.debug do

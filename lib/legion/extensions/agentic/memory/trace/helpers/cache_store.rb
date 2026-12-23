@@ -100,7 +100,9 @@ module Legion
 
               def traces_by_domain(domain_tag:,
                                    min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
-                                   limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], **)
+                                   limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], contact: nil, **)
+                return [] unless contact.nil?
+
                 snapshot = @mutex.synchronize { @traces.values }
                 snapshot.select { |t| t[:domain_tags].include?(domain_tag) && t[:strength] >= min_strength }
                         .sort_by { |t| -t[:strength] }

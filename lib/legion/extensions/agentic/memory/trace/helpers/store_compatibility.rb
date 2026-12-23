@@ -27,7 +27,7 @@ module Legion
 
               def retrieve_by_domain(domain_tag, **options)
                 # SQL and local stores have different default limits.
-                traces_by_domain(domain_tag: domain_tag, **options.slice(:min_strength, :limit))
+                traces_by_domain(domain_tag: domain_tag, **options.slice(:min_strength, :limit, :contact))
               end
 
               def retrieve_associated(trace_id, **options)

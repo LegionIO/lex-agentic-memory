@@ -100,6 +100,24 @@ module Legion
                 rows.where(Sequel.lit("NOT EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE (#{forbidden})#{allowed})", *@owner_tags))
               end
 
+              # A contact replay cannot displace another event from a bounded
+              # retrieval. Use the original retained row for each input.
+              def contact_rows(rows:, context_key:, generation:, events: nil, **)
+                raise ArgumentError, 'contact reads require a private scope' unless identity && valid?
+
+                payload = Sequel.lit('CASE WHEN json_valid(content) THEN content END')
+                event = Sequel.function(:json_extract, payload, '$.event_id')
+                rows = rows.where(trace_type: 'episodic', origin: 'direct_experience').exclude(storage_tier: 'erased')
+                           .where(Sequel.lit("EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value = 'partner_interaction')"))
+                           .where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value = ?)', "partner:#{identity}"))
+                           .where(Sequel.function(:json_extract, payload, '$.identity')    => identity,
+                                  Sequel.function(:json_extract, payload, '$.context_key') => context_key,
+                                  Sequel.function(:json_extract, payload, '$.generation')  => generation,
+                                  Sequel.function(:length, event)                          => 64)
+                rows = rows.where(event => events) unless events.nil?
+                rows.where(id: rows.group(event).select(Sequel.function(:min, :id)))
+              end
+
               private
 
               def identifier(value)

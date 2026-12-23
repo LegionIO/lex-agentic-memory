@@ -125,7 +125,8 @@ module Legion
               def traces_by_domain(domain_tag:,
                                    min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
                                    limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:sql_domain_limit],
-                                   **)
+                                   contact: nil, **)
+                return [] unless contact.nil?
                 return [] unless db_ready?
 
                 rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id)

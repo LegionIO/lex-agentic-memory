@@ -4,7 +4,7 @@ Memory storage, retrieval and consolidation under `Legion::Extensions::Agentic::
 
 ## Overview
 
-`lex-agentic-memory` 0.2.6 provides agent-scoped trace storage, partner
+`lex-agentic-memory` 0.2.7 provides agent-scoped trace storage, partner
 knowledge, a session diary and private work reservations.
 
 ## Sub-Modules
@@ -238,6 +238,31 @@ the partner therefore removes its contribution on the next read. A contact
 sample grants no permission, records no new observation and sends nothing.
 The host must recheck current authorization and the event before acting.
 Installation counts, firmware and imported documents supply no contact credit.
+
+### Contacts behind an active goal
+
+When a host has the accepted event digests for a goal, pass them to the
+existing domain query. The host must still check access and confirm the
+conversation and current goal before using a result.
+
+```ruby
+contacts = client.retrieve_by_domain(
+  agent_id: agent_id, identity: identity, domain_tag: "partner:#{identity}",
+  contact: { context_key: context_key, generation: generation, events: event_ids },
+  limit: 2
+)
+```
+
+The selector applies to direct episodic `partner_interaction` records in the
+specified local partition. It matches the context, relationship generation and
+accepted input events before the result limit. It does not reinforce any trace.
+Current receipts resolve through the trace ID index. Historical contacts use
+the original stored event. A replay contributes at most one result.
+
+Supply up to `trace_query.contact_sample_limit` lowercase SHA-256 event IDs.
+An empty list selects nothing. An invalid or oversized selector returns
+`success: false` and `reason: :invalid_contact`. This read never falls back to
+shared storage. Omit `contact` for the original domain query.
 
 ### Store clients
 

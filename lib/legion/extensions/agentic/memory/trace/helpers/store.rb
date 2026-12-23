@@ -8,6 +8,7 @@ require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/trace/storage_error'
 require 'legion/extensions/agentic/memory/trace/helpers/local_persistence'
 require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
+require 'legion/extensions/agentic/memory/trace/helpers/trace_receipt'
 require 'legion/extensions/agentic/memory/trace/helpers/maintenance'
 require 'legion/extensions/agentic/memory/trace/helpers/maintenance_window'
 require 'legion/extensions/agentic/memory/trace/helpers/store_compatibility'
@@ -115,8 +116,15 @@ module Legion
 
               def traces_by_domain(domain_tag:,
                                    min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
-                                   limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], **)
+                                   limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], contact: nil, **)
                 snapshot = @view.get.traces.values
+                unless contact.nil?
+                  receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
+                  return [] unless receipt.valid_contact?(contact: contact, identity: identity, domain_tag: domain_tag)
+
+                  snapshot = snapshot.select { |trace| receipt.matches_contact?(trace: trace, identity: identity, contact: contact) }
+                                     .uniq { |trace| trace[:content_payload][:event_id] }
+                end
                 matches = snapshot.select { |t| t[:domain_tags].include?(domain_tag) && t[:strength] >= min_strength }
                                   .sort_by { |t| -t[:strength] }
                 limit ? matches.first(limit) : matches

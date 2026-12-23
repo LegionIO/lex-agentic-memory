@@ -64,18 +64,10 @@ module Legion
                 # the first occurrence forward or crowd out another event.
                 payload = Sequel.lit('CASE WHEN json_valid(content) THEN content END')
                 event = Sequel.function(:json_extract, payload, '$.event_id')
-                rows = scope.rows(db: db).where(trace_type: 'episodic', origin: 'direct_experience').exclude(storage_tier: 'erased')
-                rows = rows.where(Sequel.lit("EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value = 'partner_interaction')"))
-                           .where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value = ?)', "partner:#{scope.identity}"))
-                           .where(Sequel.function(:json_extract, payload, '$.identity')    => scope.identity,
-                                  Sequel.function(:json_extract, payload, '$.context_key') => context_key,
-                                  Sequel.function(:json_extract, payload, '$.generation')  => generation,
-                                  Sequel.function(:length, event)                          => 64)
-                first_ids = rows.group(event).select(Sequel.function(:min, :id))
-                rows.where(id: first_ids)
-                    .select(:created_at, event.as(:event_id), Sequel.function(:json_extract, payload, '$.conversation_id').as(:conversation_id),
-                            Sequel.function(:json_extract, payload, '$.exchange_id').as(:exchange_id))
-                    .order(Sequel.desc(:created_at), Sequel.desc(:id)).limit(limit).all.reverse.select do |row|
+                scope.contact_rows(rows: scope.rows(db: db), context_key: context_key, generation: generation)
+                     .select(:created_at, event.as(:event_id), Sequel.function(:json_extract, payload, '$.conversation_id').as(:conversation_id),
+                             Sequel.function(:json_extract, payload, '$.exchange_id').as(:exchange_id))
+                     .order(Sequel.desc(:created_at), Sequel.desc(:id)).limit(limit).all.reverse.select do |row|
                   Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt.accepted_input?(payload: row)
                 end
               end
