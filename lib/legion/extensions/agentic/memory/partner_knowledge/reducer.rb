@@ -50,7 +50,7 @@ module Legion
               applied = concepts.filter_map do |concept|
                 next if copied_label?(concept, turn[:content])
 
-                apply_concept(state, concept, token, conversation)
+                apply_concept(state: state, input: concept, token: token, conversation: conversation, policy: policy)
               end
               mentioned = mentioned_ids(turn)
               current = state[:entries].map { |row| row[:id] }
@@ -103,7 +103,7 @@ module Legion
                 %w[assert correct].include?(concept[:action]) && Legion::Extensions::Agentic::Memory::PartnerKnowledge::APPROACHES.include?(approach)
             end
 
-            def apply_concept(state, input, token, conversation)
+            def apply_concept(state:, input:, token:, conversation:, policy:, **)
               concept = normalize_concept(input)
               return unless concept
 
@@ -112,12 +112,12 @@ module Legion
                 return unless valid_claim?(concept)
                 return if concept[:ref] && !same_claim?(target(state, concept), concept)
 
-                return assert_claim(state, concept, evidence)
+                return assert_claim(state: state, claim: concept, evidence: evidence, policy: policy)
               end
               return unless direct?(concept)
 
               row = target(state, concept)
-              revise(state, concept, row, evidence) if row
+              revise(state: state, concept: concept, row: row, evidence: evidence, policy: policy) if row
             end
 
             def valid_claim?(concept)
@@ -144,7 +144,7 @@ module Legion
               matches.first if matches.one?
             end
 
-            def revise(state, concept, row, evidence)
+            def revise(state:, concept:, row:, evidence:, policy:, **)
               case concept[:action]
               when 'forget', 'reject', 'resolved'
                 return if concept[:action] == 'resolved' && !%w[need opportunity].include?(row[:kind])
@@ -153,14 +153,14 @@ module Legion
                 row[:id]
               when 'confirm'
                 discard_alternatives(state, row)
-                support(state, row, evidence, [])
+                support(state: state, row: row, evidence: evidence, cues: [], policy: policy)
               when 'correct'
                 replacement = row.slice(:topic, :scope, :kind).merge(concept.slice(:value, :cues, :approach))
                 return unless valid_claim?(replacement)
 
                 discard_alternatives(state, row)
                 retire(state, row, veto: false)
-                assert_claim(state, replacement, evidence)
+                assert_claim(state: state, claim: replacement, evidence: evidence, policy: policy)
               end
             end
 
@@ -172,7 +172,7 @@ module Legion
               end
             end
 
-            def assert_claim(state, claim, evidence)
+            def assert_claim(state:, claim:, evidence:, policy:, **)
               fingerprint = veto_id(state, claim)
               siblings = state[:entries].select { |row| topic_key(row) == topic_key(claim) }
               row = siblings.find { |item| same_claim?(item, claim) }
@@ -188,7 +188,7 @@ module Legion
                 row = nil
               end
               row ||= new_entry(state, claim, evidence[:id])
-              support(state, row, evidence, claim.fetch(:cues, []))
+              support(state: state, row: row, evidence: evidence, cues: claim.fetch(:cues, []), policy: policy)
             end
 
             def new_entry(state, claim, token)
@@ -199,9 +199,10 @@ module Legion
 
             # Repetition inside one conversation can clarify a claim but cannot
             # give it a second independent vote.
-            def support(state, row, evidence, cues)
+            def support(state:, row:, evidence:, cues:, policy:, **)
               existing = row[:evidence].find { |item| item[:conversation] == evidence[:conversation] }
-              if !existing || weight(evidence) > weight(existing)
+              strongest = [existing, evidence].compact.max_by { |item| evidence_rank(evidence: item, policy: policy) }
+              if strongest.equal?(evidence)
                 row[:evidence].delete(existing)
                 row[:evidence] << evidence
               end
@@ -212,8 +213,17 @@ module Legion
               row[:id]
             end
 
-            def weight(evidence)
-              (direct?(evidence) ? 2 : 0) + evidence[:confidence]
+            # Direct evidence retains its precedence for corrections. A tentative
+            # assertion cannot displace an independent vote that qualifies now.
+            def evidence_rank(evidence:, policy:, **)
+              return [2, evidence[:confidence]] if direct?(evidence)
+              return [1, evidence[:confidence]] if qualifying_inference?(evidence: evidence, policy: policy)
+
+              [0, evidence[:confidence]]
+            end
+
+            def qualifying_inference?(evidence:, policy:, **)
+              evidence[:source] == 'inferred' && evidence[:confidence] >= policy[:support_threshold]
             end
 
             def veto_id(state, row)
@@ -236,7 +246,7 @@ module Legion
               window = state[:seen].last(policy[:inference_window])
               state[:entries].dup.each do |row|
                 [row[:evidence].size - policy[:max_evidence], 0].max.times do
-                  row[:evidence].delete(row[:evidence].min_by { |item| weight(item) })
+                  row[:evidence].delete(row[:evidence].min_by { |item| evidence_rank(evidence: item, policy: policy) })
                 end
                 retire(state, row, veto: false) unless explicit?(row) || window.include?(row[:last])
               end

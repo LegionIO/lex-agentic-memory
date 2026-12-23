@@ -40,16 +40,12 @@ module Legion
             end
 
             def corroborated?(row, policy:)
-              support = row[:evidence].count do |item|
-                item[:source] == 'inferred' && item[:confidence] >= policy[:support_threshold]
-              end
+              support = row[:evidence].count { |item| qualifying_inference?(evidence: item, policy: policy) }
               support >= policy[:support_count]
             end
 
             def describe_entry(row, policy:)
-              evidence = row[:evidence]
-              evidence = evidence.select { |item| item[:source] == 'inferred' } if !explicit?(row) && corroborated?(row, policy: policy)
-              strongest = evidence.max_by { |item| weight(item) }
+              strongest = row[:evidence].max_by { |item| evidence_rank(evidence: item, policy: policy) }
               row.slice(:id, :kind, :scope, :topic, :value, :cues).merge(
                 source: strongest[:source], confidence: strongest[:confidence],
                 evidence_ids: row[:evidence].map { |item| item[:id] }

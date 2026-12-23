@@ -71,6 +71,42 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       expect(review(round_trip(third))[:facts].size).to eq(1)
     end
 
+    it 'keeps one qualifying vote per conversation when a tentative assertion repeats the same claim' do
+      inference = claim.merge(source: 'inferred', confidence: 0.75)
+      tentative = claim.merge(confidence: 0.79)
+      supported = observe(observe(nil, inference), inference, event: 2, chat: other)
+      repeated = round_trip(observe(supported, tentative, event: 3))
+      expect(review(repeated)[:facts]).to contain_exactly(include(source: 'inferred', evidence_ids: [token(1), token(2)]))
+      expect(recall(repeated, topic: claim[:topic])).to contain_exactly(include(value: claim[:value]))
+      expect(observe(repeated, tentative, event: 3)).to eq(repeated)
+
+      upgraded = observe(repeated, claim, event: 4)
+      expect(review(upgraded)[:facts]).to contain_exactly(include(source: 'explicit', evidence_ids: [token(2), token(4)]))
+      expect(observe(upgraded, claim.merge(action: 'forget'), event: 5)[:entries]).to be_empty
+    end
+
+    it 'admits a qualifying vote after a tentative assertion without giving a repeated conversation two votes' do
+      inference = claim.merge(source: 'inferred', confidence: 0.75)
+      tentative = claim.merge(confidence: 0.79)
+      first = observe(observe(nil, tentative), inference, event: 2)
+      expect(review(first)[:facts]).to be_empty
+      expect(review(first)[:hypotheses]).to contain_exactly(include(evidence_ids: [token(2)]))
+      supported = round_trip(observe(first, inference, event: 3, chat: other))
+      expect(review(supported)[:facts]).to contain_exactly(include(evidence_ids: [token(2), token(3)]))
+    end
+
+    it 'preserves eligible support before tentative evidence when trimming a full record' do
+      settings[:partner_knowledge].merge!(max_evidence: 2, support_threshold: 0.74)
+      inference = claim.merge(source: 'inferred', confidence: 0.74)
+      supported = observe(observe(nil, inference), inference, event: 2, chat: other)
+      repeated = round_trip(observe(supported, claim.merge(confidence: 0.79), event: 3, chat: token('third chat')))
+      expect(review(repeated)[:facts]).to contain_exactly(include(evidence_ids: [token(1), token(2)]))
+      settings[:partner_knowledge][:support_threshold] = 0.75
+      expect(review(repeated)[:facts]).to be_empty
+      latest = observe(repeated, claim.merge(confidence: 0.79), event: 4, chat: token('fourth chat'))
+      expect(review(latest)[:hypotheses]).to contain_exactly(include(evidence_ids: [token(2), token(4)]))
+    end
+
     it 'applies smaller retention limits on accepted writes without weakening the replay check' do
       original = observe(nil, claim.merge(topic: 'tentative', source: 'inferred'))
       4.times { |i| original = observe(original, claim, event: i + 2, chat: token("chat #{i}")) }

@@ -111,6 +111,9 @@ Topics and cues are Unicode text. Inputs contain short neutral descriptions
 of preferences, interests, needs or opportunities. By default one explicit observation
 with extraction confidence of at least 0.8 qualifies. Inference needs
 matching evidence at 0.7 or higher in two separate conversations.
+Each conversation contributes at most one vote. Direct evidence has priority,
+followed by qualifying inferences and then tentative observations. This order
+also applies when the evidence limit is reached.
 Conflicting values stay out of decisions until clarified. The scores
 describe extraction confidence, without granting permission to act.
 
