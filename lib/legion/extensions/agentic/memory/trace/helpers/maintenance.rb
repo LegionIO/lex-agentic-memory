@@ -99,6 +99,7 @@ module Legion
               # commit during this query. Never delete from a stale ranking.
               def evict_local_batch!(rows:, quota:, limit:, scheduled:)
                 db = maintenance_database
+                page_size = quota_ranking_page_size(scheduled: scheduled, eviction: quota.eviction)
                 references = {}
                 view = nil
                 changes = db.transaction(mode: scheduled ? :deferred : :immediate) do
@@ -108,7 +109,7 @@ module Legion
 
                   usage = local_usage(rows: rows, view: view, ceiling: quota.max_traces + limit, evicting: true)
                   batch = quota.eviction_ids(**usage, limit: limit) do |**selection|
-                    local_quota_candidates(rows: rows, view: view, eviction: quota.eviction, **selection)
+                    local_quota_candidates(rows: rows, view: view, eviction: quota.eviction, page_size: page_size, **selection)
                   end
                   next :shutting_down if scheduled && Legion::Settings[:client][:shutting_down]
 
@@ -129,6 +130,14 @@ module Legion
 
                 handle_exception(e, level: :warn, operation: :memory_quota_deferred)
                 :writer_busy
+              end
+
+              def quota_ranking_page_size(scheduled:, eviction:)
+                return unless scheduled && eviction == :lru
+
+                size = Legion::Extensions::Agentic::Memory.settings[:quota][:ranking_page_size]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: size, name: 'quota.ranking_page_size', range: 1..10_000)
+                size
               end
 
               # Reaching the ceiling already fills the batch by count alone.
@@ -162,13 +171,42 @@ module Legion
                 protected_ids
               end
 
-              def local_quota_candidates(rows:, view:, eviction:, limit:, positive_only:, skip:)
+              def local_quota_candidates(rows:, view:, eviction:, limit:, positive_only:, skip:, page_size:)
                 protected_ids = pending_trace_ids(view: view) | skip
                 eligible = Legion::Extensions::Agentic::Memory::Trace::Quota.evictable_rows(rows: rows)
                 eligible = eligible.exclude(trace_id: protected_ids.to_a) unless protected_ids.empty?
                 eligible = eligible.where(stored_bytes >= 1) if positive_only
                 order = eviction == :lru ? timestamp_order(db: rows.db, field: :last_reinforced) : [Sequel.function(:coalesce, :confidence, 0.0)]
+                eligible = rank_lru_pages(rows: eligible, order: order, limit: limit, size: page_size) if page_size
                 eligible.order(*order, :trace_id).limit(limit).select_map([:trace_id, stored_bytes.as(:payload_bytes)])
+              end
+
+              # A row outside the oldest N already seen cannot enter the
+              # final N. Rank each page with only those previous winners in
+              # the same read snapshot, yielding between SQLite sorts.
+              def rank_lru_pages(rows:, order:, limit:, size:)
+                # Seek occupied ranges using physical IDs only. The scoped
+                # relation still applies every ownership and eviction filter.
+                partition = Legion::Data::Model::Local::Memory::Trace.on(database: rows.db).where(partition_id: @partition_id)
+                first = partition.order(:id).get(:id)
+                last = partition.order(Sequel.desc(:id)).get(:id)
+                return rows unless first && last - first >= size
+
+                candidates = rows.select(:id, :last_reinforced, :trace_id)
+                winners = []
+                while first && first <= last
+                  return rows.where(id: []) if Legion::Settings[:client][:shutting_down]
+
+                  stop = [first + size - 1, last].min
+                  page = candidates.where(id: first..stop)
+                  page = page.union(candidates.where(id: winners), all: true) if winners.any?
+                  winners = page.order(*order, :trace_id).limit(limit).select_map(:id)
+                  break if stop == last
+
+                  Thread.pass
+                  first = partition.where(Sequel[:id] > stop).order(:id).get(:id)
+                end
+                rows.where(id: winners)
               end
 
               # Legacy SQLite rows use local wall time, newer rows carry an

@@ -630,7 +630,12 @@ when the agent IDs match.
 Configure `extensions.agentic.memory.quota` with positive integer
 `max_traces` and `max_bytes` values and an `eviction` policy. Defaults are
 10,000 traces, 52,428,800 bytes (50 MiB) and `lru`. The quota actor reads
-`interval_seconds` (300 by default).
+`interval_seconds` (300 by default). The host delays the start of the quota
+timer by `initial_delay_seconds` (15 by default) to reduce overlap with tier
+migration and decay. The first quota check runs about 315 seconds after
+activation, then every 300 seconds. Set the delay to `0` to start the timer
+immediately and run the first check after one interval. The delay must be
+a nonnegative integer and applies only when the actor starts.
 
 Since 0.2.6 the local SQLite and in-memory trace stores enforce both limits.
 Earlier versions enforced only the count on these backends. The byte budget
@@ -659,14 +664,24 @@ default). Large backlogs drain over successive ticks. For example, with
 and 100 if no other writes occur. The return value includes `evicted` and
 `within_limits`. A full scheduled batch can succeed while more work remains.
 
+Scheduled SQLite LRU ranking walks indexed ranges of trace IDs. Set
+`extensions.agentic.memory.quota.ranking_page_size` to an integer from 1 to
+10,000 (default 5,000) to bound each new range of physical IDs. Each query
+also considers the oldest candidates from earlier ranges, up to the current
+eviction allowance (400 by default). Smaller ranges give other work more
+opportunities to run. The eviction order, byte budget and per-tick removal
+limit stay the same.
+
 At 10,004 traces within the byte budget, the default count cap removes four eligible
 records. If protected or pending records prevent reaching the target,
 the runner returns `success: false`, `reason: :quota_blocked` and
 `within_limits: false`. The `evicted` count includes completed removals.
 Explicit, authorized erasure remains available independently of quotas.
 
-SQLite checks the visible count, content bytes and eligible records inside
-one write transaction. Count removals credit their actual bytes before any
+Scheduled SQLite checks rank from a read snapshot. If another writer changes
+the database before deletion, the actor rolls back the batch and reports
+`deferred` with `reason: :writer_busy`. The next scheduled wake ranks the
+current records again. Count removals credit their actual bytes before any
 additional records are selected. Byte-only eviction skips empty content.
 The actor leaves staged writes, deletes and coactivations for
 their original writer. Uncommitted inserts can leave an overage until the next

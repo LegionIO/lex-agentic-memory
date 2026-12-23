@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'logger'
+require 'stringio'
 require 'legion/extensions/agentic/memory/trace/sqlite_context'
 
 RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidation, '#enforce_quota' do
@@ -32,9 +34,51 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
     ids
   end
 
-  def with_quota(policy: :lru, limit: 2, size: 2, bytes: nil, &)
-    config = { quota: { max_traces: limit, max_bytes: bytes, eviction: policy }.compact, trace: { local_batch_size: size } }
+  def with_quota(policy: :lru, limit: 2, size: 2, bytes: nil, page_size: nil, &)
+    config = { quota: { max_traces: limit, max_bytes: bytes, eviction: policy, ranking_page_size: page_size }.compact, trace: { local_batch_size: size } }
     Legion::Settings.with_overlay({ extensions: { agentic: { memory: config } } }, &)
+  end
+
+  it 'keeps the globally oldest traces from separate pages eligible and seeks across sparse IDs' do
+    ids = seed(count: 7)
+    rows = Legion::Data::Model::Local::Memory::Trace.on(database: db)
+    ids.zip([4, 0, 6, 1, 5, 2, 3]).each do |id, seconds|
+      rows.where(trace_id: id).update(last_reinforced: (Time.utc(2026, 1, 1) + seconds).iso8601(6))
+    end
+    rows.where(trace_id: ids.drop(3)).update(id: Sequel[:id] + 1_000_000_000)
+    io = StringIO.new
+    logger = Logger.new(io)
+    db.loggers << logger
+    with_quota(limit: 4, size: 3, page_size: 2) do
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 3, within_limits: true)
+    end
+    expect(rows.select_map(:trace_id)).to match_array(ids.values_at(0, 2, 4, 6))
+    # Four occupied ID ranges, with previous winners carried into the last three.
+    expect(io.string.lines.grep(/UNION ALL/).size).to eq(3)
+  ensure
+    db.loggers.delete(logger) if logger
+  end
+
+  it 'shares one eviction allowance across count and byte ranking on one-row pages' do
+    ids = seed_payloads(payloads: ['', 'é', 'aa', '漢', 'xyz', 'zz'])
+    with_quota(limit: 4, size: 4, bytes: 6, page_size: 1) do
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 4, within_limits: true)
+    end
+    expect(store_class.new.all_traces.map { |row| row[:trace_id] }).to match_array(ids.last(2))
+  end
+
+  it 'validates the page size only for scheduled LRU selection' do
+    ids = seed(count: 4)
+    [0, 1.5, 10_001].each do |invalid|
+      with_quota(page_size: invalid) do
+        expect { runner.enforce_quota(scheduled: true) }.to raise_error(ArgumentError, /quota.ranking_page_size/)
+      end
+    end
+    expect(store_class.new.all_traces.map { |row| row[:trace_id] }).to match_array(ids)
+    with_quota(policy: :lowest_confidence, limit: 3, page_size: 0) do
+      expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 1)
+    end
+    with_quota(page_size: 0) { expect(runner.enforce_quota).to include(success: true, evicted: 1) }
   end
 
   it 'measures exact stored content bytes and skips empty traces for byte-only overage' do
@@ -64,7 +108,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
 
   it 'bounds byte-only eviction per scheduled tick and resumes from current storage after restart' do
     ids = seed_payloads(payloads: %w[a b c d e f])
-    with_quota(limit: 10, bytes: 1) do
+    with_quota(limit: 10, bytes: 1, page_size: 1) do
       expect(runner.enforce_quota(scheduled: true)).to include(success: true, evicted: 2, within_limits: false)
       fresh = store_class.new
       expect(fresh.total_bytes).to eq(4)
@@ -105,7 +149,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
     writer.write_trace(trace: writer.trace(trace_id: first).merge(trace_type: :firmware))
     writer.write_trace(trace: writer.trace(trace_id: second).merge(unresolved: true))
     writer.flush
-    with_quota(limit: 10, bytes: 1) do
+    with_quota(limit: 10, bytes: 1, page_size: 1) do
       options = { store: mine, agent_id: 'local', identity: 'a', scheduled: true }
       expect(runner.enforce_quota(**options)).to include(success: false, reason: :quota_blocked, evicted: 1)
       expect(runner.enforce_quota(**options)).to include(success: false, reason: :quota_blocked, evicted: 0)
@@ -198,7 +242,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
     seed(count: stamps.size).zip(stamps).each { |id, stamp| rows.where(trace_id: id).update(last_reinforced: stamp) }
     order = store_class.new.all_traces.sort_by { |trace| [trace[:last_reinforced] || Time.at(0), trace[:trace_id]] }
     ids = order.map { |row| row[:trace_id] }
-    with_quota(limit: 1, size: 1) do
+    with_quota(limit: 1, size: 1, page_size: 2) do
       (ids.size - 1).times do
         expect(runner.enforce_quota(scheduled: true)).to include(evicted: 1)
         ids.shift

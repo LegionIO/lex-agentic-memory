@@ -3,6 +3,8 @@
 ## [0.2.8] - 2026-12-23
 
 ### Added
+- Stagger the quota timer by 15 seconds at startup to reduce contention with tier migration and decay. Set `extensions.agentic.memory.quota.initial_delay_seconds` to zero to opt out. The normal 300-second interval and eviction rules are unchanged.
+- Rank scheduled SQLite LRU candidates in smaller queries. Configure `extensions.agentic.memory.quota.ranking_page_size` from 1 to 10,000 physical IDs per query, with a default of 5,000.
 - Expose the active public agent ID to local producers through `Trace.bound_agent_id`. It returns nil during shutdown and after a binding, configuration or database change until a valid host binding is available.
 - Return `support_ids` on established inferred needs and opportunities so stricter goal policies can count only qualifying observations. Preserve the full `evidence_ids` for withdrawal.
 - Let background dreams request a bounded public SQLite view. Rotate older records across restarts, include recent work and linked neighbors, and read earlier agenda proposals separately in chronological order.
