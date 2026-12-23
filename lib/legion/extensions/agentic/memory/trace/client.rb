@@ -21,8 +21,10 @@ module Legion
               @default_store = store
             end
 
-            def store(**)
-              default_store
+            def store(window: nil, resume: false, **)
+              return default_store unless window == :dream && !@default_store
+
+              @dream_store = Legion::Extensions::Agentic::Memory::Trace.dream_store(previous: @dream_store, resume: resume)
             end
           end
         end

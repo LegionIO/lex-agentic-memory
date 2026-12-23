@@ -63,7 +63,7 @@ module Legion
               # is distinct from that legacy log envelope.
               def self.operational_trace?(trace:, **)
                 return true if trace[:trace_type].to_s == 'operational_fault'
-                return false unless trace[:trace_type].to_s == 'episodic' && trace[:origin].to_s == 'direct_experience' && trace[:unresolved] == true
+                return false unless trace[:trace_type].to_s == 'episodic' && trace[:origin].to_s == 'direct_experience'
 
                 tags = trace[:domain_tags]
                 return false unless tags.is_a?(Array) && tags.size == 2 && tags.first == 'error' && !private_tags?(tags: tags)
@@ -71,8 +71,17 @@ module Legion
                 message = trace[:content_payload] || trace[:content]
                 return false unless message.is_a?(String) && !message.empty? && message.valid_encoding?
 
+                # Earlier logger rows can be marked resolved while retaining the
+                # exception and its backtrace. Mirror the SQLite history filter.
+                return tags.last == 'unknown' && legacy_stack?(message: message) unless trace[:unresolved] == true
+
                 tags.last == (message[/\A\[([^\]]+)\]/, 1] || 'unknown').downcase
               end
+
+              def self.legacy_stack?(message:)
+                message.match?(/\A[A-Z]\w*:/) && message.include?("\n") && message.match?(/\.rb:\d+:in /)
+              end
+              private_class_method :legacy_stack?
 
               def self.private_tags?(tags:, **)
                 Array(tags).any? { |tag| tag.to_s.match?(/\A(?:partner|owner):/i) }

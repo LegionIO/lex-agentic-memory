@@ -28,6 +28,7 @@ module Legion
               topic_relevance: 0.95, cue_relevance: 0.8
             },
             work_repository:   { max_pending_scan: 8 },
+            dream_window:      { history_limit: 256, recent_limit: 64, association_limit: 80, agenda_page_size: 64 },
             quota:             { max_traces: 10_000, max_bytes: 52_428_800, eviction: :lru, estimated_traces_per_kib: 10, interval_seconds: 300 },
             batch_decay:       { rate: 0.999, min_confidence: 0.01, interval_hours: 1 },
             error_tracer:      {

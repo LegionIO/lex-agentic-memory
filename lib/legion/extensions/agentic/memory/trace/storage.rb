@@ -150,6 +150,37 @@ module Legion
               store if store.bound_to?(database: source[:database])
             end
 
+            # Use the same authoritative binding as scheduled maintenance. A
+            # partial view must never replace a complete store or pending edits.
+            def dream_store(previous:, resume:, **)
+              if resume
+                return previous if previous.equal?(cached_store)
+                return previous if previous.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store) && previous.dream_window_current?
+
+                return
+              end
+
+              config = Legion::Extensions::Agentic::Memory.settings
+              return shared_store unless config[:trace_store].to_s == 'local' && local_data_connected?
+
+              source = timer_source(store: nil)
+              return unless source
+              return source[:store] if source[:store]
+
+              binding = @binding.get
+              source[:config] = binding.config
+              current = lambda do
+                @binding.get.boot.equal?(binding.boot) &&
+                  current_timer?(source: source, partition: source[:primary], binding: binding, boot: nil)
+              end
+              return unless current.call
+
+              store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(
+                partition_id: source[:primary], selection: { dream: current, links: true }
+              )
+              store if store.bound_to?(database: source[:database]) && current.call
+            end
+
             def last_maintenance_summary(agent_id: Legion::Extensions::Agentic::Memory.settings[:agent_id], generation: nil, **)
               current = @binding.get
               unless generation.nil?

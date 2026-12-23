@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.8] - 2026-12-23
+
+### Added
+- Let background dreams request a bounded public SQLite view. Rotate older records across restarts, include recent work and linked neighbors, and read earlier agenda proposals separately in chronological order.
+- Commit the dream cursor, coactivations and agenda writes together. Reject stale windows when the partition, selected evidence or cursor changes.
+
+### Fixed
+- Exclude resolved Ruby exception stacks in the historical two-tag logger format from ordinary recall. Preserve the stored records, tagged issues and structured observations.
+- Add two local SQLite indexes for agenda queries and link cleanup. Use physical IDs for scoped quota deletion and skip empty link lists when removing stale references.
+
 ## [0.2.7] - 2026-12-23
 
 ### Fixed

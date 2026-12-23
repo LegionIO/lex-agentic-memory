@@ -4,7 +4,7 @@ Memory storage, retrieval and consolidation under `Legion::Extensions::Agentic::
 
 ## Overview
 
-`lex-agentic-memory` 0.2.7 provides agent-scoped trace storage, partner
+`lex-agentic-memory` 0.2.8 provides agent-scoped trace storage, partner
 knowledge, a session diary and private work reservations.
 
 ## Sub-Modules
@@ -483,8 +483,10 @@ the flush reports `durable: false` and shutdown counts discarded occurrences.
 
 Existing unresolved direct-experience episodes in the old logger format
 remain stored and protected. Reads suppress plain-text rows with exactly
-the original `error` and derived component tags. Ordinary tagged records
-remain eligible for their usual scoped reads.
+the original `error` and derived component tags. Resolved records with the
+two tags `error` and `unknown` and a Ruby exception followed by stack frames
+are also omitted. Ordinary tagged records remain eligible for their usual
+scoped reads. These filters never delete or rewrite history.
 
 ## Scoped retrieval and decay
 
@@ -513,6 +515,38 @@ An empty ID list selects nothing. Duplicate IDs are reinforced only once.
 Decay derives cumulative age from persisted `last_reinforced` at the
 configured tick interval, which defaults to 60 seconds. An explicit `tick_count:` overrides age. Maintenance
 never increases strength.
+
+### Background dreams
+
+Use `client.store(window: :dream)` to sample a cold local SQLite partition.
+Each read includes a rotating page of older records, a recent tail and a
+bounded set of public neighbors. The client leaves the default shared store
+unloaded. An injected store, a warm full store and other configured backends
+retain their existing behavior. A plain `client.store` still returns a full store.
+
+| Setting under `extensions.agentic.memory.dream_window` | Default | Meaning |
+| --- | --- | --- |
+| `history_limit` | 256 | Physical records per rotating page, 1 to 400 |
+| `recent_limit` | 64 | Most recent records considered separately, 0 to 400 |
+| `association_limit` | 80 | Additional linked IDs to examine within the hop limit, 0 to 400 |
+| `agenda_page_size` | 64 | Records per agenda history query, 1 to 400 |
+
+Use the same view for reads, link edits and writes. Call
+`view.flush(source_ids: ids)` after selection to check the original evidence
+and advance the page with the staged writes. A failed transaction preserves
+the prior cursor. A journal retry can request the same view on that client
+with `client.store(window: :dream, resume: true)`. Discard a missing view
+or a `Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::StaleWindow`
+and reconsider the evidence on the next cycle.
+
+On a bounded view, `dream_agenda_traces(since: time, scopes: [scope])`
+streams public semantic proposals in chronological order from the inclusive
+timestamp. Pass `since: nil` for the beginning, `newest: true` for reverse
+order and include `nil` in `scopes` only when reading legacy unscoped proposals.
+Omitting the scope list reads all public proposals in that partition. A
+complete store returns nil so callers can use its existing collection.
+The local migration adds partial indexes for agenda history and nonempty
+trace references. It leaves the underlying records and existing cursors intact.
 
 ### Background maintenance
 

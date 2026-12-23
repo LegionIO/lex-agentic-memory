@@ -26,7 +26,7 @@ module Legion
               def initialize(database:, partition_id:, kind:, limit:, **)
                 Legion::Extensions::Agentic::Memory::Validation.identifier!(value: partition_id, name: :partition_id)
                 Legion::Extensions::Agentic::Memory::Validation.integer!(value: limit, name: :local_batch_size)
-                raise ArgumentError, 'invalid maintenance kind' unless %i[decay tier].include?(kind)
+                raise ArgumentError, 'invalid maintenance kind' unless %i[decay tier dream].include?(kind)
 
                 require 'legion/extensions/agentic/memory/trace/models/trace'
                 require 'legion/extensions/agentic/memory/trace/models/maintenance_cursor'

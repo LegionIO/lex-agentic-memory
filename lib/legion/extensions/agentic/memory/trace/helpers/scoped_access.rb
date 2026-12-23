@@ -89,6 +89,10 @@ module Legion
               end
 
               def flush_public_store(store:, agent_id:, identity:)
+                # Dream commits links and its page cursor together after
+                # verifying the selected sources, not during an association walk.
+                return if local_view?(store: store) && store.dream_window_current?
+
                 store.flush if agent_id.nil? && identity.nil?
               end
             end

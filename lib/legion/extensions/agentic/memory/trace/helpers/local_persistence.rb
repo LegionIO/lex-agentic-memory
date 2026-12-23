@@ -50,6 +50,7 @@ module Legion
             # explicit deletes, dirty fields and link increments cross a flush.
             module LocalPersistence
               class WriteConflict < StandardError; end
+              class StaleWindow < WriteConflict; end
 
               TIMESTAMPS = %i[created_at last_reinforced last_decayed].freeze
 
@@ -59,20 +60,19 @@ module Legion
 
               def pending_changes?(**) = @view.get.pending?
 
-              def save_to_local(**)
+              def save_to_local(source_ids: [], **)
                 return false unless @local_db
 
                 db = @local_db
-                unless Legion::Extensions::Agentic::Memory::Trace.current_binding?(store: self)
-                  raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict, 'local connection changed'
-                end
-                return true unless pending_changes?
+                ensure_binding!
+                return true unless pending_changes? || @selection[:dream]
 
                 policy = Legion::Extensions::Agentic::Memory.settings[:trace]
                 Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
                 rows = @scope.rows(db: db)
                 saved = db.transaction(mode: :immediate, savepoint: true) do
                   publish_committed_maintenance!
+                  advance_dream_page!(db: db, rows: rows, source_ids: source_ids) if @selection[:dream]
                   # Capture after SQLite admits the writer. No SQL or user
                   # callbacks run inside the atomic publication.
                   snapshot = @view.update do |current|
@@ -111,9 +111,7 @@ module Legion
                 return unless @local_db
                 return if @selection[:trace_ids] == []
 
-                unless Legion::Extensions::Agentic::Memory::Trace.current_binding?(store: self)
-                  raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict, 'local connection changed'
-                end
+                ensure_binding!
 
                 current = @view.get
                 raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict, 'cannot replace pending edits' if current.pending?
@@ -125,16 +123,7 @@ module Legion
                 rows = @scope.rows(db: @local_db)
                 rows = history_rows(rows: rows) unless @identity
                 @local_db.transaction do
-                  selected_rows(rows: rows).each do |row|
-                    trace = deserialize_trace_from_db(row)
-                    next if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
-
-                    traces[row[:trace_id]] = trace
-                    # Use the exact on-disk text for compare-and-set. Older
-                    # installations wrote timestamps without an offset.
-                    TIMESTAMPS.each { |field| row[field] = row.delete(:"raw_#{field}") }
-                    persisted[row[:trace_id]] = row.freeze
-                  end
+                  load_selected_rows(rows: rows, traces: traces, persisted: persisted)
                   restrict_links(rows: rows, batch_size: batch_size, traces: traces) unless @selection[:maintenance_ids]
                   if @selection.empty? || @selection[:links]
                     load_local_associations(db: @local_db, batch_size: batch_size, traces: traces, associations: associations)
@@ -168,18 +157,46 @@ module Legion
 
               private
 
+              def ensure_binding!
+                return ensure_current_window! if @selection[:dream]
+                return if Legion::Extensions::Agentic::Memory::Trace.current_binding?(store: self)
+
+                raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict, 'local connection changed'
+              end
+
+              def load_selected_rows(rows:, traces:, persisted:)
+                read = lambda do |row|
+                  trace = deserialize_trace_from_db(row)
+                  next if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
+
+                  traces[row[:trace_id]] = trace
+                  # Use the exact on-disk text for compare-and-set. Older
+                  # installations wrote timestamps without an offset.
+                  TIMESTAMPS.each { |field| row[field] = row.delete(:"raw_#{field}") }
+                  persisted[row[:trace_id]] = row.freeze
+                end
+                return selected_rows(rows: rows).each(&read) unless @selection[:dream]
+
+                inputs = dream_inputs(rows: rows)
+                selected_rows(rows: dream_rows(rows: inputs)).each(&read)
+                load_dream_links(rows: inputs, traces: traces, &read)
+              end
+
               # Suppress historical log messages before ranking or limiting.
               # Quota still counts these protected rows in their original scope.
               def history_rows(rows:)
                 rows.where(Sequel.lit(<<~SQL))
-                  CASE WHEN trace_type = 'episodic' AND origin = 'direct_experience' AND unresolved = 1
+                  CASE WHEN trace_type = 'episodic' AND origin = 'direct_experience'
                             AND json_valid(domain_tags) AND length(content) > 0 THEN
                     NOT (json_array_length(domain_tags) = 2 AND json_extract(domain_tags, '$[0]') = 'error'
                          AND CASE WHEN json_valid(content) THEN json_type(content) NOT IN ('array', 'object') ELSE 1 END
-                         AND json_extract(domain_tags, '$[1]') = CASE
-                           WHEN substr(content, 1, 1) = '[' AND instr(content, ']') > 2
-                             THEN lower(substr(content, 2, instr(content, ']') - 2))
-                           ELSE 'unknown' END)
+                         AND ((unresolved = 1 AND json_extract(domain_tags, '$[1]') = CASE
+                                WHEN substr(content, 1, 1) = '[' AND instr(content, ']') > 2
+                                  THEN lower(substr(content, 2, instr(content, ']') - 2))
+                                ELSE 'unknown' END)
+                              OR (json_extract(domain_tags, '$[1]') = 'unknown' AND content GLOB '[A-Z]*:*'
+                                  AND substr(content,1,instr(content,':') - 1) NOT GLOB '*[^A-Za-z0-9_]*'
+                                  AND instr(content, char(10)) > 0 AND content GLOB '*.rb:[0-9]*:in *')))
                   ELSE 1 END
                 SQL
               end
@@ -247,6 +264,7 @@ module Legion
 
               def load_local_associations(db:, batch_size:, traces:, associations:)
                 rows = Legion::Data::Model::Local::Memory::Association.on(database: db).where(partition_id: @partition_id)
+                rows = rows.where(trace_id_b: traces.keys) if @selection[:dream]
                 if @selection.empty?
                   rows.each { |row| load_association_row(row: row, traces: traces, associations: associations) }
                 else
@@ -303,7 +321,10 @@ module Legion
 
                 links = Legion::Data::Model::Local::Memory::Association.on(database: db).where(partition_id: @partition_id)
                 trace_ids.each_slice(batch_size) do |batch|
-                  visible = rows.where(trace_id: batch).select_hash(:trace_id, :id)
+                  # Look up physical IDs using the unique trace index. The
+                  # scoped relation still authorizes every selected row.
+                  physical_ids = Legion::Data::Model::Local::Memory::Trace.on(database: db).where(trace_id: batch).select(:id)
+                  visible = rows.where(id: physical_ids).select_hash(:trace_id, :id)
                   unless ranked || view.delete_owner
                     visible.each do |id, physical|
                       next if view.rows[id]&.fetch(:id) == physical
@@ -322,7 +343,7 @@ module Legion
                   end
 
                   links.where(Sequel.|({ trace_id_a: ids }, { trace_id_b: ids })).delete
-                  unless rows.where(trace_id: ids).delete == ids.size
+                  unless rows.where(id: visible.values).delete == ids.size
                     raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict,
                           'trace deletion not acknowledged'
                   end
@@ -332,6 +353,9 @@ module Legion
               end
 
               def remove_deleted_references(rows:, ids:, changes:, view:)
+                # Match the partial index in the local memory migration. No
+                # reference can be present in a row containing only empty lists.
+                rows = rows.where(Sequel.lit("associated_traces != '[]' OR child_ids != '[]' OR parent_id IS NOT NULL"))
                 %i[associated_traces child_ids].each do |field|
                   references = rows.where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(?) WHERE value IN ?)', Sequel.identifier(field), ids))
                   references.select(:trace_id, field).each do |row|

@@ -167,15 +167,15 @@ module Legion
                 eligible = Legion::Extensions::Agentic::Memory::Trace::Quota.evictable_rows(rows: rows)
                 eligible = eligible.exclude(trace_id: protected_ids.to_a) unless protected_ids.empty?
                 eligible = eligible.where(stored_bytes >= 1) if positive_only
-                order = eviction == :lru ? reinforcement_order(db: rows.db) : [Sequel.function(:coalesce, :confidence, 0.0)]
+                order = eviction == :lru ? timestamp_order(db: rows.db, field: :last_reinforced) : [Sequel.function(:coalesce, :confidence, 0.0)]
                 eligible.order(*order, :trace_id).limit(limit).select_map([:trace_id, stored_bytes.as(:payload_bytes)])
               end
 
               # Legacy SQLite rows use local wall time, newer rows carry an
               # offset. Compare whole seconds and fractions separately because
               # SQLite's date functions round away sub-millisecond differences.
-              def reinforcement_order(db:)
-                stamp = Sequel.function(:coalesce, :last_reinforced, Time.at(0).utc.iso8601(6))
+              def timestamp_order(db:, field:)
+                stamp = Sequel.function(:coalesce, field, Time.at(0).utc.iso8601(6))
                 whole = Sequel.function(:substr, stamp, 1, 19)
                 zone = Sequel.function(:substr, stamp, -6)
                 fraction = Sequel.function(:substr, stamp, 20, 7)

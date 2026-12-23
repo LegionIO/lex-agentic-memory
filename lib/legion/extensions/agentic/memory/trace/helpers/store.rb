@@ -11,6 +11,7 @@ require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
 require 'legion/extensions/agentic/memory/trace/helpers/trace_receipt'
 require 'legion/extensions/agentic/memory/trace/helpers/maintenance'
 require 'legion/extensions/agentic/memory/trace/helpers/maintenance_window'
+require 'legion/extensions/agentic/memory/trace/helpers/dream_window'
 require 'legion/extensions/agentic/memory/trace/helpers/store_compatibility'
 
 module Legion
@@ -28,6 +29,7 @@ module Legion
 
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::Maintenance
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::MaintenanceWindow
+              include Legion::Extensions::Agentic::Memory::Trace::Helpers::DreamWindow
 
               attr_reader :partition_id, :identity
 
@@ -39,6 +41,7 @@ module Legion
                 @partition_id = @scope.agent_id
                 @identity = @scope.identity
                 @selection = selection
+                prepare_dream_window if @selection[:dream]
                 @cursors = Concurrent::Map.new
                 policy = Legion::Extensions::Agentic::Memory.settings[:trace]
                 Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
@@ -185,8 +188,10 @@ module Legion
                 traces_by_type(type: :firmware)
               end
 
-              def flush(**)
-                save_to_local
+              def flush(source_ids: [], **)
+                return save_to_local unless @selection[:dream]
+
+                save_to_local(source_ids: source_ids)
               end
 
               # Legacy snapshot callers supply their array positionally.
