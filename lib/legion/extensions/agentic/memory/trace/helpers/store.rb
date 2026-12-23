@@ -188,10 +188,10 @@ module Legion
                 traces_by_type(type: :firmware)
               end
 
-              def flush(source_ids: [], **)
+              def flush(source_ids: [], before_trace_id: nil, **)
                 return save_to_local unless @selection[:dream]
 
-                save_to_local(source_ids: source_ids)
+                save_to_local(source_ids: source_ids, before_trace_id: before_trace_id)
               end
 
               # Legacy snapshot callers supply their array positionally.

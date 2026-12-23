@@ -70,6 +70,39 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, 'local dream 
     expect(records.cached_store).to be_nil
   end
 
+  it 'retains every unreviewed suffix including a short final page and a restart with a smaller prompt' do
+    24.times { |index| add(id: "work-#{index}") }
+    reviewed = []
+    Legion::Settings.with_overlay(extensions: { agentic: { memory: { dream_window: { history_limit: 4 } } } }) do
+      24.times do
+        reader = described_class.new
+        current = reader.store(window: :dream, history_limit: 2)
+        ids = current.dream_history_ids
+        expect(ids.size).to be_between(1, 2)
+        reviewed << ids.first
+        current.flush(source_ids: [ids.first], before_trace_id: ids[1])
+        saved = checkpoint
+        reader.store(window: :dream, resume: true).flush(source_ids: [ids.first], before_trace_id: ids[1])
+        expect(checkpoint).to eq(saved)
+        records.reset_store!
+      end
+    end
+    expect(reviewed).to eq(Array.new(24) { |index| "work-#{index}" })
+    expect(checkpoint).to include(last_id: nil, high_water: nil)
+  end
+
+  it 'applies the configured cap and never lets recent or linked records advance the backlog' do
+    6.times { |index| add(id: "work-#{index}") }
+    [nil, 0, 99].each do |limit|
+      current = client.store(window: :dream, history_limit: limit)
+      expect(current.dream_history_ids).to eq(%w[work-0 work-1])
+      expect { current.flush(before_trace_id: 'work-5') }.to raise_error(conflict)
+      expect(checkpoint).to be_nil
+    end
+    expect { client.store(window: :dream, history_limit: -1) }.to raise_error(ArgumentError, /history_limit/)
+    expect(client.store.dream_history_ids).to be_nil
+  end
+
   it 'advances across protected, generated and legacy diagnostic records without erasing the underlying rows' do
     add(id: 'owned', tags: ['partner:someone'])
     add(id: 'logger', tags: %w[error unknown], payload: "RuntimeError: explanation\n src/example.rb:23:in 'go'")

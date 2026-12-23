@@ -60,7 +60,7 @@ module Legion
 
               def pending_changes?(**) = @view.get.pending?
 
-              def save_to_local(source_ids: [], **)
+              def save_to_local(source_ids: [], before_trace_id: nil, **)
                 return false unless @local_db
 
                 db = @local_db
@@ -72,7 +72,7 @@ module Legion
                 rows = @scope.rows(db: db)
                 saved = db.transaction(mode: :immediate, savepoint: true) do
                   publish_committed_maintenance!
-                  advance_dream_page!(db: db, rows: rows, source_ids: source_ids) if @selection[:dream]
+                  advance_dream_page!(db: db, rows: rows, source_ids: source_ids, before_trace_id: before_trace_id) if @selection[:dream]
                   # Capture after SQLite admits the writer. No SQL or user
                   # callbacks run inside the atomic publication.
                   snapshot = @view.update do |current|

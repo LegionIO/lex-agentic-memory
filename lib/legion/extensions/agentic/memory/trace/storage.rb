@@ -152,7 +152,7 @@ module Legion
 
             # Use the same authoritative binding as scheduled maintenance. A
             # partial view must never replace a complete store or pending edits.
-            def dream_store(previous:, resume:, **)
+            def dream_store(previous:, resume:, history_limit: nil, **)
               if resume
                 return previous if previous.equal?(cached_store)
                 return previous if previous.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store) && previous.dream_window_current?
@@ -176,7 +176,7 @@ module Legion
               return unless current.call
 
               store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(
-                partition_id: source[:primary], selection: { dream: current, links: true }
+                partition_id: source[:primary], selection: { dream: current, links: true, history_limit: history_limit }
               )
               store if store.bound_to?(database: source[:database]) && current.call
             end

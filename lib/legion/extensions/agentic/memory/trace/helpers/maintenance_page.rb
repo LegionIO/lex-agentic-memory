@@ -46,14 +46,17 @@ module Legion
 
               # Keep the scheduling timestamp strictly increasing so it also
               # identifies stale pages across pass boundaries and clock changes.
-              def advance!(**)
+              def advance!(before_id: nil, **)
                 return false unless local_data_connected? && local_data_connection.equal?(@cursors.db)
                 return true unless @high_water
+                return false if before_id && (@key[:kind] != 'dream' || !ids.include?(before_id))
 
                 @cursors.insert_conflict(target: %i[partition_id kind]).insert(@key) if @last_advance.zero?
                 now = ::Process.clock_gettime(::Process::CLOCK_REALTIME, :microsecond)
+                # Preserve the unreviewed suffix even on a short final page.
+                position = before_id ? before_id - 1 : (ids.last if more?)
                 @cursors.where(@key).where(last_advance: @last_advance).update(
-                  last_id: more? ? ids.last : nil, high_water: more? ? @high_water : nil, last_advance: [now, @last_advance + 1].max
+                  last_id: position, high_water: position ? @high_water : nil, last_advance: [now, @last_advance + 1].max
                 ) == 1
               end
             end

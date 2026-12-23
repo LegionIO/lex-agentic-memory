@@ -5,6 +5,7 @@
 ### Added
 - Let background dreams request a bounded public SQLite view. Rotate older records across restarts, include recent work and linked neighbors, and read earlier agenda proposals separately in chronological order.
 - Commit the dream cursor, coactivations and agenda writes together. Reject stale windows when the partition, selected evidence or cursor changes.
+- Retain unreviewed records when a dream can use only part of its page. A smaller prompt no longer leaves the same lower-ranked observations behind every cycle.
 
 ### Fixed
 - Exclude resolved Ruby exception stacks in the historical two-tag logger format from ordinary recall. Preserve the stored records, tagged issues and structured observations.

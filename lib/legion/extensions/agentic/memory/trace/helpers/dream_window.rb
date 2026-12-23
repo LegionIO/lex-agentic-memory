@@ -16,6 +16,17 @@ module Legion
                 @selection[:dream]&.call && Legion::Extensions::Agentic::Memory::Trace.current_binding?(store: self)
               end
 
+              # Give the selector a fair starting point in the rotating page.
+              # Recent and linked records must not advance this cursor.
+              def dream_history_ids(**)
+                return unless @selection[:dream]
+                return [] unless @dream_page
+
+                ensure_current_window!
+                names = @view.get.rows.values.to_h { |row| [row[:id], row[:trace_id]] }
+                @dream_page.ids.filter_map { |id| names[id]&.dup }
+              end
+
               # Agenda history has its own chronological cursor in Imagination.
               # Load one page at a time without holding a checkout across a yield.
               def dream_agenda_traces(since:, newest: false, scopes: nil, **)
@@ -52,7 +63,12 @@ module Legion
                 config = Legion::Extensions::Agentic::Memory.settings
                 Legion::Extensions::Agentic::Memory::Validation.dream_window!(window: config[:dream_window])
                 Legion::Extensions::Agentic::Memory::Validation.trace_query!(trace_query: config[:trace_query])
-                @window_limits = config[:dream_window].merge(max_hops: config[:trace_query][:max_hops]).freeze
+                limit = @selection[:history_limit]
+                raise ArgumentError, 'history_limit must be a nonnegative integer' unless limit.nil? || (limit.is_a?(Integer) && limit >= 0)
+
+                limits = config[:dream_window].merge(max_hops: config[:trace_query][:max_hops])
+                limits[:history_limit] = [limits[:history_limit], limit].min if limit&.positive?
+                @window_limits = limits.freeze
               end
 
               def dream_rows(rows:)
@@ -108,13 +124,19 @@ module Legion
                 raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::StaleWindow, 'dream evidence changed'
               end
 
-              def advance_dream_page!(db:, rows:, source_ids:)
+              def advance_dream_page!(db:, rows:, source_ids:, before_trace_id:)
                 ensure_current_window!
                 validate_dream_sources!(rows: rows, source_ids: source_ids)
                 page = @dream_page
                 return unless page
 
-                raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::StaleWindow, 'dream page changed' unless page.advance!
+                if before_trace_id
+                  before_id = @view.get.rows[before_trace_id]&.fetch(:id)
+                  raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::StaleWindow, 'unknown dream trace' unless before_id
+                end
+                unless page.advance!(before_id: before_id)
+                  raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::StaleWindow, 'dream page changed'
+                end
 
                 db.after_commit(savepoint: true) { @dream_page = nil if @dream_page.equal?(page) }
               end

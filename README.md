@@ -531,6 +531,14 @@ retain their existing behavior. A plain `client.store` still returns a full stor
 | `association_limit` | 80 | Additional linked IDs to examine within the hop limit, 0 to 400 |
 | `agenda_page_size` | 64 | Records per agenda history query, 1 to 400 |
 
+Supply a positive `history_limit:` to `client.store(window: :dream)` to
+lower the rotating page size for a smaller prompt. Zero or nil keeps the
+configured size. `view.dream_history_ids` lists the visible records on that
+page in physical order. If the prompt fills before the page is consumed,
+pass `before_trace_id:` to `view.flush` with the first eligible record left
+over. The next page resumes at that record, including after a restart.
+Recent and linked records outside the rotating page cannot move this cursor.
+
 Use the same view for reads, link edits and writes. Call
 `view.flush(source_ids: ids)` after selection to check the original evidence
 and advance the page with the staged writes. A failed transaction preserves
