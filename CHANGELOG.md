@@ -9,6 +9,7 @@
 - Retain unreviewed records when a dream can use only part of its page. A smaller prompt no longer leaves the same lower-ranked observations behind every cycle.
 
 ### Fixed
+- Keep diagnostic status available while SQLite checks its schema and the error hook computes a fault identifier. A concurrent drain can retry after setup finishes.
 - Preserve independent support for an observed need when a matching tentative assertion repeats in the same conversation or the evidence history fills up.
 - Exclude resolved Ruby exception stacks in the historical two-tag logger format from ordinary recall. Preserve the stored records, tagged issues and structured observations.
 - Add two local SQLite indexes for agenda queries and link cleanup. Use physical IDs for scoped quota deletion and skip empty link lists when removing stale references.

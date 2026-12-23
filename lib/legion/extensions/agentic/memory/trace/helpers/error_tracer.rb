@@ -19,18 +19,25 @@ module Legion
                 include Legion::Logging::Helper
 
                 def setup(**)
-                  @lock.synchronize do
+                  return if active?
+
+                  # Opening the store probes its SQLite schema. Reserve this
+                  # lifecycle step without holding the hook lock over a query.
+                  with_drain do
                     return if active?
 
                     config = Legion::Extensions::Agentic::Memory.settings
                     Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: config[:error_tracer])
-                    @store = Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorStore.new(config: config)
-                    @pending = {}
-                    @dropped = 0
-                    @last_flush = nil
-                    @closing = false
+                    store = Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorStore.new(config: config)
                     register_logging_hooks
-                    @active = true
+                    @lock.synchronize do
+                      @store = store
+                      @pending = {}
+                      @dropped = 0
+                      @last_flush = nil
+                      @closing = false
+                      @active = true
+                    end
                   end
                 end
 
@@ -159,16 +166,17 @@ module Legion
                 def record_trace(level:, event:)
                   return unless active? && event.is_a?(Hash)
 
+                  store = @store
                   without_recursion do
                     config = Legion::Extensions::Agentic::Memory.settings
                     Legion::Extensions::Agentic::Memory::Validation.error_tracer!(error_tracer: config[:error_tracer])
                     policy = config[:error_tracer]
                     fields = technical_fields(level: level, event: event, limit: policy[:debounce_prefix_length])
+                    id = store.key(fields: fields)
                     now = Time.now.to_i
                     @lock.synchronize do
-                      next if @closing
+                      next if @closing || !store.equal?(@store)
 
-                      id = @store.key(fields: fields)
                       prior = @pending[id]
                       if !@store.current?(config: config) || (!prior && @pending.size >= policy[:cleanup_threshold])
                         @dropped += 1

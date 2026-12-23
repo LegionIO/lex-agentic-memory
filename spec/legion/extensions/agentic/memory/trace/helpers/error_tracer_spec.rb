@@ -37,6 +37,34 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     Legion::Logging::Hooks.fire(level, marker, payload)
   end
 
+  it 'keeps status available while SQLite readiness and fault identifiers are computed' do
+    described_class.shutdown
+    tracer = described_class
+    observed = []
+    logger = Object.new
+    logger.define_singleton_method(:info) do |sql|
+      next unless sql.match?(/SELECT .*LIMIT 0/i)
+
+      observed << tracer.status[:active]
+      observed << tracer.shutdown[:reason]
+    end
+    db.loggers << logger
+    tracer.setup
+    db.loggers.delete(logger)
+    expect(observed).to eq([false, :busy, false, :busy])
+    expect(tracer.active?).to be(true)
+
+    store = tracer.instance_variable_get(:@store)
+    allow(store).to receive(:key).and_wrap_original do |method, **fields|
+      expect(tracer.status).to include(active: true, pending: 0)
+      method.call(**fields)
+    end
+    report
+    expect(tracer.status).to include(active: true, pending: 1)
+  ensure
+    db.loggers.delete(logger)
+  end
+
   it 'groups technical occurrences without retaining raw log data, starting a worker or replacing the logger' do
     original = Legion::Logging.method(:error)
     described_class.setup
