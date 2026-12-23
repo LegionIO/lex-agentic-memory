@@ -107,6 +107,36 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       expect(review(latest)[:hypotheses]).to contain_exactly(include(evidence_ids: [token(2), token(4)]))
     end
 
+    it 'distinguishes eligible support for inferred work from the full withdrawal history' do
+      %w[need opportunity].each do |kind|
+        inference = claim.merge(kind: kind, source: 'inferred', confidence: 0.86)
+        initial = observe(nil, inference)
+        expect(review(initial)[:hypotheses].first).not_to have_key(:support_ids)
+        observed = observe(initial, inference, event: 2, chat: other)
+        observed = observe(observed, inference.merge(confidence: 0.72), event: 3, chat: token('third'))
+        observed = observe(observed, inference.merge(source: 'explicit', confidence: 0.79), event: 4, chat: token('fourth'))
+        saved = round_trip(observed)
+        ids = (1..4).map { |event| token(event) }
+        settings[:partner_knowledge][:support_threshold] = 0.70
+        expect(review(saved)[:facts]).to contain_exactly(include(evidence_ids: ids, support_ids: ids.first(3)))
+        settings[:partner_knowledge][:support_threshold] = 0.80
+        expect(review(saved)[:facts]).to contain_exactly(include(evidence_ids: ids, support_ids: ids.first(2)))
+        expect(round_trip(saved)).to eq(observed)
+
+        confirmed = described_class.feedback(state: saved, scope: scope, id: saved[:entries].first[:id],
+                                             outcome: 'confirmed', evidence_id: token(5))
+        expect(review(confirmed)[:facts].first).not_to have_key(:support_ids)
+      end
+    end
+
+    it 'keeps the new work evidence field out of preferences and interests' do
+      %w[preference interest].each do |kind|
+        inference = claim.merge(kind: kind, source: 'inferred')
+        observed = observe(observe(nil, inference), inference, event: 2, chat: other)
+        expect(review(observed)[:facts].fetch(0)).not_to have_key(:support_ids)
+      end
+    end
+
     it 'applies smaller retention limits on accepted writes without weakening the replay check' do
       original = observe(nil, claim.merge(topic: 'tentative', source: 'inferred'))
       4.times { |i| original = observe(original, claim, event: i + 2, chat: token("chat #{i}")) }

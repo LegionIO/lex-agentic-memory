@@ -3,6 +3,7 @@
 ## [0.2.8] - 2026-12-23
 
 ### Added
+- Return `support_ids` on established inferred needs and opportunities so stricter goal policies can count only qualifying observations. Preserve the full `evidence_ids` for withdrawal.
 - Let background dreams request a bounded public SQLite view. Rotate older records across restarts, include recent work and linked neighbors, and read earlier agenda proposals separately in chronological order.
 - Commit the dream cursor, coactivations and agenda writes together. Reject stale windows when the partition, selected evidence or cursor changes.
 - Retain unreviewed records when a dream can use only part of its page. A smaller prompt no longer leaves the same lower-ranked observations behind every cycle.

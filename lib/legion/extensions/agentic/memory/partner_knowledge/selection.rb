@@ -15,13 +15,18 @@ module Legion
               return result unless state
 
               result[:episodes] = state[:episodes].reverse
+              work_kinds = %w[need opportunity]
               groups = state[:entries].group_by { |row| topic_key(row) }
               state[:entries].reverse_each do |row|
                 siblings = groups.fetch(topic_key(row))
                 item = describe_entry(row, policy: policy)
-                established = siblings.one? && established?(row: row, policy: policy)
+                support = qualifying_ids(row: row, policy: policy)
+                established = siblings.one? && established?(row: row, policy: policy, support: support)
                 if established
                   item[:approach] = row[:approach] if row.key?(:approach)
+                  # Executive can require more independent support than Memory.
+                  # Keep every retained ID available for a later withdrawal.
+                  item[:support_ids] = support if item[:source] == 'inferred' && work_kinds.include?(item[:kind])
                   result[:facts] << item
                 else
                   item[:reason] = siblings.one? ? 'needs_confirmation' : 'conflicting_values'
@@ -31,17 +36,16 @@ module Legion
               result
             end
 
-            def established?(row:, policy:)
+            def established?(row:, policy:, support:, **)
               # An inference must never override a direct statement, even if
               # the operator requires stronger confidence to use it as a fact.
-              return corroborated?(row, policy: policy) unless explicit?(row)
+              return support.size >= policy[:support_count] unless explicit?(row)
 
               row[:evidence].any? { |item| direct?(item) && item[:confidence] >= policy[:direct_threshold] }
             end
 
-            def corroborated?(row, policy:)
-              support = row[:evidence].count { |item| qualifying_inference?(evidence: item, policy: policy) }
-              support >= policy[:support_count]
+            def qualifying_ids(row:, policy:, **)
+              row[:evidence].filter_map { |item| item[:id] if qualifying_inference?(evidence: item, policy: policy) }
             end
 
             def describe_entry(row, policy:)

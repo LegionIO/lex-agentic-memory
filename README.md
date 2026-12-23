@@ -114,6 +114,10 @@ matching evidence at 0.7 or higher in two separate conversations.
 Each conversation contributes at most one vote. Direct evidence has priority,
 followed by qualifying inferences and then tentative observations. This order
 also applies when the evidence limit is reached.
+Established inferred needs and opportunities expose `support_ids` for the
+independent observations that meet the current `support_threshold`. The
+`evidence_ids` list still includes tentative observations for withdrawal. These
+selections are recomputed on read and require no snapshot changes.
 Conflicting values stay out of decisions until clarified. The scores
 describe extraction confidence, without granting permission to act.
 
