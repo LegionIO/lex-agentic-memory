@@ -606,6 +606,13 @@ The less recently serviced partition goes first. The other uses any
 remaining slots. The additional host partition never prunes rows or
 changes the configured store, quota limits or tier migration targets.
 
+Local producers can call `Trace.bound_agent_id` to read the current public
+agent ID without loading a store. The result is an immutable string or
+`nil` when no host is bound, shutdown is in progress, the configuration
+differs or SQLite has disconnected or changed. It never supplies a person,
+generation, database handle or default agent. Recheck the binding before
+committing an observation.
+
 Use `Trace.last_maintenance_summary(agent_id:, generation:)` with the
 host's process-local generation to read the completed batch counts. An
 empty or partially updated batch produces no new measurement. A matching

@@ -26,6 +26,48 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay'
 
   private :seed
 
+  it 'exposes only the current host agent ID without opening a shared store or probing SQLite again' do
+    expect(described_class.bound_agent_id).to be_nil
+    expect(described_class.bind_maintenance!(boot: boot)).to be(true)
+    expect(described_class).not_to receive(:shared_store)
+    expect(described_class).not_to receive(:local_database)
+    expect(described_class.bound_agent_id(identity: 'ignored', agent_id: 'wrong')).to eq('active')
+    expect(described_class.bound_agent_id).to be_frozen
+    config[:tenant_id] = 'different'
+    expect(described_class.bound_agent_id).to be_nil
+    config[:tenant_id] = nil
+    config[:trace_store] = :shared
+    expect(described_class.bound_agent_id).to be_nil
+    config[:trace_store] = :local
+    config[:agent_id] = 'wrong'
+    expect(described_class.bound_agent_id).to be_nil
+  end
+
+  it 'drops the host agent at shutdown or unbind and only returns the reloaded boot' do
+    client_settings = Legion::Settings[:client].dup
+    allow(Legion::Settings).to receive(:[]).with(:client).and_return(client_settings)
+    described_class.bind_maintenance!(boot: boot)
+    expect(described_class.bound_agent_id).to eq('active')
+    client_settings[:shutting_down] = true
+    expect(described_class.bound_agent_id).to be_nil
+    described_class.bind_maintenance!(boot: nil)
+    client_settings[:shutting_down] = false
+    expect(described_class.bound_agent_id).to be_nil
+    described_class.bind_maintenance!(boot: { agent_id: 'next', generation: Object.new.freeze })
+    expect(described_class.bound_agent_id).to eq('next')
+    allow(Legion::Data::Local).to receive(:connected?).and_return(false)
+    expect(described_class.bound_agent_id).to be_nil
+  end
+
+  it 'refuses a host that unbinds during the lookup' do
+    described_class.bind_maintenance!(boot: boot)
+    allow(described_class).to receive(:local_data_connection) do
+      described_class.bind_maintenance!(boot: nil)
+      db
+    end
+    expect(described_class.bound_agent_id).to be_nil
+  end
+
   it 'retains the existing default store while rotating one bounded public page per scheduled pass' do
     original = client.store
     shared = seed(agent_id: nil)
@@ -210,15 +252,18 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay'
     it 'requires a fresh binding on the new handle even when the path and agent match' do
       seed
       described_class.bind_maintenance!(boot: boot)
+      expect(described_class.bound_agent_id).to eq('active')
       runner.decay_cycle(scheduled: true)
       expect(described_class.last_maintenance_summary(**boot)).to include(total: 1)
       db.disconnect
       replacement = Sequel.sqlite(@path)
       allow(Legion::Data::Local).to receive(:connection).and_return(replacement)
+      expect(described_class.bound_agent_id).to be_nil
       expect(described_class.last_maintenance_summary(**boot)).to be_nil
       runner.decay_cycle(scheduled: true)
       expect(described_class.last_maintenance_summary(**boot)).to be_nil
       described_class.bind_maintenance!(boot: boot)
+      expect(described_class.bound_agent_id).to eq('active')
       expect(described_class.last_maintenance_summary(**boot)).to be_nil
       runner.decay_cycle(scheduled: true)
       expect(described_class.last_maintenance_summary(**boot)).to include(total: 1)

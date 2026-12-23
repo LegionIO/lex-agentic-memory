@@ -116,6 +116,13 @@ module Legion
               !current.nil?
             end
 
+            # The host binding can be ready before the first maintenance page.
+            # Return only its immutable public agent identifier.
+            def bound_agent_id(**)
+              boot = @binding.get.boot
+              boot[:agent_id] if boot && current_maintenance_boot?(boot: boot)
+            end
+
             # A cold timer must not hydrate the default store or its associations.
             def scheduled_maintenance(kind:, store: nil, **, &operation)
               return { deferred: true, reason: :shutting_down } if Legion::Settings[:client][:shutting_down]
@@ -314,10 +321,16 @@ module Legion
               end
             end
 
-            def current_maintenance?(boot:, binding: @binding.get)
-              return false if Legion::Settings[:client][:shutting_down] || !binding.boot.equal?(boot)
-              return false unless binding.config == boot[:config] && local_data_connected? && local_data_connection.equal?(boot[:database])
+            def current_maintenance_boot?(boot:, **)
+              return false if Legion::Settings[:client][:shutting_down]
+              return false unless local_data_connected? && local_data_connection.equal?(boot[:database])
               return false unless Legion::Extensions::Agentic::Memory.settings.slice(:agent_id, :tenant_id, :trace_store) == boot[:config]
+
+              @binding.get.boot.equal?(boot)
+            end
+
+            def current_maintenance?(boot:, binding: @binding.get)
+              return false unless binding.boot.equal?(boot) && binding.config == boot[:config] && current_maintenance_boot?(boot: boot)
               return binding.database.equal?(boot[:database]) unless binding.store
               return false unless binding.store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
               return false unless current_binding?(store: binding.store)

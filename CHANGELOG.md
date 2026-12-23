@@ -3,6 +3,7 @@
 ## [0.2.8] - 2026-12-23
 
 ### Added
+- Expose the active public agent ID to local producers through `Trace.bound_agent_id`. It returns nil during shutdown and after a binding, configuration or database change until a valid host binding is available.
 - Return `support_ids` on established inferred needs and opportunities so stricter goal policies can count only qualifying observations. Preserve the full `evidence_ids` for withdrawal.
 - Let background dreams request a bounded public SQLite view. Rotate older records across restarts, include recent work and linked neighbors, and read earlier agenda proposals separately in chronological order.
 - Commit the dream cursor, coactivations and agenda writes together. Reject stale windows when the partition, selected evidence or cursor changes.
