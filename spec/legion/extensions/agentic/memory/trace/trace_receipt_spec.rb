@@ -13,7 +13,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, 'scoped recei
   let(:observed) { Time.utc(2025, 3, 4).to_i }
   let(:interaction) do
     {
-      **scope, type: :episodic, receipt_id: token, occurred_at: observed,
+      **scope,
+      type: :episodic, receipt_id: token, occurred_at: observed,
       domain_tags: %w[partner_interaction api partner:alice],
       content_payload: owner.merge(event_id: token, channel: :api, conversation_id: 'conversation', exchange_id: 'turn',
                                    direct_address: true, interaction_type: :text, bond_role: :partner, emotional_context: { valence: 0.5 })
@@ -21,7 +22,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, 'scoped recei
   end
   let(:correction) do
     {
-      **scope, type: :episodic, receipt_id: 'f' * 64, domain_tags: %w[correction partner:alice],
+      **scope,
+      type: :episodic, receipt_id: 'f' * 64, domain_tags: %w[correction partner:alice],
       content_payload: owner.merge(feedback_id: 'feedback', advisory_id: 'advisory', corrected_constraint: { length: :brief })
     }
   end
