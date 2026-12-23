@@ -124,7 +124,7 @@ module Legion
               return { deferred: true, reason: :storage_unavailable } unless source
 
               binding = @binding.get
-              boot = binding.boot if !store && kind == :decay && binding.boot && current_maintenance?(boot: binding.boot, binding: binding)
+              boot = binding.boot if !store && kind == :decay && source[:database] && binding.boot && current_maintenance?(boot: binding.boot, binding: binding)
               primary = source[:primary]
               current = ->(partition) { current_timer?(source: source, partition: partition, binding: binding, boot: boot) }
               policy = Legion::Extensions::Agentic::Memory.settings[:trace]
@@ -203,17 +203,25 @@ module Legion
               config = Legion::Extensions::Agentic::Memory.settings.slice(:agent_id, :tenant_id, :trace_store)
               Legion::Extensions::Agentic::Memory::Validation.storage!(**config)
               backend = store || cached_store
-              local = backend.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
-              return if local && (backend.identity || !current_binding?(store: backend))
+              case backend
+              when Legion::Extensions::Agentic::Memory::Trace::Helpers::Store
+                return if backend.identity || !current_binding?(store: backend)
 
-              database = local_database if local || (!backend && config[:trace_store].to_s == 'local')
-              unless backend || database
-                # The legacy cache hydrates all keys at client startup.
-                return if !shared_sql_adapter? && cache_connected?
+                database = local_database
+                # An early memory-only store can advance its own page without SQLite.
+                return unless database || backend.bound_to?(database: nil)
+              when nil
+                if config[:trace_store].to_s == 'local' && local_data_connected?
+                  # A failed probe must not hydrate the entire partition through shared_store.
+                  database = local_database
+                  return unless database && bind_cold_database?(database: database, config: config)
+                else
+                  # The legacy cache hydrates all keys at client startup.
+                  return if !shared_sql_adapter? && cache_connected?
 
-                backend = shared_store
+                  backend = shared_store
+                end
               end
-              return unless backend || bind_cold_database?(database: database, config: config)
 
               { store: backend, database: database, primary: backend ? backend.partition_id : config[:agent_id].to_s,
                 config: config, explicit: !store.nil? }

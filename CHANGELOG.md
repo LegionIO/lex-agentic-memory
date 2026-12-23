@@ -11,6 +11,7 @@
 - Let a private work scan include due initiatives, skip busy owners and rotate from the last owner in a single bounded selection.
 
 ### Fixed
+- Defer scheduled SQLite maintenance after a failed readiness check. The next wake retries the same page without loading the full partition. In-memory stores can keep advancing their own pages.
 - Publish local trace views atomically during decay, tier changes, quota enforcement and flush. Preserve overlapping edits, deletes and coactivations across commits and rollbacks. Reject stale reinforcement after erasure. Use explicit writes for edits to local reads in place of the former store mutex.
 - Enforce local trace byte quotas using the stored content size. Count and byte eviction share one batch and preserve scoped ownership, firmware, unresolved evidence and pending edits.
 - Checkpoint enabled public snapshots after writers drain on cooperating hosts. Retry interrupted saves before storage teardown and publish complete files atomically.
