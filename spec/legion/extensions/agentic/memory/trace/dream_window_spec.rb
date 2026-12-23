@@ -158,6 +158,71 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, 'local dream 
     expect(window).not_to equal(current)
   end
 
+  context 'when a second SQLite reader reinforces older JSON' do
+    let(:source) { traces.where(trace_id: 'source') }
+    let(:writer) { Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: 'default') }
+    let(:write_conflict) { Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict }
+
+    before do
+      add(id: 'source', payload: '{ "summary": "review", "count": 1 }', domain_tags: '[ "work" ]')
+    end
+
+    it 'retains the original bytes and acknowledges both kinds of reinforcement without invalidating the held evidence' do
+      add(id: 'items', payload: '[ "first", "second" ]', domain_tags: nil)
+      current = window
+      staged = stage(current)
+      original = traces.order(:id).select_map(%i[content domain_tags])
+      expect(client.retrieve_and_reinforce(store: writer, trace_ids: ['source'])).to include(count: 1)
+      expect(client.reinforce(store: writer, trace_id: 'items')).to include(reinforced: true)
+      expect(traces.order(:id).select_map(%i[content domain_tags])).to eq(original)
+      expect(traces.select_map(:reinforcement_count)).to eq([1, 1])
+      expect(current.flush(source_ids: %w[source items])).to be(true)
+      expect(traces.where(trace_id: staged).count).to eq(1)
+    end
+
+    it 'keeps optimistic checks for concurrent reinforcement and detached record versions' do
+      other = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: 'default')
+      old = writer.trace(trace_id: 'source')
+      other.write_trace(trace: other.trace(trace_id: 'source').merge(reinforcement_count: 1))
+      expect(client.reinforce(store: writer, trace_id: 'source')).to include(reinforced: true)
+      expect { writer.write_trace(trace: old.merge(reinforcement_count: 2)) }.to raise_error(write_conflict)
+      expect { other.flush }.to raise_error(write_conflict)
+      expect(source.get(:reinforcement_count)).to eq(1)
+    end
+
+    it 'still checks the exact original text when another writer changed only the encoding' do
+      current = window
+      writer.write_trace(trace: writer.trace(trace_id: 'source').merge(reinforcement_count: 1))
+      source.update(content: Legion::JSON.dump({ summary: 'review', count: 1 }))
+      expect { writer.flush }.to raise_error(write_conflict)
+      expect { current.flush(source_ids: ['source']) }.to raise_error(conflict)
+      expect(source.get(:reinforcement_count)).to eq(0)
+    end
+
+    it 'rejects a move into a private scope before either writer can commit' do
+      current = window
+      writer.write_trace(trace: writer.trace(trace_id: 'source').merge(reinforcement_count: 1))
+      source.update(domain_tags: Legion::JSON.dump(['owner:other']))
+      expect { writer.flush }.to raise_error(write_conflict)
+      expect { current.flush(source_ids: ['source']) }.to raise_error(conflict)
+      expect(source.get(:reinforcement_count)).to eq(0)
+    end
+
+    { content_payload: { summary: 'review', count: 2 }, domain_tags: %w[work changed] }.each do |field, value|
+      it "persists a genuine change to #{field} and invalidates the previous dream" do
+        current = window
+        staged = stage(current)
+        edit = writer.trace(trace_id: 'source').merge(field => value, reinforcement_count: 1)
+        writer.write_trace(trace: edit)
+        writer.flush
+        column = field == :content_payload ? :content : :domain_tags
+        expect(source.get(column)).to eq(Legion::JSON.dump(value))
+        expect { current.flush(source_ids: ['source']) }.to raise_error(conflict)
+        expect(traces.where(trace_id: staged).count).to eq(0)
+      end
+    end
+  end
+
   it 'rejects stale sources and concurrent readers before installing stale agenda records' do
     add(id: 'source')
     add(id: 'other')

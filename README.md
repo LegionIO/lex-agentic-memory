@@ -4,7 +4,7 @@ Memory storage, retrieval and consolidation under `Legion::Extensions::Agentic::
 
 ## Overview
 
-`lex-agentic-memory` 0.2.8 provides agent-scoped trace storage, partner
+`lex-agentic-memory` 0.2.9 provides agent-scoped trace storage, partner
 knowledge, a session diary and private work reservations.
 
 ## Sub-Modules
@@ -553,6 +553,10 @@ the prior cursor. A journal retry can request the same view on that client
 with `client.store(window: :dream, resume: true)`. Discard a missing view
 or a `Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::StaleWindow`
 and reconsider the evidence on the next cycle.
+
+Reinforcing an unchanged SQLite record preserves its original content and
+tag encoding, including older JSON spacing. A concurrent change to the
+selected evidence or its ownership still invalidates the held window.
 
 On a bounded view, `dream_agenda_traces(since: time, scopes: [scope])`
 streams public semantic proposals in chronological order from the inclusive

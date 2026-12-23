@@ -303,6 +303,9 @@ module Legion
                 # an unrelated change. Links have their own additive writes below.
                 changes = row.reject { |field, value| field == :associated_traces || prior[field] == value }
                 target = rows.where(trace_id: id, id: prior.fetch(:id)).where(prior.slice(*changes.keys))
+                # Compare against the original bytes even if reinforcement
+                # would merely reformat the values read from an older row.
+                preserve_reinforced_evidence!(changes: changes, prior: prior, trace: view.traces[id]) if changes.key?(:reinforcement_count)
                 if changes.empty?
                   return prior unless target.empty?
 
@@ -314,6 +317,23 @@ module Legion
                 end
 
                 prior.merge(changes)
+              end
+
+              def preserve_reinforced_evidence!(changes:, prior:, trace:)
+                if changes.key?(:content)
+                  payload = trace[:content_payload]
+                  return unless payload.is_a?(Hash) || payload.is_a?(Array)
+
+                  original = parse_db_content(prior[:content])
+                  return unless payload.eql?(original) && Legion::JSON.dump(original) == changes[:content]
+                end
+                if changes.key?(:domain_tags)
+                  tags = parse_db_json(prior[:domain_tags], 'domain_tags') { [] }
+                  return unless tags.eql?(trace[:domain_tags])
+                end
+
+                changes.delete(:content)
+                changes.delete(:domain_tags)
               end
 
               def persist_deletes(db:, rows:, batch_size:, changes:, trace_ids:, view:, ranked: false)

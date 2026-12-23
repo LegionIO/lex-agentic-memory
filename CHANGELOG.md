@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.9] - 2026-12-23
+
+### Fixed
+- Preserve the stored JSON bytes of unchanged SQLite trace content and tags during reinforcement. A pending dream can still commit that evidence. Actual edits, concurrent writes and changes in ownership retain their existing checks.
+
 ## [0.2.8] - 2026-12-23
 
 ### Added
