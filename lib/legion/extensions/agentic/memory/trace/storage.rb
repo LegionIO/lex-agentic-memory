@@ -160,19 +160,19 @@ module Legion
             # Use the same authoritative binding as scheduled maintenance. A
             # partial view must never replace a complete store or pending edits.
             def dream_store(previous:, resume:, history_limit: nil, **)
-              if resume
-                return previous if previous.equal?(cached_store)
-                return previous if previous.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store) && previous.dream_window_current?
-
-                return
-              end
+              return resume_dream_store(previous: previous) if resume
 
               config = Legion::Extensions::Agentic::Memory.settings
               return shared_store unless config[:trace_store].to_s == 'local' && local_data_connected?
 
               source = timer_source(store: nil)
               return unless source
-              return source[:store] if source[:store]
+
+              # A scheduled dream supplies a page limit. Keep its SQLite
+              # snapshot and staged writes independent even after ordinary
+              # recall has opened the full store.
+              shared = source[:store]
+              return shared if shared && (history_limit.nil? || !source[:database] || !shared.bound_to?(database: source[:database]))
 
               binding = @binding.get
               source[:config] = binding.config
@@ -183,7 +183,7 @@ module Legion
               return unless current.call
 
               store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(
-                partition_id: source[:primary], selection: { dream: current, links: true, history_limit: history_limit }
+                partition_id: source[:primary], selection: { dream: current, links: true, history_limit: history_limit, shared: shared }
               )
               store if store.bound_to?(database: source[:database]) && current.call
             end
@@ -236,6 +236,12 @@ module Legion
             end
 
             private
+
+            def resume_dream_store(previous:)
+              return previous if previous.equal?(cached_store)
+
+              previous if previous.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store) && previous.dream_window_current?
+            end
 
             def timer_source(store:)
               config = Legion::Extensions::Agentic::Memory.settings.slice(:agent_id, :tenant_id, :trace_store)

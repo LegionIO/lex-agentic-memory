@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.10] - 2026-12-24
+
+### Changed
+- Read each component’s maintenance interval from its Memory settings. All 13 timers retain their previous defaults and reject nonpositive or noninteger intervals.
+
+### Fixed
+- Scheduled dreams now check their SQLite evidence again before committing, even when the full trace store is already open. An edited or removed source leaves the agenda and cursor unchanged. Committed additions and links appear in the shared store without flushing unrelated edits.
+
 ## [0.2.9] - 2026-12-23
 
 ### Fixed

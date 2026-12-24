@@ -99,6 +99,7 @@ module Legion
                   end
                   db.after_commit(savepoint: true) do
                     acknowledge_changes(snapshot: snapshot, changes: changes, counts: counts, policy: policy)
+                    @selection[:shared]&.publish_dream!(snapshot: snapshot, changes: changes, counts: counts, policy: policy)
                   end
                   true
                 end

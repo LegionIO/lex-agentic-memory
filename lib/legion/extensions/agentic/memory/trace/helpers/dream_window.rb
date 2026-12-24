@@ -48,6 +48,36 @@ module Legion
                 end.lazy
               end
 
+              protected
+
+              def pending_dream_source?(ids:, **)
+                view = @view.get
+                ids.any? { |id| view.deleted.include?(id) || view.dirty.include?(id) || view.removing?(id: id) }
+              end
+
+              # Only the window's own inserts and confirmed links become
+              # visible here. Never flush or replace a foreground writer.
+              def publish_dream!(snapshot:, changes:, counts:, policy:, **)
+                @view.update do |current|
+                  inserts = changes.reject do |id, _|
+                    snapshot.rows.key?(id) || current.rows.key?(id) || current.traces.key?(id) || current.deleted.include?(id)
+                  end
+                  traces = current.traces.dup
+                  inserts.each_key { |id| traces[id] = snapshot.traces.fetch(id) }
+                  rows = current.rows.updated(entries: inserts)
+                  associations = current.associations.dup
+                  counts.each do |pair, count|
+                    next unless pair.all? { |id| rows[id] && rows[id][:id] == snapshot.rows[id]&.fetch(:id) }
+
+                    total = count + current.links.fetch(pair, 0)
+                    next if associations.dig(*pair).to_i >= total
+
+                    apply_link(traces: traces, associations: associations, pair: pair, count: total, policy: policy)
+                  end
+                  current.with(traces: traces, rows: rows, associations: associations)
+                end
+              end
+
               private
 
               def validate_agenda_query!(since:, scopes:)
@@ -115,7 +145,7 @@ module Legion
                 snapshot = @view.get
                 fields = %i[id trace_id trace_type origin content domain_tags]
                 expected = source_ids.uniq.to_h { |id| [id, snapshot.rows[id]&.slice(*fields)] }
-                if expected.values.all?
+                if expected.values.all? && !@selection[:shared]&.pending_dream_source?(ids: expected.keys)
                   actual = rows.exclude(storage_tier: 'erased').where(id: expected.values.map { |row| row[:id] })
                                .select(*fields).to_hash(:trace_id)
                   return if expected == actual

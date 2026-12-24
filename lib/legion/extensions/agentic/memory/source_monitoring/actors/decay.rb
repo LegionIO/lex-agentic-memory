@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/agentic/memory/settings'
+
 module Legion
   module Extensions
     module Agentic
@@ -7,8 +9,10 @@ module Legion
         module SourceMonitoring
           module Actor
             class Decay < Legion::Extensions::Actors::Every
-              def time
-                60
+              def time(**)
+                interval = Legion::Extensions::Agentic::Memory.settings[:interval_seconds][:source_monitoring]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: interval, name: 'interval_seconds.source_monitoring')
+                interval
               end
 
               def use_runner?

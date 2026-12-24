@@ -36,7 +36,10 @@ knowledge, a session diary and private work reservations.
 
 ## Actors
 
-16 actors handle autonomous background processing (all interval-based):
+The 16 actors below use the following default intervals. Set a positive integer
+in `extensions.agentic.memory.interval_seconds.<component>` for each of the
+first 13. For example, `interval_seconds.semantic_priming` defaults to 30.
+Trace uses its own decay, quota and tier migration settings.
 
 - `Memory::Archaeology::Actor::Decay` — every 120s
 - `Memory::Compression::Actor::Maintenance` — every 300s
@@ -528,8 +531,8 @@ never increases strength.
 Use `client.store(window: :dream)` to sample a cold local SQLite partition.
 Each read includes a rotating page of older records, a recent tail and a
 bounded set of public neighbors. The client leaves the default shared store
-unloaded. An injected store, a warm full store and other configured backends
-retain their existing behavior. A plain `client.store` still returns a full store.
+unloaded. A plain `client.store` still returns a full store. Injected stores
+and other configured backends retain their existing behavior.
 
 | Setting under `extensions.agentic.memory.dream_window` | Default | Meaning |
 | --- | --- | --- |
@@ -545,6 +548,12 @@ page in physical order. If the prompt fills before the page is consumed,
 pass `before_trace_id:` to `view.flush` with the first eligible record left
 over. The next page resumes at that record, including after a restart.
 Recent and linked records outside the rotating page cannot move this cursor.
+
+Scheduled dreams supply `history_limit:`. This gives them a separate SQLite
+window even when ordinary recall has opened the full store. The window checks
+the selected sources at commit and publishes new agenda records and links to
+the shared store only after commit. Pending edits in the shared store stay
+with their writer. Omitting the limit still reuses an already open full store.
 
 Use the same view for reads, link edits and writes. Call
 `view.flush(source_ids: ids)` after selection to check the original evidence

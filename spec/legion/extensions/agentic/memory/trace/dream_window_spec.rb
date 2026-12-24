@@ -266,6 +266,71 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, 'local dream 
     expect(window).to equal(client.store)
   end
 
+  context 'when a scheduled dream requests a bounded page after the shared store has loaded' do
+    let(:shared) { client.store }
+    let(:page) { client.store(window: :dream, history_limit: 1) }
+
+    before do
+      %w[oldest middle newest].each_with_index { |id, index| add(id: id, at: moment + index) }
+      shared
+    end
+
+    it 'publishes only committed additions and retains the full store and unrelated pending edits' do
+      expect(page.dream_history_ids).to eq(['oldest'])
+      expect(ids(page)).to contain_exactly('oldest', 'newest')
+      id = stage(page)
+      shared.write_trace(trace: shared.trace(trace_id: 'middle').merge(reinforcement_count: 8))
+      db.transaction(rollback: :always) { page.flush(source_ids: ['oldest']) }
+      expect(shared.trace(trace_id: id)).to be_nil
+      expect(checkpoint).to be_nil
+      page.flush(source_ids: ['oldest'])
+      expect(client.store).to equal(shared)
+      expect(shared.trace(trace_id: id)).to include(trace_type: :semantic)
+      expect(shared.trace(trace_id: 'middle')).to include(reinforcement_count: 8)
+      expect(shared.pending_changes?).to be(true)
+      expect(traces.where(trace_id: 'middle').get(:reinforcement_count)).not_to eq(8)
+      expect(checkpoint).to include(last_id: 1, high_water: 3)
+    end
+
+    it 'rejects a quota eviction between selection and commit without publishing an agenda' do
+      id = stage(page)
+      quota = Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces: 2)
+      result = shared.enforce_trace_limit!(quota: quota, batch_size: 1, scheduled: true)
+      expect(result).to include(evicted: 1, within_limits: true)
+      expect { page.flush(source_ids: ['oldest']) }.to raise_error(conflict)
+      expect(shared.trace(trace_id: id)).to be_nil
+      expect(traces.where(trace_id: id).count).to be_zero
+      expect(checkpoint).to be_nil
+    end
+
+    it 'rejects a document edited by another writer after the dream opened its page' do
+      id = stage(page)
+      traces.where(trace_id: 'oldest').update(content: 'Revised build instructions.')
+      expect { page.flush(source_ids: ['oldest']) }.to raise_error(conflict)
+      expect(shared.trace(trace_id: id)).to be_nil
+      expect(traces.where(trace_id: id).count).to be_zero
+      expect(checkpoint).to be_nil
+    end
+
+    it 'does not commit evidence the shared writer is about to remove' do
+      id = stage(page)
+      shared.delete_trace(trace_id: 'oldest')
+      expect { page.flush(source_ids: ['oldest']) }.to raise_error(conflict)
+      expect(shared.pending_changes?).to be(true)
+      expect(traces.where(trace_id: 'oldest').count).to eq(1)
+      expect(traces.where(trace_id: id).count).to be_zero
+      expect(checkpoint).to be_nil
+    end
+
+    it 'keeps committed coactivation counts visible without double credit on a retry' do
+      page.record_coactivation!(trace_id_a: 'oldest', trace_id_b: 'newest')
+      expect(shared.associations).to be_empty
+      2.times { page.flush(source_ids: %w[oldest newest]) }
+      expect(shared.associations.dig('oldest', 'newest')).to eq(1)
+      expect(shared.pending_changes?).to be(false)
+    end
+  end
+
   it 'streams chronological scoped proposals outside the working page, including microsecond ties, without a database lease across yields' do
     tick = moment + Rational(40, 1_000_000)
     agenda(id: 'new', at: tick + Rational(1, 1_000_000))

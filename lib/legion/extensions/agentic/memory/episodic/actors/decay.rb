@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/actors/every'
+require 'legion/extensions/agentic/memory/settings'
 
 module Legion
   module Extensions
@@ -17,8 +18,10 @@ module Legion
                 'update_episodic_buffer'
               end
 
-              def time
-                15
+              def time(**)
+                interval = Legion::Extensions::Agentic::Memory.settings[:interval_seconds][:episodic]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: interval, name: 'interval_seconds.episodic')
+                interval
               end
 
               def run_now?

@@ -14,6 +14,11 @@ module Legion
             agent_id:          'default',
             tenant_id:         nil,
             trace_store:       :local,
+            interval_seconds:  {
+              archaeology: 120, compression: 300, echo: 60, echo_chamber: 60, episodic: 15,
+              immune_memory: 60, nostalgia: 120, palimpsest: 60, reserve: 60, semantic: 300,
+              semantic_priming: 30, semantic_satiation: 60, source_monitoring: 60
+            },
             pre_compact:       { enabled: true },
             diary:             { default_limit: 20, max_limit: 200, max_content_size: 65_536 },
             persistent_store:  { default_limit: 50, default_confidence: 1.0, min_confidence: 0.0 },
