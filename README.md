@@ -177,6 +177,12 @@ does not consume the evidence ID. A different value replaces the work and
 starts with its own evidence. Use `observe` with the reviewed change and
 the current fact ID to amend a requirement on the same work.
 
+When an amendment supplies one or more reviewed requirements, Memory
+compares the resulting set of requirements with the stored set. If the
+text and all requirements match exactly, the existing work keeps its ID
+and evidence. A changed source, review claim, format or criterion still
+replaces the fact. Retry blocked work through the owner's retry action.
+
 Pass the current owner’s pending and suspended fact IDs in `held_ids:` to
 `observe` and `feedback`. Include the source facts of suspended work. An
 unlinked restatement cannot replace the held subject. Expiry and capacity

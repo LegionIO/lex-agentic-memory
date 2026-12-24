@@ -201,7 +201,11 @@ module Legion
 
                 # A correction to one requirement keeps the others on the same
                 # work. A replacement of the work itself needs fresh evidence.
-                replacement = requirements_for(row).merge(replacement) if same_claim?(row, replacement) && requirements.any?
+                if same_claim?(row, replacement) && requirements.any?
+                  retained = requirements_for(row)
+                  replacement = retained.merge(replacement)
+                  return if row[:value] == replacement[:value] && requirements_for(replacement) == retained
+                end
 
                 discard_alternatives(state, row)
                 retire(state, row, veto: false)

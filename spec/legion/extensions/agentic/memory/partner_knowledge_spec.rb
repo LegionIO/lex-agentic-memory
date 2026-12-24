@@ -87,6 +87,41 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
         expect(review(replacement)[:facts].first).to include(value: 'Compare the total in Mb')
       end
 
+      it 'preserves a restored need when a fresh amendment repeats any set of its existing requirements' do
+        conditions = request.slice(:evidence_requirement, :review_requirement, :deliverable_requirement)
+        (1..conditions.size).each do |size|
+          conditions.keys.combination(size) do |keys|
+            repeat = work.merge(action: 'correct', ref: id, **conditions.slice(*keys))
+            result = observe(round_trip(snapshot), repeat, event: 2, chat: other)
+            expect(result).to eq(snapshot)
+            expect(review(result)[:facts].first).to include(id: id, evidence_ids: [token(1)])
+          end
+        end
+      end
+
+      it 'applies a changed condition once and never restores a withdrawn target from a stale amendment' do
+        addition = product.merge(criteria: product[:criteria].reverse)
+        amendment = work.merge(action: 'correct', ref: id, deliverable_requirement: addition)
+        changed = round_trip(observe(snapshot, amendment, event: 2))
+        current = review(changed)[:facts].first
+        expect(current).to include(deliverable_requirement: addition, review_requirement: challenge, evidence_requirement: requirement)
+        expect(current[:id]).not_to eq(id)
+        repeat = amendment.merge(ref: current[:id])
+        expect(observe(changed, repeat, event: 3, chat: other)).to eq(changed)
+        withdrawn = described_class.feedback(state: changed, scope: scope, id: current[:id], outcome: 'forgotten', evidence_id: token(3))
+        expect(review(withdrawn)[:facts]).to be_empty
+        expect(observe(withdrawn, repeat, event: 4)).to eq(withdrawn)
+      end
+
+      it 'requires exact text even when the work has the same conditions and a case-folded match' do
+        first = observe(nil, request.merge(value: 'Compare the total in MB'))
+        target = first[:entries].first.fetch(:id)
+        corrected = request.merge(action: 'correct', ref: target, value: 'Compare the total in Mb')
+        row = review(observe(first, corrected, event: 2))[:facts].first
+        expect(row).to include(value: corrected[:value], deliverable_requirement: product)
+        expect(row[:id]).not_to eq(target)
+      end
+
       it 'preserves legacy IDs and returns all three requirements on the same established fact' do
         legacy = [scope, 'need', 'project', 'rehearsal', 'checklist for each rehearsal', token(1),
                   requirement.values_at(:source, :references, :scope), challenge.values_at(:kind, :claim)]

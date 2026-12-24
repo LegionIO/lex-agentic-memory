@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.15] - 2026-12-24
+
+### Fixed
+- Keep a need or opportunity and its existing goal when a reviewed amendment repeats the exact text and leaves every requirement unchanged. A repeated amendment no longer restarts blocked work.
+
 ## [0.2.14] - 2026-12-24
 
 ### Fixed
