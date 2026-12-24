@@ -136,7 +136,10 @@ holds up to six distinct document labels. The existing topic and cue byte
 limits apply. A label grants no access to a file or service. The authenticated
 caller must verify the original wording and enforce source permissions.
 Changing this requirement replaces the fact ID. Ordinary corroboration
-cannot remove it. Earlier snapshots remain readable.
+cannot remove it. Each work requirement must meet the current
+`extensions.agentic.memory.partner_knowledge.direct_threshold`.
+Below that threshold, a proposed source cannot create a claim, replace an
+existing requirement or confirm a repeat. Earlier snapshots remain readable.
 
 When the human explicitly asks for an independent challenge to a claim,
 the same need or opportunity can also carry a `review_requirement`.

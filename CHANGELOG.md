@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.17] - 2026-12-24
+
+### Fixed
+- Apply the configured `partner_knowledge.direct_threshold` to source requirements even when no deliverable or review is requested. A source proposal below the threshold can no longer replace an established need or opportunity, create a new requirement or confirm a repeated one. The default stays at 0.8.
+
 ## [0.2.16] - 2026-12-24
 
 ### Added

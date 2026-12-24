@@ -161,6 +161,26 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
           expect(observe_amendment(repeat, prior: disputed).last).to be_empty
         end
 
+        it 'requires enough confidence to confirm a repeated source or accept a different one' do
+          initial = round_trip(observe(nil, request.merge(confidence: 0.98)))
+          target = initial[:entries].first.fetch(:id)
+          edit = qualified.merge(action: 'correct', ref: target, confidence: 0.90)
+          change = edit.merge(evidence_requirement: requirement.merge(source: 'stage manual', references: ['stage.md']))
+          policy = { direct_threshold: 0.95 }
+          Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: policy } } }) do
+            expect(observe_amendment(edit, prior: initial)).to eq([initial, []])
+            expect(observe_amendment(change, prior: initial)).to eq([initial, []])
+            expect(observe_amendment(edit.merge(confidence: 0.95), prior: initial))
+              .to eq([initial, [{ unchanged_work_id: target }]])
+            revised, notices = observe_amendment(change.merge(confidence: 0.95), prior: initial)
+            expect(notices).to be_empty
+            updated = review(round_trip(revised))[:facts].fetch(0)
+            expect(updated).to include(evidence_requirement: change[:evidence_requirement], review_requirement: challenge,
+                                       deliverable_requirement: product)
+            expect(updated[:id]).not_to eq(target)
+          end
+        end
+
         it 'never certifies a mixed turn or a changed or untyped replacement' do
           amended = repeat.merge(deliverable_requirement: product.merge(criteria: product[:criteria].reverse))
           [nil, false, repeat, amended, work.merge(action: 'forget', ref: id), repeat.merge(ref: token('stale'))].each do |other_edit|
@@ -469,6 +489,37 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       expect(described_class.valid?(state: accepted, scope: token('other account'))).to be(false)
       fact[:evidence_requirement][:references].clear
       expect(review(accepted)[:facts].first[:evidence_requirement]).to eq(requirement)
+    end
+
+    it 'declines weak source assertions on new and existing work while retaining ordinary hypotheses' do
+      policy = { direct_threshold: 0.95 }
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: policy } } }) do
+        %w[need opportunity].each do |kind|
+          proposal = qualified.merge(kind: kind)
+          expect(observe(nil, proposal)[:entries]).to be_empty
+          expect(review(observe(nil, proposal.except(:evidence_requirement)))[:hypotheses]).to contain_exactly(include(kind: kind))
+
+          established = round_trip(observe(nil, proposal.merge(confidence: 0.95)))
+          weaker = proposal.merge(evidence_requirement: requirement.merge(source: 'stage manual', references: ['stage.md']))
+          expect(observe(established, weaker, event: 2, chat: other)).to eq(established)
+          expect(review(established)[:facts]).to contain_exactly(include(evidence_requirement: requirement))
+        end
+      end
+    end
+
+    it 'keeps previously recorded sources readable and removable when the confidence setting rises' do
+      initial = round_trip(observe(nil, qualified))
+      target = initial[:entries].first.fetch(:id)
+      policy = { direct_threshold: 0.95 }
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: policy } } }) do
+        expect(described_class.valid?(state: initial, scope: scope)).to be(true)
+        pending = review(initial)
+        expect(pending[:facts]).to be_empty
+        expect(pending[:hypotheses].first).not_to have_key(:evidence_requirement)
+        removed = described_class.feedback(state: initial, scope: scope, id: target, outcome: 'forgotten', evidence_id: token(2))
+        expect(removed).to include(entries: [], episodes: [])
+      end
+      expect(review(initial)[:facts]).to contain_exactly(include(id: target, evidence_requirement: requirement))
     end
 
     it 'distinguishes a human request for evidence from an authorization to read a document' do

@@ -108,7 +108,7 @@ module Legion
             def admissible_requirements?(concept:, policy:)
               return true if requirements_for(concept).empty?
               return false if concept.key?(:deliverable_requirement) && concept[:action] == 'correct' && !concept[:ref]
-              return false if (concept.key?(:review_requirement) || concept.key?(:deliverable_requirement)) && concept[:confidence] < policy[:direct_threshold]
+              return false if concept[:confidence] < policy[:direct_threshold]
 
               direct_change?(concept) && work_requirements?(concept)
             end
