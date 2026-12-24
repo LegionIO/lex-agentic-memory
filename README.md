@@ -183,6 +183,14 @@ text and all requirements match exactly, the existing work keeps its ID
 and evidence. A changed source, review claim, format or criterion still
 replaces the fact. Retry blocked work through the owner's retry action.
 
+An optional block on `observe` receives `unchanged_work_id:` for a single
+reviewed amendment that names the current fact and repeats its requirements.
+The frozen ID can distinguish a confirmed repeat from an ignored input.
+An ordinary mention may update recent references. No ID is yielded for
+mixed claims, held or disputed work, expired evidence, a rejected input
+or a change to any entry. The returned snapshot keeps its existing shape.
+The caller still checks delivery, ownership, permissions and withdrawals.
+
 Pass the current owner’s pending and suspended fact IDs in `held_ids:` to
 `observe` and `feedback`. Include the source facts of suspended work. An
 unlinked restatement cannot replace the held subject. Expiry and capacity

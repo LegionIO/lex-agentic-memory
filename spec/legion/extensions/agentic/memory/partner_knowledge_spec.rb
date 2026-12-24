@@ -99,6 +99,92 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
         end
       end
 
+      context 'when a caller checks for an unchanged work requirement' do
+        let(:repeat) { work.merge(action: 'correct', ref: id, deliverable_requirement: product) }
+
+        def observe_amendment(*edits, prior: snapshot, held: [], event: 2, **metadata)
+          notices = []
+          after = described_class.observe(state: prior, scope: scope, conversation: other, evidence_id: token(event),
+                                          held_ids: held, turn: metadata.merge(concepts: edits)) do |**outcome|
+            notices << outcome
+          end
+          [after, notices]
+        end
+
+        it 'reports only the immutable current identity for each exact amendment' do
+          keys = %i[evidence_requirement review_requirement deliverable_requirement]
+          (1..keys.length).each do |count|
+            keys.combination(count) do |fields|
+              item = work.merge(action: 'correct', ref: id, **request.slice(*fields))
+              after, notices = observe_amendment(item)
+              expect(after).to eq(snapshot)
+              expect(notices).to eq([{ unchanged_work_id: id }])
+              expect(notices.first[:unchanged_work_id]).to be_frozen
+              expect(notices.first[:unchanged_work_id]).not_to equal(id)
+            end
+          end
+        end
+
+        it 'allows a mention to update its conversation without giving the work a new vote' do
+          after, notices = observe_amendment(repeat, relevant_ids: [id])
+          expect(after[:entries]).to eq(snapshot[:entries])
+          expect(after[:episodes].last).to include(id: token(2), conversation: other, fact_ids: [id])
+          expect(notices).to eq([{ unchanged_work_id: id }])
+          expect(observe_amendment(repeat, prior: after).last).to be_empty
+        end
+
+        it 'does not report rejected, held, missing, unbound or repeated inputs as confirmed matches' do
+          [repeat.merge(ref: token('other fact')), repeat.merge(ref: nil), repeat.merge(scope: 'standing'),
+           repeat.merge(confidence: 0.79), repeat.merge(source: 'inferred'),
+           repeat.merge(deliverable_requirement: product.merge(format: 'unknown')),
+           original.merge(action: 'correct', ref: nil)].each do |edit|
+            expect(observe_amendment(edit).last).to be_empty
+          end
+          expect(observe_amendment(repeat, event: 1).last).to be_empty
+          expect(observe_amendment(repeat, held: [id]).last).to be_empty
+          expect(observe_amendment(repeat, role: 'assistant').last).to be_empty
+          expect(observe_amendment(repeat, quoted: true).last).to be_empty
+          expect(observe_amendment(repeat, replayed: true).last).to be_empty
+          withdrawn = described_class.forget(state: snapshot, scope: scope, id: id)
+          expect(observe_amendment(repeat, prior: withdrawn)).to eq([withdrawn, []])
+        end
+
+        it 'requires an established fact even when an amendment has higher confidence' do
+          before = snapshot
+          policy = { direct_threshold: 0.95 }
+          Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: policy } } }) do
+            expect(review(before)[:facts]).to be_empty
+            expect(observe_amendment(repeat.merge(confidence: 0.99), prior: before).last).to be_empty
+          end
+          disputed = observe(before, work.merge(value: 'A different plan for the same rehearsal'), event: 3, chat: other)
+          expect(review(disputed)[:facts]).to be_empty
+          expect(observe_amendment(repeat, prior: disputed).last).to be_empty
+        end
+
+        it 'never certifies a mixed turn or a changed or untyped replacement' do
+          amended = repeat.merge(deliverable_requirement: product.merge(criteria: product[:criteria].reverse))
+          [nil, false, repeat, amended, work.merge(action: 'forget', ref: id), repeat.merge(ref: token('stale'))].each do |other_edit|
+            expect(observe_amendment(repeat, other_edit).last).to be_empty
+            expect(observe_amendment(other_edit, repeat).last).to be_empty
+          end
+          [amended, repeat.merge(value: work[:value].upcase), work.merge(action: 'correct', ref: id)].each do |change|
+            after, notices = observe_amendment(change)
+            expect(notices).to be_empty
+            expect(after[:entries].first[:id]).not_to eq(id)
+          end
+        end
+
+        it 'does not certify an unchanged target if retention evicted another fact' do
+          before = observe(nil, claim, request)
+          policy = { max_entries: 1 }
+          Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: policy } } }) do
+            result, notices = observe_amendment(repeat, prior: before, relevant_ids: [id])
+            expect(result[:entries].map { |entry| entry[:id] }).to eq([id])
+            expect(notices).to be_empty
+          end
+        end
+      end
+
       it 'applies a changed condition once and never restores a withdrawn target from a stale amendment' do
         addition = product.merge(criteria: product[:criteria].reverse)
         amendment = work.merge(action: 'correct', ref: id, deliverable_requirement: addition)

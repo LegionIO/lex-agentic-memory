@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.16] - 2026-12-24
+
+### Added
+- Let a caller of `PartnerKnowledge.observe` distinguish one confirmed, unchanged work amendment from rejected or stale input. The optional block receives only the current fact ID and adds no stored fields.
+
 ## [0.2.15] - 2026-12-24
 
 ### Fixed

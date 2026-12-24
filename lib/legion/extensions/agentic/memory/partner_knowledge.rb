@@ -31,7 +31,15 @@ module Legion
 
             def observe(state:, turn:, evidence_id:, conversation:, scope:, held_ids: [], **)
               draft = working_copy(state, scope)
-              result = copy(reduce(draft, turn, evidence_id, conversation, held_ids: held_ids))
+              unchanged = nil
+              observed = reduce(draft, turn, evidence_id, conversation, held_ids: held_ids) do |id, policy|
+                next unless block_given? && turn[:concepts].size == 1
+
+                unchanged = id if review_entries(draft, policy: policy)[:facts].any? { |fact| fact[:id] == id }
+              end
+              result = copy(observed)
+              # A mention can add an episode. No other fact may change or expire.
+              yield unchanged_work_id: unchanged.dup.freeze if unchanged && state[:entries] == result[:entries]
               log.debug { "[memory] operation=partner_observe entries=#{result[:entries].size} episodes=#{result[:episodes].size}" }
               result
             end

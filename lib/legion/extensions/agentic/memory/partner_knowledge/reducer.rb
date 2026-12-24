@@ -37,7 +37,7 @@ module Legion
               end
             end
 
-            def reduce(state, turn, token, conversation, held_ids:)
+            def reduce(state, turn, token, conversation, held_ids:, &)
               return state unless usable_turn?(turn) && digest?(token) && digest?(conversation)
               return state if replay?(state, token)
 
@@ -51,7 +51,7 @@ module Legion
               applied = concepts.filter_map do |concept|
                 next if copied_label?(concept, turn[:content])
 
-                apply_concept(state:, input: concept, token:, conversation:, policy:, held:)
+                apply_concept(state:, input: concept, token:, conversation:, policy:, held:, &)
               end
               mentioned = mentioned_ids(turn) - held_ids
               current = state[:entries].map { |row| row[:id] }
@@ -122,7 +122,7 @@ module Legion
 
             def direct_change?(concept) = direct?(concept) && %w[assert correct].include?(concept[:action])
 
-            def apply_concept(state:, input:, token:, conversation:, policy:, held:, **)
+            def apply_concept(state:, input:, token:, conversation:, policy:, held:, **, &)
               concept = normalize_concept(input, policy: policy)
               return unless concept
               return if protected_claim?(state, concept, held)
@@ -138,7 +138,7 @@ module Legion
               return unless direct?(concept)
 
               row = target(state, concept)
-              revise(state: state, concept: concept, row: row, evidence: evidence, policy: policy) if row
+              revise(state: state, concept: concept, row: row, evidence: evidence, policy: policy, &) if row
             end
 
             # A held claim is omitted from the interpreter's prior list.
@@ -204,7 +204,10 @@ module Legion
                 if same_claim?(row, replacement) && requirements.any?
                   retained = requirements_for(row)
                   replacement = retained.merge(replacement)
-                  return if row[:value] == replacement[:value] && requirements_for(replacement) == retained
+                  if row[:value] == replacement[:value] && requirements_for(replacement) == retained
+                    yield row[:id], policy if block_given? && concept[:ref] == row[:id]
+                    return
+                  end
                 end
 
                 discard_alternatives(state, row)
