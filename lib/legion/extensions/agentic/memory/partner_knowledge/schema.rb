@@ -107,10 +107,34 @@ module Legion
 
             def entry_fields?(row)
               return false unless row.is_a?(Hash)
+              if row.key?(:evidence_requirement)
+                return fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS + [:evidence_requirement]) &&
+                       requirement?(row)
+              end
               return fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS) unless row.key?(:approach)
 
               row[:kind] == 'preference' && Legion::Extensions::Agentic::Memory::PartnerKnowledge::APPROACHES.include?(row[:approach]) &&
                 fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS + [:approach])
+            end
+
+            # A source name describes how to verify work. No grant, path or
+            # conversation belongs to the requirement.
+            def requirement?(row)
+              return false unless %w[need opportunity].include?(row[:kind])
+
+              item = row[:evidence_requirement]
+              return false unless fields?(item, %i[source references scope]) && %w[item work].include?(item[:scope])
+              return false unless source_name?(item[:source], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES)
+
+              labels = item[:references]
+              limit = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUE_BYTES
+              return false unless bounded?(labels, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUES) { |label| source_name?(label, limit) }
+
+              labels.map { |label| canonical(label) }.uniq.size == labels.size
+            end
+
+            def source_name?(label, limit)
+              label?(label, limit) && label == label.strip && !canonical(label).match?(%r{[/\\:;?!#]|(?:\A\.|\.\.)})
             end
 
             def valid_entry?(row, scope)
@@ -127,7 +151,7 @@ module Legion
             def supported_entry?(row)
               max_evidence = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EVIDENCE
               return false unless bounded?(row[:evidence], max_evidence) { |evidence| valid_evidence?(evidence) }
-              return false if row.key?(:approach) && !explicit?(row)
+              return false if (row.key?(:approach) || row.key?(:evidence_requirement)) && !explicit?(row)
 
               !row[:evidence].empty? &&
                 digests?(row[:evidence].map { |item| item[:id] }, max_evidence) &&
@@ -147,6 +171,7 @@ module Legion
             def fact_id(row, scope)
               fields = [scope, *topic_key(row), canonical(row[:value]), row[:first]]
               fields << row[:approach] if row.key?(:approach)
+              fields << row[:evidence_requirement].values_at(:source, :references, :scope) if row.key?(:evidence_requirement)
               digest(fields)
             end
 

@@ -129,6 +129,15 @@ Only a reviewed explicit preference may carry an optional work approach
 labels and tentative claims do not select an approach. A correction replaces
 the old label only when the new claim independently supplies one.
 
+An explicit need or opportunity may include an `evidence_requirement`.
+Its `source` names the evidence requested by the human, `scope` is either
+`item` for each check or `work` for the complete product, and `references`
+holds up to six distinct document labels. The existing topic and cue byte
+limits apply. A label grants no access to a file or service. The authenticated
+caller must verify the original wording and enforce source permissions.
+Changing this requirement replaces the fact ID. Ordinary corroboration
+cannot remove it. Earlier snapshots remain readable.
+
 - `review` separates usable facts, hypotheses and recent references.
 - `recent` supplies a bounded list for follow-up interpretation. `hypotheses` ranks questions for confirmation.
 - `feedback` accepts explicit confirmation, correction, rejection, resolution or forgetting by exact scoped ID. Corrections invalidate old IDs.

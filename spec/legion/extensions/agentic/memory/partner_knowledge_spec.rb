@@ -35,6 +35,67 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
 
   private :token, :observe, :review, :recall, :round_trip
 
+  describe 'source-bound work' do
+    let(:work) { claim.merge(kind: 'need', topic: 'Rehearsal', value: 'Checklist for each rehearsal') }
+    let(:requirement) { { source: 'venue and safety manuals', scope: 'item', references: %w[venue.md safety.md] } }
+    let(:qualified) { work.merge(evidence_requirement: requirement) }
+
+    it 'round trips the exact source names and scope without a transcript or extra support' do
+      accepted = round_trip(observe(nil, qualified))
+      fact = review(accepted)[:facts].fetch(0)
+      expect(fact).to include(evidence_requirement: requirement, evidence_ids: [token(1)])
+      expect(fact[:id]).not_to eq(review(observe(nil, work))[:facts].first[:id])
+      expect(observe(accepted, qualified)).to eq(accepted)
+      expect(review(observe(accepted, work, event: 2))[:facts]).to contain_exactly(
+        include(id: fact[:id], evidence_requirement: requirement, evidence_ids: [token(1)])
+      )
+      expect(described_class.valid?(state: accepted, scope: token('other account'))).to be(false)
+      fact[:evidence_requirement][:references].clear
+      expect(review(accepted)[:facts].first[:evidence_requirement]).to eq(requirement)
+    end
+
+    it 'distinguishes a human request for evidence from an authorization to read a document' do
+      no_name = requirement.merge(scope: 'work', references: [])
+      result = review(observe(nil, qualified.merge(evidence_requirement: no_name)))
+      expect(result[:facts]).to contain_exactly(include(evidence_requirement: no_name))
+      invalid = [requirement.merge(grant: true), requirement.merge(scope: 'all'), requirement.merge(source: 'z' * 121),
+                 requirement.merge(source: ''), requirement.merge(references: ['a' * 65]), requirement.merge(references: '../file'),
+                 requirement.merge(references: Array.new(7) { |index| "label-#{index}" }),
+                 requirement.merge(references: %w[one ONE]), requirement.merge(references: ['docs/private.txt']),
+                 requirement.merge(references: ['https://example.org']), requirement.merge(references: ['../private']),
+                 requirement.merge(evidence: 'full transcript')]
+      invalid.each do |options|
+        expect(observe(nil, qualified.merge(evidence_requirement: options))[:entries]).to be_empty
+      end
+    end
+
+    it 'binds the requirement to the current fact and erases it on replacement or withdrawal' do
+      earlier = round_trip(observe(nil, work))
+      prior_id = review(earlier).dig(:facts, 0, :id)
+      revised = round_trip(observe(earlier, qualified.merge(action: 'correct', ref: prior_id), event: 2))
+      current = review(revised)[:facts].fetch(0)
+      expect(current[:id]).not_to eq(prior_id)
+      expect(current[:evidence_requirement]).to eq(requirement)
+      expect(observe(revised, work.merge(action: 'forget', ref: prior_id), event: 3)).to eq(revised)
+      forged = round_trip(revised)
+      forged[:entries].first[:evidence_requirement][:source] = 'unrelated manual'
+      expect(described_class.valid?(state: forged, scope: scope)).to be(false)
+      replaced = observe(revised, work.merge(action: 'correct', ref: current[:id]), event: 4)
+      expect(review(replaced)[:facts].first).not_to have_key(:evidence_requirement)
+      removed = described_class.forget(state: revised, id: current[:id], scope: scope)
+      expect(Legion::JSON.dump(removed)).not_to include('venue.md', 'safety.md', 'evidence_requirement')
+    end
+
+    it 'never turns inferred, unrelated or third-party data into an explicit requirement' do
+      [qualified.merge(source: 'inferred'), qualified.merge(kind: 'interest'), qualified.merge(kind: 'preference'),
+       qualified.merge(confidence: 0.6)].each do |candidate|
+        expect(observe(nil, candidate)[:entries]).to be_empty
+      end
+      expect(observe(nil, qualified, role: 'assistant')[:entries]).to be_empty
+      expect(observe(nil, qualified, source_type: :tool)[:entries]).to be_empty
+    end
+  end
+
   describe 'live learning policy' do
     let(:settings) { Legion::Extensions::Agentic::Memory.default_settings }
 

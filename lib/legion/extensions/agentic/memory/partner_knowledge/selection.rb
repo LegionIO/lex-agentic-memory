@@ -23,7 +23,7 @@ module Legion
                 support = qualifying_ids(row: row, policy: policy)
                 established = siblings.one? && established?(row: row, policy: policy, support: support)
                 if established
-                  item[:approach] = row[:approach] if row.key?(:approach)
+                  item.merge!(row.slice(:approach, :evidence_requirement))
                   # Executive can require more independent support than Memory.
                   # Keep every retained ID available for a later withdrawal.
                   item[:support_ids] = support if item[:source] == 'inferred' && work_kinds.include?(item[:kind])

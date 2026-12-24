@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.11] - 2026-12-24
+
+### Added
+- Retain an explicit source requirement on the scoped need or opportunity that it qualifies. A replacement changes the fact ID, ordinary corroboration preserves the requirement, and forgetting the item removes it. Existing facts without a requirement keep their IDs.
+
 ## [0.2.10] - 2026-12-24
 
 ### Changed

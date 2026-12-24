@@ -92,6 +92,11 @@ module Legion
               return if concept[:ref] && !digest?(concept[:ref])
               return if copied_label?(concept, input[:evidence])
 
+              if input.key?(:evidence_requirement)
+                return unless direct_change?(concept) && requirement?(input)
+
+                concept[:evidence_requirement] = input[:evidence_requirement]
+              end
               concept[:approach] = input[:approach] if reviewed_approach?(concept, input[:approach])
               concept
             end
@@ -99,9 +104,11 @@ module Legion
             # The Language reviewer supplies this optional category independently
             # of the original wording. Never infer it from the label or cues.
             def reviewed_approach?(concept, approach)
-              concept[:kind] == 'preference' && direct?(concept) &&
-                %w[assert correct].include?(concept[:action]) && Legion::Extensions::Agentic::Memory::PartnerKnowledge::APPROACHES.include?(approach)
+              concept[:kind] == 'preference' && direct_change?(concept) &&
+                Legion::Extensions::Agentic::Memory::PartnerKnowledge::APPROACHES.include?(approach)
             end
+
+            def direct_change?(concept) = direct?(concept) && %w[assert correct].include?(concept[:action])
 
             def apply_concept(state:, input:, token:, conversation:, policy:, **)
               concept = normalize_concept(input)
@@ -155,7 +162,7 @@ module Legion
                 discard_alternatives(state, row)
                 support(state: state, row: row, evidence: evidence, cues: [], policy: policy)
               when 'correct'
-                replacement = row.slice(:topic, :scope, :kind).merge(concept.slice(:value, :cues, :approach))
+                replacement = row.slice(:topic, :scope, :kind).merge(concept.slice(:value, :cues, :approach, :evidence_requirement))
                 return unless valid_claim?(replacement)
 
                 discard_alternatives(state, row)
@@ -183,7 +190,7 @@ module Legion
                 return
               end
 
-              if claim[:approach] && row && row[:approach] != claim[:approach]
+              if row && changed_selection?(row, claim)
                 retire(state, row, veto: false)
                 row = nil
               end
@@ -191,8 +198,13 @@ module Legion
               support(state: state, row: row, evidence: evidence, cues: claim.fetch(:cues, []), policy: policy)
             end
 
+            def changed_selection?(row, claim)
+              %i[approach evidence_requirement].any? { |field| claim.key?(field) && row[field] != claim[field] }
+            end
+
             def new_entry(state, claim, token)
-              row = claim.slice(:kind, :scope, :topic, :value, :approach).merge(first: token, last: token, evidence: [], cues: [])
+              row = claim.slice(:kind, :scope, :topic, :value, :approach, :evidence_requirement)
+                         .merge(first: token, last: token, evidence: [], cues: [])
               row[:id] = fact_id(row, state[:scope])
               row
             end
