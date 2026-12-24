@@ -48,6 +48,45 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       let(:snapshot) { round_trip(observe(nil, request)) }
       let(:id) { snapshot[:entries].first[:id] }
 
+      it 'leaves an identical replacement untouched without consuming the evidence ID' do
+        [work, qualified.merge(kind: 'opportunity'), original, request].each do |item|
+          initial = round_trip(observe(nil, item))
+          target = initial[:entries].first.fetch(:id)
+          options = { scope: scope, id: target, outcome: 'corrected', evidence_id: token(2) }
+          unchanged = described_class.feedback(state: initial, replacement: item[:value].dup, **options)
+          expect(round_trip(unchanged)).to eq(initial)
+          expect(unchanged[:entries].first).not_to equal(initial[:entries].first)
+          expect(described_class.feedback(state: unchanged, replacement: item[:value], **options)).to eq(initial)
+
+          changed = described_class.feedback(state: unchanged, replacement: 'New work for another venue', **options)
+          replacement = review(round_trip(changed))[:facts].fetch(0)
+          expect(replacement).to include(value: 'New work for another venue', evidence_ids: [token(2)])
+          expect(replacement[:id]).not_to eq(target)
+          expect(replacement.keys & %i[evidence_requirement review_requirement deliverable_requirement]).to be_empty
+          expect(described_class.feedback(state: changed, replacement: item[:value], **options)).to eq(changed)
+        end
+      end
+
+      it 'distinguishes a reviewed amendment from an unchanged correction of the same work' do
+        same = described_class.feedback(state: snapshot, scope: scope, id: id, outcome: 'corrected',
+                                        replacement: work[:value], evidence_id: token(2))
+        expect(same).to eq(snapshot)
+        amended = work.merge(action: 'correct', ref: id, deliverable_requirement: product.merge(criteria: ['Check the count twice']))
+        revised = observe(same, amended, event: 2, chat: other)
+        row = review(round_trip(revised))[:facts].first
+        expect(row).to include(evidence_requirement: requirement, review_requirement: challenge,
+                               deliverable_requirement: amended[:deliverable_requirement])
+        expect(row[:id]).not_to eq(id)
+        expect(observe(revised, amended, event: 3, chat: other)).to eq(revised)
+      end
+
+      it 'keeps corrections to case-sensitive units distinct' do
+        initial = observe(nil, request.merge(value: 'Compare the total in MB'))
+        replacement = described_class.feedback(state: initial, scope: scope, id: initial[:entries].first[:id],
+                                               outcome: 'corrected', replacement: 'Compare the total in Mb', evidence_id: token(2))
+        expect(review(replacement)[:facts].first).to include(value: 'Compare the total in Mb')
+      end
+
       it 'preserves legacy IDs and returns all three requirements on the same established fact' do
         legacy = [scope, 'need', 'project', 'rehearsal', 'checklist for each rehearsal', token(1),
                   requirement.values_at(:source, :references, :scope), challenge.values_at(:kind, :claim)]

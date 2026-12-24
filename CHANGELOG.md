@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.14] - 2026-12-24
+
+### Fixed
+- Leave a need or opportunity unchanged when a text-only correction repeats its exact value. Preserve its ID, evidence, sources, independent review and deliverable criteria without consuming the correction's evidence ID.
+
 ## [0.2.13] - 2026-12-24
 
 ### Added

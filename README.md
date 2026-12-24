@@ -170,6 +170,13 @@ requirement preserves the others on the same work. A replacement of the work
 itself must supply its own requirements. Withdrawing the need removes them
 together. Existing records without a deliverable requirement keep their IDs.
 
+For a need or opportunity, `feedback(outcome: 'corrected', replacement: ...)`
+compares the replacement text exactly, including case and spacing. Repeating
+the current value leaves the fact ID, evidence and requirements intact and
+does not consume the evidence ID. A different value replaces the work and
+starts with its own evidence. Use `observe` with the reviewed change and
+the current fact ID to amend a requirement on the same work.
+
 Pass the current owner’s pending and suspended fact IDs in `held_ids:` to
 `observe` and `feedback`. Include the source facts of suspended work. An
 unlinked restatement cannot replace the held subject. Expiry and capacity
@@ -180,7 +187,7 @@ retain the existing behavior.
 
 - `review` separates usable facts, hypotheses and recent references.
 - `recent` supplies a bounded list for follow-up interpretation. `hypotheses` ranks questions for confirmation.
-- `feedback` accepts explicit confirmation, correction, rejection, resolution or forgetting by exact scoped ID. Corrections invalidate old IDs.
+- `feedback` accepts explicit confirmation, correction, rejection, resolution or forgetting by exact scoped ID. A recorded correction invalidates the old ID.
 - `forget` removes a fact, supporting labels and its links to episodes. Event hashes can remain to prevent replay.
 
 A reviewed turn's `relevant_ids` are an allowlist, even when empty. The

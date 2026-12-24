@@ -42,7 +42,12 @@ module Legion
               action = Legion::Extensions::Agentic::Memory::PartnerKnowledge::Reducer::FEEDBACK[outcome.to_s]
               log.debug { "[memory] operation=partner_feedback matched=#{!row.nil?} action=#{action || :unknown}" }
               return draft unless row && action
-              return draft if action == 'correct' && !valid_value?(value: replacement)
+
+              if action == 'correct'
+                return draft unless valid_value?(value: replacement)
+                # A text-only correction cannot amend the conditions of unchanged work.
+                return draft if %w[need opportunity].include?(row[:kind]) && replacement == row[:value]
+              end
 
               concept = row.slice(:kind, :scope, :topic).merge(
                 ref: id, action: action, value: replacement, source: 'explicit', confidence: 1.0
