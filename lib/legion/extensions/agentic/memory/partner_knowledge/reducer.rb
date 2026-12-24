@@ -181,7 +181,11 @@ module Legion
               return unless label?(concept[:topic], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES)
 
               matches = state[:entries].select { |row| topic_key(row) == topic_key(concept) }
-              matches.first if matches.one?
+              return unless matches.one?
+              # A topic alone cannot identify a correction to a passage request.
+              return if concept[:action] == 'correct' && matches.first.dig(:evidence_requirement, :display)
+
+              matches.first
             end
 
             def revise(state:, concept:, row:, evidence:, policy:, **)
@@ -204,6 +208,8 @@ module Legion
                 if same_claim?(row, replacement) && requirements.any?
                   retained = requirements_for(row)
                   replacement = retained.merge(replacement)
+                  return unless work_requirements?(replacement)
+
                   if row[:value] == replacement[:value] && requirements_for(replacement) == retained
                     yield row[:id], policy if block_given? && concept[:ref] == row[:id]
                     return
@@ -228,6 +234,9 @@ module Legion
               fingerprint = veto_id(state, claim)
               siblings = state[:entries].select { |row| topic_key(row) == topic_key(claim) }
               row = siblings.find { |item| same_claim?(item, claim) }
+              revised = selection_change(row: row, claim: claim) if row
+              return if revised == :incompatible
+
               if direct?(evidence)
                 state[:vetoes].delete(fingerprint)
                 siblings.each { |other| retire(state, other, veto: false) unless other == row || explicit?(other) }
@@ -235,7 +244,7 @@ module Legion
                 return
               end
 
-              if row && (revised = selection_change(row: row, claim: claim))
+              if revised
                 retire(state, row, veto: false)
                 claim = revised
                 row = nil
@@ -250,14 +259,12 @@ module Legion
               updates = requirements_for(claim)
               return if updates.empty?
 
-              # Repeating the same requirement in a shorter context cannot
-              # remove an existing source. Corrections take the revise path.
               retained = requirements_for(row)
-              current = retained[:evidence_requirement]
-              incoming = updates[:evidence_requirement]
-              if current && incoming && current.values_at(:source, :scope) == incoming.values_at(:source, :scope) &&
-                 (incoming[:references] - current[:references]).empty?
-                updates.delete(:evidence_requirement)
+              if retained[:evidence_requirement] && updates[:evidence_requirement]
+                source = asserted_source(current: retained[:evidence_requirement], incoming: updates[:evidence_requirement])
+                return :incompatible unless source
+
+                updates[:evidence_requirement] = source
               end
               current = retained[:deliverable_requirement]
               incoming = updates[:deliverable_requirement]
@@ -266,7 +273,21 @@ module Legion
               end
 
               combined = retained.merge(updates)
-              claim.merge(combined) unless combined == retained
+              return if combined == retained
+              return :incompatible unless work_requirements?(row.merge(combined))
+
+              claim.merge(combined)
+            end
+
+            # A shorter mention cannot withdraw sources or request passages
+            # from omitted documents. A new source carries its own choices.
+            def asserted_source(current:, incoming:, **)
+              return incoming unless current.values_at(:source, :scope) == incoming.values_at(:source, :scope)
+              return incoming unless (incoming[:references] - current[:references]).empty?
+              return current unless incoming.key?(:display)
+              return unless incoming[:references].size == current[:references].size
+
+              current.merge(display: incoming[:display])
             end
 
             def new_entry(state, claim, token)

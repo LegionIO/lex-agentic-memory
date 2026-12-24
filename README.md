@@ -141,6 +141,28 @@ cannot remove it. Each work requirement must meet the current
 Below that threshold, a proposed source cannot create a claim, replace an
 existing requirement or confirm a repeat. Earlier snapshots remain readable.
 
+For an explicit checklist need, a reviewed request to show exact passages
+beside individual items adds `display: 'verbatim'` to the evidence requirement.
+
+```ruby
+{
+  deliverable_requirement: { format: 'checklist', criteria: ['Check the setup'] },
+  evidence_requirement: { source: 'venue manual', scope: 'item', references: ['venue.md'], display: 'verbatim' }
+}
+```
+
+The caller verifies the request and checks permission again before showing
+a passage. Memory stores only the display choice and source labels. References
+alone never opt in. A new request for the same source must cover all its
+retained labels to add the choice. Repeating just the references keeps the
+current choice. To return to references alone, submit a reviewed `correct`
+amendment with the current fact ID and the evidence requirement without
+`display`. A different source needs its own request.
+
+The display choice changes the fact ID. Records without it keep their
+existing IDs. Upgrade readers to 0.2.18 or later before writing new records
+with this field. Older versions reject snapshots containing the field.
+
 When the human explicitly asks for an independent challenge to a claim,
 the same need or opportunity can also carry a `review_requirement`.
 The caller verifies the human's words and checks the active text limit.

@@ -181,6 +181,19 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
           end
         end
 
+        it 'confirms only a complete unchanged passage request and withholds stale or malformed amendments' do
+          quoted = request.merge(evidence_requirement: requirement.merge(display: 'verbatim'))
+          initial = round_trip(observe(nil, quoted))
+          target = initial[:entries].first.fetch(:id)
+          edit = quoted.merge(action: 'correct', ref: target)
+          expect(observe_amendment(edit, prior: initial)).to eq([initial, [{ unchanged_work_id: target }]])
+          expect(observe_amendment(edit, prior: initial, held: [target])).to eq([initial, []])
+          expect(observe_amendment(edit.merge(ref: id), prior: initial)).to eq([initial, []])
+          malformed = edit.merge(evidence_requirement: requirement.merge(display: nil))
+          expect(observe_amendment(malformed, prior: initial)).to eq([initial, []])
+          expect(observe_amendment(edit.merge(evidence_requirement: requirement), prior: initial).last).to be_empty
+        end
+
         it 'never certifies a mixed turn or a changed or untyped replacement' do
           amended = repeat.merge(deliverable_requirement: product.merge(criteria: product[:criteria].reverse))
           [nil, false, repeat, amended, work.merge(action: 'forget', ref: id), repeat.merge(ref: token('stale'))].each do |other_edit|
@@ -251,6 +264,103 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
             condition = { format: format, criteria: criteria }
             result = round_trip(observe(nil, work.merge(scope: 'standing', deliverable_requirement: condition)))
             expect(review(result)[:facts]).to contain_exactly(include(scope: 'standing', deliverable_requirement: condition))
+          end
+        end
+      end
+
+      context 'when a reviewed item checklist requests exact passages' do
+        let(:passages) { requirement.merge(display: 'verbatim') }
+        let(:quoted_request) { request.merge(evidence_requirement: passages) }
+        let(:quoted) { round_trip(observe(nil, quoted_request)) }
+        let(:quoted_id) { quoted[:entries].first.fetch(:id) }
+
+        it 'keeps the original identity without display and binds the choice to this checklist on restore' do
+          # This three-requirement fixture was recorded with Memory 0.2.17.
+          expect(id).to eq('a6d8af887d2f9ed69d75f35eb43d4f3855f91ec316bb1125fade6f832acb1e14')
+          expect(quoted_id).not_to eq(id)
+          expect(described_class.valid?(state: quoted, scope: scope)).to be(true)
+          expect(review(quoted)[:facts]).to contain_exactly(include(id: quoted_id, evidence_requirement: passages,
+                                                                    review_requirement: challenge, deliverable_requirement: product))
+          expect(recall(quoted, relevant_ids: [id])).to be_empty
+          expect(recall(quoted, relevant_ids: [quoted_id]).first[:evidence_requirement]).to eq(passages)
+          recent = described_class.recent(state: quoted, scope: scope, conversation: conversation)
+          expect(recent.first).not_to have_key(:evidence_requirement)
+
+          [snapshot, quoted].each do |prior|
+            altered = round_trip(prior)
+            altered[:entries].first[:evidence_requirement] = prior == quoted ? requirement : passages
+            expect(described_class.valid?(state: altered, scope: scope)).to be(false)
+            expect { observe(altered, work, event: 2) }.to raise_error(described_class::InvalidState)
+          end
+        end
+
+        it 'requires the reviewed checklist and the existing confidence and ownership checks' do
+          [quoted_request.except(:deliverable_requirement), quoted_request.merge(kind: 'opportunity'),
+           quoted_request.merge(scope: 'turn'), quoted_request.merge(source: 'inferred'), quoted_request.merge(confidence: 0.79),
+           quoted_request.merge(deliverable_requirement: product.merge(format: 'draft')),
+           quoted_request.merge(evidence_requirement: passages.merge(scope: 'work'))].each do |input|
+            expect(observe(nil, input)[:entries]).to be_empty
+          end
+          expect(observe(nil, quoted_request, role: 'assistant')[:entries]).to be_empty
+          expect(observe(nil, quoted_request, quoted: true)[:entries]).to be_empty
+          expect(observe(nil, quoted_request.merge(scope: 'standing'))[:entries].size).to eq(1)
+          original_state = snapshot
+          Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: { direct_threshold: 0.95 } } } }) do
+            expect(observe(original_state, quoted_request, event: 2, chat: other)).to eq(original_state)
+          end
+        end
+
+        it 'rejects malformed or extra evidence fields without changing or crediting existing work' do
+          invalid = [nil, 'verbatim', passages.except(:references), passages.merge(quote: 'An excerpt'), passages.merge(grant: true),
+                     passages.merge(references: %w[venue.md VENUE.md]), passages.merge('display' => 'verbatim')]
+          invalid.concat([nil, true, false, :verbatim, 'yes', 'verbatim ', ['verbatim']].map { |choice| passages.merge(display: choice) })
+          invalid.each do |item|
+            input = request.merge(evidence_requirement: item)
+            expect(observe(snapshot, input, event: 2, chat: other)).to eq(snapshot)
+            expect(observe(quoted, input.merge(action: 'correct', ref: quoted_id), event: 2)).to eq(quoted)
+          end
+        end
+
+        it 'adds display only for the full source set and preserves the original reference order' do
+          [[], ['venue.md']].each do |labels|
+            incomplete = request.merge(evidence_requirement: passages.merge(references: labels))
+            expect(observe(snapshot, incomplete, event: 2, chat: other)).to eq(snapshot)
+          end
+          full = quoted_request.merge(evidence_requirement: passages.merge(references: passages[:references].reverse))
+          upgraded = round_trip(observe(snapshot, full, event: 2, chat: other))
+          item = review(upgraded)[:facts].first
+          expect(item).to include(evidence_requirement: passages, review_requirement: challenge, deliverable_requirement: product, evidence_ids: [token(2)])
+          expect(item[:id]).not_to eq(id)
+          expect(observe(upgraded, full, event: 2, chat: other)).to eq(upgraded)
+        end
+
+        it 'preserves display on ordinary corroboration and returns to references alone on a bound correction' do
+          [work, request, request.merge(evidence_requirement: requirement.merge(references: ['venue.md']))].each do |input|
+            result = round_trip(observe(quoted, input, event: 2, chat: other))
+            expect(review(result)[:facts]).to contain_exactly(include(id: quoted_id, evidence_requirement: passages))
+          end
+          edit = qualified.merge(action: 'correct', ref: quoted_id)
+          expect(observe(quoted, edit.except(:ref), event: 2)).to eq(quoted)
+          expect(observe(quoted, edit.merge(ref: id), event: 2)).to eq(quoted)
+          amended = round_trip(observe(quoted, edit, event: 2))
+          current = review(amended)[:facts].first
+          expect(current).to include(evidence_requirement: requirement, review_requirement: challenge, deliverable_requirement: product)
+          expect(current[:id]).not_to eq(quoted_id)
+          expect(observe(amended, edit, event: 3)).to eq(amended)
+        end
+
+        it 'withholds incompatible product changes and never transfers display to replacement sources' do
+          draft = work.merge(deliverable_requirement: product.merge(format: 'draft'))
+          expect(observe(quoted, draft, event: 2, chat: other)).to eq(quoted)
+          amendment = draft.merge(action: 'correct', ref: quoted_id)
+          expect(observe(quoted, amendment, event: 2)).to eq(quoted)
+          changed = observe(quoted, amendment.merge(evidence_requirement: requirement), event: 2)
+          expect(review(round_trip(changed))[:facts].first).to include(deliverable_requirement: draft[:deliverable_requirement],
+                                                                       evidence_requirement: requirement, review_requirement: challenge)
+
+          [requirement.merge(source: 'other venue'), requirement.merge(references: ['other.md']), requirement.merge(scope: 'work')].each do |source|
+            replacement = observe(quoted, work.merge(evidence_requirement: source), event: 2)
+            expect(review(round_trip(replacement))[:facts].first[:evidence_requirement]).to eq(source)
           end
         end
       end

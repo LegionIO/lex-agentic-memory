@@ -135,7 +135,7 @@ module Legion
               return true unless row.key?(:evidence_requirement)
 
               item = row[:evidence_requirement]
-              return false unless fields?(item, %i[source references scope]) && %w[item work].include?(item[:scope])
+              return false unless evidence_fields?(row, item)
               return false unless source_name?(item[:source], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES)
 
               labels = item[:references]
@@ -143,6 +143,14 @@ module Legion
               return false unless bounded?(labels, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUES) { |label| source_name?(label, limit) }
 
               labels.map { |label| canonical(label) }.uniq.size == labels.size
+            end
+
+            def evidence_fields?(row, item)
+              return false unless item.is_a?(Hash)
+              return fields?(item, %i[source references scope]) && %w[item work].include?(item[:scope]) unless item.key?(:display)
+
+              fields?(item, %i[source references scope display]) && item.values_at(:scope, :display) == %w[item verbatim] &&
+                row.dig(:deliverable_requirement, :format) == 'checklist'
             end
 
             def deliverable_requirement?(row)
@@ -203,7 +211,11 @@ module Legion
             def fact_id(row, scope)
               fields = [scope, *topic_key(row), canonical(row[:value]), row[:first]]
               fields << row[:approach] if row.key?(:approach)
-              fields << row[:evidence_requirement].values_at(:source, :references, :scope) if row.key?(:evidence_requirement)
+              if row.key?(:evidence_requirement)
+                item = row[:evidence_requirement]
+                fields << item.values_at(:source, :references, :scope)
+                fields << item[:display] if item.key?(:display)
+              end
               fields << row[:review_requirement].values_at(:kind, :claim) if row.key?(:review_requirement)
               fields << row[:deliverable_requirement].values_at(:format, :criteria) if row.key?(:deliverable_requirement)
               digest(fields)

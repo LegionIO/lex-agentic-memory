@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.18] - 2026-12-24
+
+### Added
+- Remember a reviewed request to show an exact passage beside each checklist item. Keep existing fact IDs when the request is absent and reject incomplete source changes without recording support.
+
 ## [0.2.17] - 2026-12-24
 
 ### Fixed
