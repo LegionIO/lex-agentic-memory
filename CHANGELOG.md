@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.12] - 2026-12-24
+
+### Added
+- Retain an explicitly requested independent challenge with the scoped need or opportunity. Keep the human claim separate from the evidence requirement. Changing either replaces the fact ID, and withdrawing the fact removes both. Existing work without a challenge keeps its ID.
+
+### Changed
+- Validate contact sampling and receipt selection against the same configured count. The existing 1 to 400 range remains independent of write batch size.
+
 ## [0.2.11] - 2026-12-24
 
 ### Fixed

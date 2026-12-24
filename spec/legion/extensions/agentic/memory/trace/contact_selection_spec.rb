@@ -81,6 +81,17 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, 'contact sele
     end
   end
 
+  it 'uses the same allowed contact count for reads and selection independently of the write batch size' do
+    options = { trace: { local_batch_size: 1 }, trace_query: { contact_sample_limit: 400 } }
+    sample = contact.merge(events: Array.new(400) { |index| event(index.to_s) })
+    receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
+    Legion::Settings.with_overlay(extensions: { agentic: { memory: options } }) do
+      expect(client.contact_pattern(**scope, **contact.slice(:context_key, :generation))).to include(success: true)
+      expect(receipt.valid_contact?(**query, contact: sample)).to be(true)
+      expect(receipt.valid_contact?(**query, contact: sample.merge(events: sample[:events] + [event('extra')]))).to be(false)
+    end
+  end
+
   it 'checks the same scope on an injected store and keeps private clients on SQLite' do
     allow(Legion::Extensions::Agentic::Memory::Trace).to receive(:local_database).and_return(nil)
     store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: scope[:agent_id], identity: scope[:identity])

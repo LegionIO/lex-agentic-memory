@@ -25,7 +25,7 @@ module Legion
                 return { success: false, reason: :scope_mismatch } unless store_matches?(store: @default_store, scope: scope)
 
                 limit = Legion::Extensions::Agentic::Memory.settings[:trace_query][:contact_sample_limit]
-                Legion::Extensions::Agentic::Memory::Validation.integer!(value: limit, name: 'trace_query.contact_sample_limit', range: 1..400)
+                Legion::Extensions::Agentic::Memory::Validation.contact_sample!(limit: limit)
                 db = Legion::Extensions::Agentic::Memory::Trace.local_database
                 return { success: false, reason: :local_store_unavailable } unless db
 

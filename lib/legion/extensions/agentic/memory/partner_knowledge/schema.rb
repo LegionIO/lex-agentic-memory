@@ -107,9 +107,11 @@ module Legion
 
             def entry_fields?(row)
               return false unless row.is_a?(Hash)
-              if row.key?(:evidence_requirement)
-                return fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS + [:evidence_requirement]) &&
-                       requirement?(row)
+
+              requirements = row.slice(:evidence_requirement, :review_requirement)
+              unless requirements.empty?
+                return fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS + requirements.keys) &&
+                       work_requirements?(row)
               end
               return fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS) unless row.key?(:approach)
 
@@ -117,10 +119,12 @@ module Legion
                 fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS + [:approach])
             end
 
-            # A source name describes how to verify work. No grant, path or
-            # conversation belongs to the requirement.
-            def requirement?(row)
+            # The caller has verified the wording. Keep the exact claim and
+            # source labels without granting access or retaining the transcript.
+            def work_requirements?(row)
               return false unless %w[need opportunity].include?(row[:kind])
+              return false if row.key?(:review_requirement) && !review_requirement?(row[:review_requirement])
+              return true unless row.key?(:evidence_requirement)
 
               item = row[:evidence_requirement]
               return false unless fields?(item, %i[source references scope]) && %w[item work].include?(item[:scope])
@@ -131,6 +135,13 @@ module Legion
               return false unless bounded?(labels, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUES) { |label| source_name?(label, limit) }
 
               labels.map { |label| canonical(label) }.uniq.size == labels.size
+            end
+
+            def review_requirement?(item)
+              return false unless fields?(item, %i[kind claim]) && item[:kind] == 'independent_challenge'
+
+              text = item[:claim]
+              label?(text, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES) && text == text.strip
             end
 
             def source_name?(label, limit)
@@ -151,7 +162,7 @@ module Legion
             def supported_entry?(row)
               max_evidence = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EVIDENCE
               return false unless bounded?(row[:evidence], max_evidence) { |evidence| valid_evidence?(evidence) }
-              return false if (row.key?(:approach) || row.key?(:evidence_requirement)) && !explicit?(row)
+              return false if (row.key?(:approach) || row.key?(:evidence_requirement) || row.key?(:review_requirement)) && !explicit?(row)
 
               !row[:evidence].empty? &&
                 digests?(row[:evidence].map { |item| item[:id] }, max_evidence) &&
@@ -172,6 +183,7 @@ module Legion
               fields = [scope, *topic_key(row), canonical(row[:value]), row[:first]]
               fields << row[:approach] if row.key?(:approach)
               fields << row[:evidence_requirement].values_at(:source, :references, :scope) if row.key?(:evidence_requirement)
+              fields << row[:review_requirement].values_at(:kind, :claim) if row.key?(:review_requirement)
               digest(fields)
             end
 

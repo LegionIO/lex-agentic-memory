@@ -73,6 +73,7 @@ module Legion
 
               terms = canonical(text).scan(/[\p{L}\p{M}\p{N}]+/)
               labels = concept.values_at(:topic, :value)
+              labels << concept[:review_requirement][:claim] if concept[:review_requirement].is_a?(Hash)
               labels.concat(concept[:cues].first(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUES)) if concept[:cues].is_a?(Array)
               labels.any? do |item|
                 label?(item, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES) &&
@@ -80,7 +81,7 @@ module Legion
               end
             end
 
-            def normalize_concept(input)
+            def normalize_concept(input, policy:)
               return unless input.is_a?(Hash)
 
               concept = input.slice(:kind, :action, :scope, :topic, :value, :cues, :ref, :source, :confidence)
@@ -93,13 +94,18 @@ module Legion
               return if concept[:ref] && !digest?(concept[:ref])
               return if copied_label?(concept, input[:evidence])
 
-              if input.key?(:evidence_requirement)
-                return unless direct_change?(concept) && requirement?(input)
+              concept.merge!(input.slice(:evidence_requirement, :review_requirement))
+              return unless admissible_requirements?(concept: concept, policy: policy)
 
-                concept[:evidence_requirement] = input[:evidence_requirement]
-              end
               concept[:approach] = input[:approach] if reviewed_approach?(concept, input[:approach])
               concept
+            end
+
+            def admissible_requirements?(concept:, policy:)
+              return true unless concept.key?(:evidence_requirement) || concept.key?(:review_requirement)
+              return false if concept.key?(:review_requirement) && concept[:confidence] < policy[:direct_threshold]
+
+              direct_change?(concept) && work_requirements?(concept)
             end
 
             # The Language reviewer supplies this optional category independently
@@ -112,7 +118,7 @@ module Legion
             def direct_change?(concept) = direct?(concept) && %w[assert correct].include?(concept[:action])
 
             def apply_concept(state:, input:, token:, conversation:, policy:, held:, **)
-              concept = normalize_concept(input)
+              concept = normalize_concept(input, policy: policy)
               return unless concept
               return if protected_claim?(state, concept, held)
 
@@ -184,8 +190,14 @@ module Legion
                 discard_alternatives(state, row)
                 support(state: state, row: row, evidence: evidence, cues: [], policy: policy)
               when 'correct'
-                replacement = row.slice(:topic, :scope, :kind).merge(concept.slice(:value, :cues, :approach, :evidence_requirement))
+                replacement = row.slice(:topic, :scope, :kind).merge(concept.slice(:value, :cues, :approach, :evidence_requirement, :review_requirement))
                 return unless valid_claim?(replacement)
+
+                # A correction to one requirement keeps the other on the same
+                # work. A replacement of the work itself needs fresh evidence.
+                if same_claim?(row, replacement) && (concept.key?(:evidence_requirement) || concept.key?(:review_requirement))
+                  replacement = row.slice(:evidence_requirement, :review_requirement).merge(replacement)
+                end
 
                 discard_alternatives(state, row)
                 retire(state, row, veto: false)
@@ -212,30 +224,37 @@ module Legion
                 return
               end
 
-              if row && changed_selection?(row, claim)
+              if row && (revised = selection_change(row: row, claim: claim))
                 retire(state, row, veto: false)
+                claim = revised
                 row = nil
               end
               row ||= new_entry(state, claim, evidence[:id])
               support(state: state, row: row, evidence: evidence, cues: claim.fetch(:cues, []), policy: policy)
             end
 
-            def changed_selection?(row, claim)
-              return row[:approach] != claim[:approach] if claim.key?(:approach)
+            def selection_change(row:, claim:)
+              return claim if claim.key?(:approach) && row[:approach] != claim[:approach]
 
-              incoming = claim[:evidence_requirement]
-              return false unless incoming
-
-              current = row[:evidence_requirement]
-              return true unless current && current.values_at(:source, :scope) == incoming.values_at(:source, :scope)
+              updates = claim.slice(:evidence_requirement, :review_requirement)
+              return if updates.empty?
 
               # Repeating the same requirement in a shorter context cannot
               # remove an existing source. Corrections take the revise path.
-              (incoming[:references] - current[:references]).any?
+              retained = row.slice(:evidence_requirement, :review_requirement)
+              current = retained[:evidence_requirement]
+              incoming = updates[:evidence_requirement]
+              if current && incoming && current.values_at(:source, :scope) == incoming.values_at(:source, :scope) &&
+                 (incoming[:references] - current[:references]).empty?
+                updates.delete(:evidence_requirement)
+              end
+
+              combined = retained.merge(updates)
+              claim.merge(combined) unless combined == retained
             end
 
             def new_entry(state, claim, token)
-              row = claim.slice(:kind, :scope, :topic, :value, :approach, :evidence_requirement)
+              row = claim.slice(:kind, :scope, :topic, :value, :approach, :evidence_requirement, :review_requirement)
                          .merge(first: token, last: token, evidence: [], cues: [])
               row[:id] = fact_id(row, state[:scope])
               row

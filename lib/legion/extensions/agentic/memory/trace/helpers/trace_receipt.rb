@@ -33,7 +33,7 @@ module Legion
 
                 events = contact[:events]
                 limit = Legion::Extensions::Agentic::Memory.settings[:trace_query][:contact_sample_limit]
-                Legion::Extensions::Agentic::Memory::Validation.integer!(value: limit, name: 'trace_query.contact_sample_limit', range: 1..400)
+                Legion::Extensions::Agentic::Memory::Validation.contact_sample!(limit: limit)
                 events.is_a?(Array) && events.size <= limit && events.all? { |id| digest?(value: id) }
               end
 

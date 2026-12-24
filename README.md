@@ -138,6 +138,24 @@ caller must verify the original wording and enforce source permissions.
 Changing this requirement replaces the fact ID. Ordinary corroboration
 cannot remove it. Earlier snapshots remain readable.
 
+When the human explicitly asks for an independent challenge to a claim,
+the same need or opportunity can also carry a `review_requirement`.
+The caller verifies the human's words and checks the active text limit.
+Memory accepts only the kind and the exact claim, within the existing
+320-byte value format.
+
+```ruby
+{ kind: 'independent_challenge', claim: 'A restart guarantees exactly one child' }
+```
+
+The claim belongs to the standing or project fact. It grants no tool access,
+confirms no review and supplies no feedback about the person. The caller
+must check citations and bind any later review to the current work.
+Changing the claim or its sources changes the fact ID. Updating just one
+requirement on unchanged work preserves the other. A replacement of the
+work itself must supply its own requirements. A withdrawal removes both.
+Facts without a review requirement retain their existing IDs.
+
 Pass the current owner’s pending and suspended fact IDs in `held_ids:` to
 `observe` and `feedback`. Include the source facts of suspended work. An
 unlinked restatement cannot replace the held subject. Expiry and capacity

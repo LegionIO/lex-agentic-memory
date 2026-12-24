@@ -40,6 +40,127 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
     let(:requirement) { { source: 'venue and safety manuals', scope: 'item', references: %w[venue.md safety.md] } }
     let(:qualified) { work.merge(evidence_requirement: requirement) }
 
+    context 'when the human explicitly asks for an independent challenge' do
+      let(:challenge) { { kind: 'independent_challenge', claim: 'A second rehearsal prevents every lighting failure' } }
+      let(:checked) { work.merge(review_requirement: challenge) }
+      let(:both) { qualified.merge(review_requirement: challenge) }
+
+      it 'binds the exact proposition to the scoped work, separately from its sources and original wording' do
+        old = review(observe(nil, qualified))[:facts].first
+        legacy = [scope, 'need', 'project', 'rehearsal', 'checklist for each rehearsal', token(1), requirement.values_at(:source, :references, :scope)]
+        expect(old[:id]).to eq(token(Legion::JSON.dump(legacy)))
+        snapshot = round_trip(observe(nil, both.merge(evidence: 'a transient quote'), content: 'the entire input'))
+        item = review(snapshot)[:facts].fetch(0)
+        expect(item).to include(review_requirement: challenge, evidence_requirement: requirement, source: 'explicit', evidence_ids: [token(1)])
+        expect(item[:id]).not_to eq(old[:id])
+        expect(recall(snapshot, relevant_ids: [item[:id]])).to contain_exactly(include(review_requirement: challenge))
+        expect(described_class.recent(state: snapshot, scope: scope, conversation: conversation).first).not_to have_key(:review_requirement)
+        expect(Legion::JSON.dump(snapshot)).not_to include('transient quote', 'entire input')
+        item[:review_requirement][:claim].clear
+        expect(review(snapshot)[:facts].first[:review_requirement]).to eq(challenge)
+        expect(described_class.valid?(state: snapshot, scope: token('another project'))).to be(false)
+      end
+
+      it 'preserves a standalone challenge on a standing opportunity and keeps its UTF-8 byte limit' do
+        exact = challenge.merge(claim: 'é' * 160)
+        item = work.merge(kind: 'opportunity', scope: 'standing', review_requirement: exact)
+        stored = round_trip(observe(nil, item))
+        expect(review(stored)[:facts]).to contain_exactly(include(review_requirement: exact, scope: 'standing'))
+        expect(review(stored)[:facts].first).not_to have_key(:evidence_requirement)
+      end
+
+      it 'rejects inferred, temporary, unsupported and nonhuman review instructions' do
+        [{ kind: 'preference' }, { kind: 'interest' }, { source: 'inferred' }, { scope: 'turn' },
+         { confidence: 0.79 }, { action: 'confirm' }].each do |change|
+          expect(observe(nil, checked.merge(change))[:entries]).to be_empty
+        end
+        [{ role: 'assistant' }, { source_type: 'tool' }, { document: true }, { generated: true }, { replayed: true }].each do |metadata|
+          expect(observe(nil, checked, **metadata)[:entries]).to be_empty
+        end
+        expect(observe(nil, checked, content: challenge[:claim])[:entries]).to be_empty
+      end
+
+      it 'rejects incomplete review, extra authority, raw proof and invalid labels before changing any work' do
+        initial = observe(nil, qualified)
+        invalid = [nil, {}, challenge.merge(kind: 'execute'), challenge.merge(grant: true), challenge.merge(tool: 'tool'),
+                   challenge.merge(evidence: 'raw text'), challenge.merge(rating: 1), challenge.merge(citation_ids: [token(4)])]
+        invalid.concat([nil, '', ' trailing ', "two\nlines", 'é' * 161, 'https://example.org', "\xff".b].map { |claim| challenge.merge(claim: claim) })
+        invalid.each do |item|
+          expect(observe(initial, qualified.merge(review_requirement: item), event: 2, chat: other)).to eq(initial)
+        end
+      end
+
+      it 'does not replace a claim on ordinary corroboration or expose an unsupported requirement' do
+        initial = round_trip(observe(nil, both))
+        id = initial[:entries].first[:id]
+        corroborated = observe(initial, work, event: 2, chat: other)
+        expect(review(corroborated)[:facts]).to contain_exactly(
+          include(id: id, review_requirement: challenge, evidence_requirement: requirement, evidence_ids: [token(1), token(2)])
+        )
+        Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: { direct_threshold: 0.95 } } } }) do
+          expect(described_class.valid?(state: initial, scope: scope)).to be(true)
+          expect(review(initial)[:facts]).to be_empty
+          expect(review(initial)[:hypotheses].first).not_to have_key(:review_requirement)
+          expect(observe(initial, checked.merge(review_requirement: challenge.merge(claim: 'Another claim')), event: 2)).to eq(initial)
+        end
+      end
+
+      it 'changes the fact ID when either requirement changes without discarding the other one' do
+        original = observe(nil, both)
+        id = original[:entries].first[:id]
+        revised = challenge.merge(claim: 'Two rehearsals cover the room lighting')
+        shorter = requirement.merge(references: ['venue.md'])
+        [checked.merge(review_requirement: revised), both.merge(review_requirement: revised, evidence_requirement: shorter),
+         checked.merge(action: 'correct', ref: id, review_requirement: revised)].each do |update|
+          changed = round_trip(observe(original, update, event: 2, chat: other))
+          item = review(changed)[:facts].fetch(0)
+          expect(item).to include(review_requirement: revised, evidence_requirement: requirement, evidence_ids: [token(2)])
+          expect(item[:id]).not_to eq(id)
+          expect(recall(changed, relevant_ids: [id])).to be_empty
+          expect(observe(changed, update, event: 2, chat: other)).to eq(changed)
+        end
+        source_only = qualified.merge(action: 'correct', ref: id, evidence_requirement: shorter)
+        corrected = observe(original, source_only, event: 3)
+        expect(review(corrected)[:facts]).to contain_exactly(include(review_requirement: challenge, evidence_requirement: shorter))
+        expect(corrected[:entries].first[:id]).not_to eq(id)
+        changed_source = requirement.merge(source: 'substitute venue manual', references: ['temporary.md'])
+        asserted = observe(original, qualified.merge(evidence_requirement: changed_source), event: 4)
+        expect(review(asserted)[:facts]).to contain_exactly(include(review_requirement: challenge, evidence_requirement: changed_source))
+        expect(asserted[:entries].first[:id]).not_to eq(id)
+      end
+
+      it 'rejects a tampered, transplanted or inferred review on restore' do
+        initial = observe(nil, checked)
+        %i[changed removed inferred].each do |mutation|
+          altered = round_trip(initial)
+          item = altered[:entries].first
+          item[:review_requirement][:claim] = 'New claim' if mutation == :changed
+          item.delete(:review_requirement) if mutation == :removed
+          item[:evidence].first[:source] = 'inferred' if mutation == :inferred
+          expect(described_class.valid?(state: altered, scope: scope)).to be(false)
+        end
+      end
+
+      it 'holds reassertions until the owner decides and retires the old claim on correction or removal' do
+        initial = round_trip(observe(nil, both))
+        id = initial[:entries].first[:id]
+        change = checked.merge(review_requirement: challenge.merge(claim: 'New claim'))
+        [change, change.merge(kind: 'opportunity'), change.merge(action: 'correct', ref: id)].each do |update|
+          expect(described_class.observe(state: initial, scope: scope, evidence_id: token(2), conversation: other,
+                                         turn: { concepts: [update] }, held_ids: [id])).to eq(initial)
+        end
+        replaced = observe(initial, work.merge(action: 'correct', ref: id, value: 'A new product'), event: 2)
+        expect(Legion::JSON.dump(replaced)).not_to include('review_requirement', 'evidence_requirement', id)
+        %w[resolved rejected forgotten].each do |outcome|
+          cleared = described_class.feedback(state: initial, scope: scope, id: id, outcome: outcome, evidence_id: token(3))
+          expect(cleared).to include(entries: [], episodes: [])
+          expect(Legion::JSON.dump(cleared)).not_to include(challenge[:claim], 'review_requirement')
+        end
+        removed = described_class.feedback(state: initial, scope: scope, id: id, outcome: 'forgotten', evidence_id: token(4), held_ids: [id])
+        expect(removed).to include(entries: [], episodes: [])
+      end
+    end
+
     it 'round trips the exact source names and scope without a transcript or extra support' do
       accepted = round_trip(observe(nil, qualified))
       fact = review(accepted)[:facts].fetch(0)
