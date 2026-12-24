@@ -29,14 +29,14 @@ module Legion
               label?(value, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES)
             end
 
-            def observe(state:, turn:, evidence_id:, conversation:, scope:, **)
+            def observe(state:, turn:, evidence_id:, conversation:, scope:, held_ids: [], **)
               draft = working_copy(state, scope)
-              result = copy(reduce(draft, turn, evidence_id, conversation))
+              result = copy(reduce(draft, turn, evidence_id, conversation, held_ids: held_ids))
               log.debug { "[memory] operation=partner_observe entries=#{result[:entries].size} episodes=#{result[:episodes].size}" }
               result
             end
 
-            def feedback(state:, scope:, id:, outcome:, evidence_id:, replacement: nil, conversation: nil, **)
+            def feedback(state:, scope:, id:, outcome:, evidence_id:, replacement: nil, conversation: nil, **context)
               draft = working_copy(state, scope)
               row = draft[:entries].find { |entry| entry[:id] == id }
               action = Legion::Extensions::Agentic::Memory::PartnerKnowledge::Reducer::FEEDBACK[outcome.to_s]
@@ -48,7 +48,9 @@ module Legion
                 ref: id, action: action, value: replacement, source: 'explicit', confidence: 1.0
               )
               conversation ||= digest([scope, 'review'])
-              copy(reduce(draft, { concepts: [concept] }, evidence_id, conversation))
+              held_ids = context.fetch(:held_ids, [])
+              held_ids -= [id] if action == 'forget'
+              copy(reduce(draft, { concepts: [concept] }, evidence_id, conversation, held_ids: held_ids))
             end
 
             def forget(state:, scope:, id:, **)

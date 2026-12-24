@@ -2,6 +2,10 @@
 
 ## [0.2.11] - 2026-12-24
 
+### Fixed
+- Preserve the original source order, evidence and fact ID when a repeat assertion only reorders or omits known document labels. A newly named source or an explicit correction still invalidates prior work.
+- Protect claims awaiting a removal decision during fresh assertions, automatic expiry and capacity enforcement. Owner-confirmed forgetting frees only its specific target.
+
 ### Added
 - Retain an explicit source requirement on the scoped need or opportunity that it qualifies. A replacement changes the fact ID, ordinary corroboration preserves the requirement, and forgetting the item removes it. Existing facts without a requirement keep their IDs.
 

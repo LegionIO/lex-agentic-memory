@@ -69,6 +69,40 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       end
     end
 
+    it 'retains both documents, votes and withdrawal links when corroboration reorders or omits source labels' do
+      retained = round_trip(observe(nil, qualified))
+      id = review(retained)[:facts].first[:id]
+      [requirement[:references].reverse, ['venue.md'], []].each do |labels|
+        repeated = qualified.merge(evidence_requirement: requirement.merge(references: labels))
+        state = round_trip(observe(retained, repeated, event: 2, chat: other))
+        expect(review(state)[:facts]).to contain_exactly(
+          include(id: id, evidence_requirement: requirement, evidence_ids: [token(1), token(2)])
+        )
+        expect(state[:episodes]).to contain_exactly(include(fact_ids: [id], id: token(1)), include(fact_ids: [id], id: token(2)))
+        expect(observe(state, repeated, event: 2, chat: other)).to eq(state)
+        expect(described_class.forget(state: state, scope: scope, id: id)).to include(entries: [], episodes: [])
+      end
+    end
+
+    it 'retires outdated work for a new source, changed scope or explicit reduction of an evidence requirement' do
+      accepted = round_trip(observe(nil, qualified))
+      id = review(accepted)[:facts].first[:id]
+      changes = [
+        qualified.merge(evidence_requirement: requirement.merge(references: %w[venue.md safety.md lighting.md])),
+        qualified.merge(evidence_requirement: requirement.merge(source: 'regional manuals')),
+        qualified.merge(evidence_requirement: requirement.merge(scope: 'work')),
+        qualified.merge(action: 'correct', ref: id, evidence_requirement: requirement.merge(references: ['venue.md']))
+      ]
+      changes.each do |change|
+        state = round_trip(observe(accepted, change, event: 2, chat: other))
+        revised = review(state)[:facts].fetch(0)
+        expect(revised[:id]).not_to eq(id)
+        expect(revised).to include(evidence_requirement: change[:evidence_requirement], evidence_ids: [token(2)])
+        expect(state[:episodes]).to contain_exactly(include(id: token(2), fact_ids: [revised[:id]]))
+        expect(observe(state, work.merge(action: 'forget', ref: id), event: 3)).to eq(state)
+      end
+    end
+
     it 'binds the requirement to the current fact and erases it on replacement or withdrawal' do
       earlier = round_trip(observe(nil, work))
       prior_id = review(earlier).dig(:facts, 0, :id)
@@ -84,6 +118,70 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
       expect(review(replaced)[:facts].first).not_to have_key(:evidence_requirement)
       removed = described_class.forget(state: revised, id: current[:id], scope: scope)
       expect(Legion::JSON.dump(removed)).not_to include('venue.md', 'safety.md', 'evidence_requirement')
+    end
+
+    it 'keeps presentation preferences and mandatory evidence on their respective claim types' do
+      initial = round_trip(observe(nil, qualified.merge(approach: 'checklist')))
+      first = review(initial)[:facts].first
+      expect(first).not_to have_key(:approach)
+      same = observe(initial, work.merge(approach: 'draft'), event: 2, chat: other)
+      expect(review(same)[:facts]).to contain_exactly(include(id: first[:id], evidence_requirement: requirement))
+      replacement = requirement.merge(references: ['new.md'])
+      next_input = qualified.merge(approach: 'checklist', evidence_requirement: replacement)
+      changed = observe(initial, next_input, event: 2, chat: other)
+      expect(review(changed)[:facts].first[:id]).not_to eq(first[:id])
+      expect(review(changed)[:facts].first[:evidence_requirement]).to eq(replacement)
+      expect(observe(nil, qualified.merge(approach: 'checklist', kind: 'preference'))[:entries]).to be_empty
+    end
+
+    context 'while the owner is deciding whether to remove the item' do
+      let(:initial) { round_trip(observe(nil, qualified)) }
+      let(:id) { review(initial)[:facts].first[:id] }
+      let(:holds) { Array.new(130) { |index| token("goal-#{index}") } + [id] }
+
+      def held_observation(prior, *rows, held: holds, event: 2)
+        described_class.observe(state: prior, scope: scope, evidence_id: token(event), conversation: other,
+                                turn: { concepts: rows, relevant_ids: [id] }, held_ids: held)
+      end
+
+      it 'preserves the decision target across reassertions, renamed sources and alternate interpretations' do
+        revised = qualified.merge(evidence_requirement: requirement.merge(references: ['new.md']))
+        [revised, revised.merge(kind: 'opportunity'), revised.merge(topic: '  REHEARSAL '),
+         work.merge(action: 'correct', ref: id), work.merge(action: 'resolved', ref: id),
+         work.merge(action: 'forget', ref: id)].each do |proposal|
+          expect(held_observation(initial, proposal)).to eq(initial)
+        end
+        unheld = held_observation(initial, revised, held: [])
+        expect(review(unheld)[:facts].first[:id]).not_to eq(id)
+      end
+
+      it 'continues unrelated learning without letting pressure evict a held record' do
+        policy = { max_entries: 2, inference_window: 1 }
+        Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: policy } } }) do
+          updated = held_observation(initial, work, claim)
+          expect(updated[:entries].size).to eq(2)
+          pressure = held_observation(updated, claim.merge(topic: 'Another topic'), event: 3)
+          expect(pressure[:entries].first).to eq(initial[:entries].first)
+          expect(pressure[:entries].last[:topic]).to eq('Another topic')
+          saturated = pressure[:entries].map { |row| row[:id] }
+          blocked = held_observation(pressure, claim.merge(topic: 'New topic'), held: saturated, event: 4)
+          expect(blocked).to eq(pressure)
+        end
+      end
+
+      it 'protects held inferences past expiration and allows owner removal only by exact ID' do
+        tentative = observe(nil, work.merge(source: 'inferred'))
+        target = tentative[:entries].first[:id]
+        Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: { inference_window: 1 } } } }) do
+          retained = held_observation(tentative, claim, held: [target])
+          expect(retained[:entries].first).to eq(tentative[:entries].first)
+          scope_args = { state: retained, scope: scope, id: target, held_ids: [target], evidence_id: token(3) }
+          expect(described_class.feedback(**scope_args, outcome: 'confirmed')).to eq(retained)
+          removed = described_class.feedback(**scope_args, outcome: 'forgotten')
+          expect(removed[:entries]).to contain_exactly(include(topic: claim[:topic]))
+          expect(removed[:episodes].flat_map { |row| row[:fact_ids] }).not_to include(target)
+        end
+      end
     end
 
     it 'never turns inferred, unrelated or third-party data into an explicit requirement' do

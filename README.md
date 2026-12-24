@@ -138,6 +138,14 @@ caller must verify the original wording and enforce source permissions.
 Changing this requirement replaces the fact ID. Ordinary corroboration
 cannot remove it. Earlier snapshots remain readable.
 
+Pass the current owner’s pending and suspended fact IDs in `held_ids:` to
+`observe` and `feedback`. Include the source facts of suspended work. An
+unlinked restatement cannot replace the held subject. Expiry and capacity
+enforcement leave held rows intact. When all slots are held, the reducer
+declines new assertions. The caller must authorize confirmed owner removal
+and name the exact fact. Callers that omit the keyword
+retain the existing behavior.
+
 - `review` separates usable facts, hypotheses and recent references.
 - `recent` supplies a bounded list for follow-up interpretation. `hypotheses` ranks questions for confirmation.
 - `feedback` accepts explicit confirmation, correction, rejection, resolution or forgetting by exact scoped ID. Corrections invalidate old IDs.

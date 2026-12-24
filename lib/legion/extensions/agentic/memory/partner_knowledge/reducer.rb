@@ -37,7 +37,7 @@ module Legion
               end
             end
 
-            def reduce(state, turn, token, conversation)
+            def reduce(state, turn, token, conversation, held_ids:)
               return state unless usable_turn?(turn) && digest?(token) && digest?(conversation)
               return state if replay?(state, token)
 
@@ -47,12 +47,13 @@ module Legion
               policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
 
               Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
+              held = state[:entries].select { |row| held_ids.include?(row[:id]) }
               applied = concepts.filter_map do |concept|
                 next if copied_label?(concept, turn[:content])
 
-                apply_concept(state: state, input: concept, token: token, conversation: conversation, policy: policy)
+                apply_concept(state:, input: concept, token:, conversation:, policy:, held:)
               end
-              mentioned = mentioned_ids(turn)
+              mentioned = mentioned_ids(turn) - held_ids
               current = state[:entries].map { |row| row[:id] }
               references = ((applied + mentioned) & current).first(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CONCEPTS)
               return state if applied.empty? && references.empty?
@@ -62,7 +63,7 @@ module Legion
                 episode = { id: token, conversation: conversation, fact_ids: references }
                 state[:episodes] << episode
               end
-              trim(state, policy: policy)
+              trim(state, policy:, held:)
               state
             end
 
@@ -110,12 +111,14 @@ module Legion
 
             def direct_change?(concept) = direct?(concept) && %w[assert correct].include?(concept[:action])
 
-            def apply_concept(state:, input:, token:, conversation:, policy:, **)
+            def apply_concept(state:, input:, token:, conversation:, policy:, held:, **)
               concept = normalize_concept(input)
               return unless concept
+              return if protected_claim?(state, concept, held)
 
               evidence = { id: token, conversation: conversation, source: concept[:source], confidence: concept[:confidence].to_f }
               if concept[:action] == 'assert'
+                return if held.size >= policy[:max_entries]
                 return unless valid_claim?(concept)
                 return if concept[:ref] && !same_claim?(target(state, concept), concept)
 
@@ -125,6 +128,25 @@ module Legion
 
               row = target(state, concept)
               revise(state: state, concept: concept, row: row, evidence: evidence, policy: policy) if row
+            end
+
+            # A held claim is omitted from the interpreter's prior list.
+            # A new assertion can therefore name its topic without its ID.
+            def protected_claim?(state, concept, held)
+              return false if held.empty?
+
+              row = concept[:ref] ? target(state, concept) : concept
+              return false unless row && label?(row[:topic], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES)
+              return held.include?(row) if concept[:action] == 'forget' && concept[:ref]
+
+              held.any? { |entry| held_subject(entry) == held_subject(row) }
+            end
+
+            # A repeated obstacle may be interpreted as either a need or
+            # an opportunity. Neither label releases a pending withdrawal.
+            def held_subject(row)
+              kind, scope, topic = topic_key(row)
+              [%w[need opportunity].include?(kind) ? 'work' : kind, scope, topic]
             end
 
             def valid_claim?(concept)
@@ -199,7 +221,17 @@ module Legion
             end
 
             def changed_selection?(row, claim)
-              %i[approach evidence_requirement].any? { |field| claim.key?(field) && row[field] != claim[field] }
+              return row[:approach] != claim[:approach] if claim.key?(:approach)
+
+              incoming = claim[:evidence_requirement]
+              return false unless incoming
+
+              current = row[:evidence_requirement]
+              return true unless current && current.values_at(:source, :scope) == incoming.values_at(:source, :scope)
+
+              # Repeating the same requirement in a shorter context cannot
+              # remove an existing source. Corrections take the revise path.
+              (incoming[:references] - current[:references]).any?
             end
 
             def new_entry(state, claim, token)
@@ -251,19 +283,22 @@ module Legion
               state[:vetoes] = (state[:vetoes] | [veto_id(state, row)]).last(Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_ENTRIES)
             end
 
-            def trim(state, policy:)
+            def trim(state, policy:, held:)
               # Apply a smaller retention budget on the next accepted update.
               # Keep the full replay and veto ledgers even when inferences expire.
               state[:episodes] = state[:episodes].last(policy[:max_episodes])
               window = state[:seen].last(policy[:inference_window])
-              state[:entries].dup.each do |row|
+              (state[:entries] - held).each do |row|
                 [row[:evidence].size - policy[:max_evidence], 0].max.times do
                   row[:evidence].delete(row[:evidence].min_by { |item| evidence_rank(evidence: item, policy: policy) })
                 end
                 retire(state, row, veto: false) unless explicit?(row) || window.include?(row[:last])
               end
               [state[:entries].size - policy[:max_entries], 0].max.times do
-                victim = state[:entries].find { |row| !explicit?(row) } || state[:entries].first
+                candidates = state[:entries] - held
+                victim = candidates.find { |row| !explicit?(row) } || candidates.first
+                break unless victim
+
                 retire(state, victim, veto: false)
               end
             end
