@@ -40,6 +40,142 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
     let(:requirement) { { source: 'venue and safety manuals', scope: 'item', references: %w[venue.md safety.md] } }
     let(:qualified) { work.merge(evidence_requirement: requirement) }
 
+    context 'when a person specifies the deliverable for one need' do
+      let(:product) { { format: 'checklist', criteria: ['Verify the execution count', 'Check recovery separately'] } }
+      let(:challenge) { { kind: 'independent_challenge', claim: 'A restart guarantees one child' } }
+      let(:original) { qualified.merge(review_requirement: challenge) }
+      let(:request) { original.merge(deliverable_requirement: product) }
+      let(:snapshot) { round_trip(observe(nil, request)) }
+      let(:id) { snapshot[:entries].first[:id] }
+
+      it 'preserves legacy IDs and returns all three requirements on the same established fact' do
+        legacy = [scope, 'need', 'project', 'rehearsal', 'checklist for each rehearsal', token(1),
+                  requirement.values_at(:source, :references, :scope), challenge.values_at(:kind, :claim)]
+        earlier = review(observe(nil, original))[:facts].first
+        expect(earlier[:id]).to eq(token(Legion::JSON.dump(legacy)))
+        expect(earlier).not_to have_key(:deliverable_requirement)
+        expect(id).not_to eq(earlier[:id])
+        item = review(snapshot)[:facts].fetch(0)
+        expect(item).to include(deliverable_requirement: product, review_requirement: challenge, evidence_requirement: requirement)
+        expect(item).not_to have_key(:approach)
+        expect(recall(snapshot, relevant_ids: [id])).to eq([item])
+        expect(described_class.recent(state: snapshot, scope: scope, conversation: conversation).first).not_to have_key(:deliverable_requirement)
+        item[:deliverable_requirement][:criteria].clear
+        expect(review(snapshot)[:facts].first[:deliverable_requirement]).to eq(product)
+        expect(described_class.valid?(state: snapshot, scope: token('other project'))).to be(false)
+      end
+
+      it 'supports a format alone and the full UTF-8 snapshot size on an explicit standing need' do
+        %w[checklist comparison draft diagnostic_questions].each do |format|
+          [[], Array.new(4) { |index| "#{'é' * 159}-#{index}" }].each do |criteria|
+            condition = { format: format, criteria: criteria }
+            result = round_trip(observe(nil, work.merge(scope: 'standing', deliverable_requirement: condition)))
+            expect(review(result)[:facts]).to contain_exactly(include(scope: 'standing', deliverable_requirement: condition))
+          end
+        end
+      end
+
+      it 'rejects malformed products and extra authority without downgrading the need' do
+        invalid = [nil, {}, product.except(:criteria), product.merge(format: 'publish'), product.merge(tool: 'send'),
+                   product.merge(evidence: 'raw input'), product.merge(grant: true), product.merge('format' => 'draft')]
+        criteria = [nil, 'text', [false], [''], [' trailing '], ["two\nlines"], ['é' * 161], ["\xff".b], %w[one ONE],
+                    %w[one two three four five], ['https://example.org']]
+        invalid.concat(criteria.map { |list| product.merge(criteria: list) })
+        invalid.each do |entry|
+          expect(observe(nil, original.merge(deliverable_requirement: entry))[:entries]).to be_empty
+        end
+      end
+
+      it 'admits only explicit durable needs and never infers a format from a cue, preference or copied text' do
+        [{ kind: 'preference' }, { kind: 'opportunity' }, { kind: 'interest' }, { scope: 'turn' }, { source: 'inferred' },
+         { confidence: 0.79 }, { action: 'correct' }, { action: 'confirm' }].each do |change|
+          expect(observe(nil, request.merge(change))[:entries]).to be_empty
+        end
+        [{ generated: true }, { role: 'assistant' }, { source_type: 'tool' }, { document: true }, { replay: true },
+         { content: product[:criteria].first }].each do |metadata|
+          expect(observe(nil, request, **metadata)[:entries]).to be_empty
+        end
+        plain = observe(nil, work.merge(approach: 'checklist', cues: ['checklist']))
+        expect(review(plain)[:facts].first.keys & %i[approach deliverable_requirement]).to be_empty
+      end
+
+      it 'preserves criteria on an abbreviated assertion and treats an exact retry as one event' do
+        [work, original, request, request.merge(deliverable_requirement: product.merge(criteria: product[:criteria].reverse)),
+         request.merge(deliverable_requirement: product.merge(criteria: []))].each do |repeat|
+          repeated = round_trip(observe(snapshot, repeat, event: 2, chat: other))
+          expect(review(repeated)[:facts]).to contain_exactly(include(id: id, deliverable_requirement: product, evidence_ids: [token(1), token(2)]))
+          expect(observe(repeated, repeat, event: 2, chat: other)).to eq(repeated)
+        end
+      end
+
+      it 'preserves the other conditions on a scoped correction and retires obsolete IDs' do
+        conditions = request.slice(:deliverable_requirement, :evidence_requirement, :review_requirement)
+        changes = [{ deliverable_requirement: product.merge(format: 'draft') }, { deliverable_requirement: product.merge(criteria: []) },
+                   { review_requirement: challenge.merge(claim: 'The next run recovers every event') },
+                   { evidence_requirement: requirement.merge(references: ['venue.md']) }]
+        changes.each do |change|
+          update = work.merge(change, action: 'correct', ref: id)
+          result = round_trip(observe(snapshot, update, event: 2))
+          revised = review(result)[:facts].fetch(0)
+          expect(revised).to include(conditions.merge(change))
+          expect(revised[:id]).not_to eq(id)
+          expect(recall(result, relevant_ids: [id])).to be_empty
+          expect(observe(result, update, event: 3)).to eq(result)
+        end
+      end
+
+      it 'keeps citations and challenges separate when the caller corrected two different needs' do
+        second = work.merge(topic: 'Lighting', value: 'Check the lighting panel')
+        initial = observe(nil, qualified, second.merge(review_requirement: challenge))
+        first_id, second_id = initial[:entries].map { |row| row[:id] }
+        update = work.merge(action: 'correct', ref: first_id, deliverable_requirement: product)
+        expect(observe(initial, update.except(:ref), event: 2)).to eq(initial)
+        expect(observe(initial, update.merge(scope: 'standing'), event: 2)).to eq(initial)
+
+        result = round_trip(observe(initial, update, event: 2))
+        facts = review(result)[:facts].to_h { |row| [row[:topic], row] }
+        expect(facts.fetch('Rehearsal')).to include(evidence_requirement: requirement, deliverable_requirement: product)
+        expect(facts.fetch('Rehearsal')).not_to have_key(:review_requirement)
+        expect(facts.fetch('Lighting')).to include(id: second_id, review_requirement: challenge)
+        expect(facts.fetch('Lighting').keys & %i[evidence_requirement deliverable_requirement]).to be_empty
+
+        revised = work.merge(deliverable_requirement: product.merge(criteria: ['Check the panel before rehearsal']))
+        replacement = review(observe(result, revised, event: 3))[:facts].find { |row| row[:topic] == 'Rehearsal' }
+        expect(replacement[:id]).not_to eq(facts.fetch('Rehearsal')[:id])
+        expect(replacement).to include(evidence_requirement: requirement, deliverable_requirement: revised[:deliverable_requirement])
+      end
+
+      it 'binds the exact product to the scoped identity and requires currently sufficient direct support' do
+        %i[reordered replaced removed].each do |mutation|
+          changed = round_trip(snapshot)
+          row = changed[:entries].first
+          row[:deliverable_requirement][:criteria].reverse! if mutation == :reordered
+          row[:deliverable_requirement][:format] = 'draft' if mutation == :replaced
+          row.delete(:deliverable_requirement) if mutation == :removed
+          expect(described_class.valid?(state: changed, scope: scope)).to be(false)
+        end
+        latest = snapshot
+        Legion::Settings.with_overlay(extensions: { agentic: { memory: { partner_knowledge: { direct_threshold: 0.95 } } } }) do
+          expect(described_class.valid?(state: latest, scope: scope)).to be(true)
+          expect(review(latest)[:hypotheses].first).not_to have_key(:deliverable_requirement)
+          expect(observe(nil, work.merge(deliverable_requirement: product))[:entries]).to be_empty
+        end
+      end
+
+      it 'withholds changes during a hold and removes conditions on replacement or withdrawal' do
+        update = work.merge(action: 'correct', ref: id, deliverable_requirement: product.merge(format: 'draft'))
+        held = described_class.observe(state: snapshot, scope: scope, evidence_id: token(2), conversation: other,
+                                       turn: { concepts: [update] }, held_ids: [id])
+        expect(held).to eq(snapshot)
+        replacement = observe(snapshot, work.merge(action: 'correct', ref: id, value: 'New work for a different venue'), event: 2)
+        expect(Legion::JSON.dump(replacement)).not_to include('deliverable_requirement', 'review_requirement', 'evidence_requirement')
+        %w[resolved rejected forgotten].each do |outcome|
+          retired = described_class.feedback(state: snapshot, scope: scope, id: id, outcome: outcome, evidence_id: token(2))
+          expect(retired).to include(entries: [], episodes: [])
+        end
+      end
+    end
+
     context 'when the human explicitly asks for an independent challenge' do
       let(:challenge) { { kind: 'independent_challenge', claim: 'A second rehearsal prevents every lighting failure' } }
       let(:checked) { work.merge(review_requirement: challenge) }

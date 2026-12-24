@@ -151,10 +151,24 @@ Memory accepts only the kind and the exact claim, within the existing
 The claim belongs to the standing or project fact. It grants no tool access,
 confirms no review and supplies no feedback about the person. The caller
 must check citations and bind any later review to the current work.
-Changing the claim or its sources changes the fact ID. Updating just one
-requirement on unchanged work preserves the other. A replacement of the
-work itself must supply its own requirements. A withdrawal removes both.
-Facts without a review requirement retain their existing IDs.
+
+After Language reviews an explicit standing or project need, that need
+can also carry a `deliverable_requirement`. For example, a person can ask
+for a checklist for one release procedure.
+
+```ruby
+{ format: 'checklist', criteria: ['Check the execution count', 'Verify recovery separately'] }
+```
+
+The format can be `checklist`, `comparison`, `draft` or `diagnostic_questions`.
+The snapshot holds up to four distinct criteria of at most 320 UTF-8 bytes
+each. Use an empty array when the person supplied no criteria. This request
+does not set a preferred approach for other work.
+
+Changing a requirement replaces the fact ID. An explicit correction to one
+requirement preserves the others on the same work. A replacement of the work
+itself must supply its own requirements. Withdrawing the need removes them
+together. Existing records without a deliverable requirement keep their IDs.
 
 Pass the current owner’s pending and suspended fact IDs in `held_ids:` to
 `observe` and `feedback`. Include the source facts of suspended work. An

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.13] - 2026-12-24
+
+### Added
+- Keep a reviewed deliverable format and its criteria on the explicit need that requested them. The format survives restart alongside source and challenge requirements without changing standing preferences. Changing the format or criteria replaces the fact ID. Existing records keep their IDs.
+
 ## [0.2.12] - 2026-12-24
 
 ### Added
