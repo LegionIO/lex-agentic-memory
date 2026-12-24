@@ -4,7 +4,7 @@ Memory storage, retrieval and consolidation under `Legion::Extensions::Agentic::
 
 ## Overview
 
-`lex-agentic-memory` 0.2.9 provides agent-scoped trace storage, partner
+`lex-agentic-memory` provides agent-scoped trace storage, partner
 knowledge, a session diary and private work reservations.
 
 ## Sub-Modules
