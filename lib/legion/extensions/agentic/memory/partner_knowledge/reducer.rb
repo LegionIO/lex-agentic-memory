@@ -279,15 +279,40 @@ module Legion
               claim.merge(combined)
             end
 
-            # A shorter mention cannot withdraw sources or request passages
-            # from omitted documents. A new source carries its own choices.
+            # Language can rebuild the source phrase from just the labels in
+            # this turn. Compare their identities before accepting a new phrase.
             def asserted_source(current:, incoming:, **)
-              return incoming unless current.values_at(:source, :scope) == incoming.values_at(:source, :scope)
-              return incoming unless (incoming[:references] - current[:references]).empty?
+              required = current[:references].map { |label| canonical(label) }
+              supplied = incoming[:references].map { |label| canonical(label) }
+              shared = supplied & required
+              if shared.any? && shared.size < required.size
+                return if incoming.key?(:display) || shared.size != supplied.size || incoming[:scope] != current[:scope]
+
+                return current
+              end
+
+              return incoming unless shared.size == supplied.size && current[:scope] == incoming[:scope]
+              return incoming unless same_source_phrase?(current: current, incoming: incoming)
               return current unless incoming.key?(:display)
-              return unless incoming[:references].size == current[:references].size
+              return unless supplied.size == required.size
 
               current.merge(display: incoming[:display])
+            end
+
+            # Reordering a complete citation list also reorders its literal
+            # source phrase. Keep all other wording significant.
+            def same_source_phrase?(current:, incoming:, **)
+              original = canonical(current[:source])
+              repeated = canonical(incoming[:source])
+              return true if original == repeated
+              return false unless current[:references].size == incoming[:references].size
+
+              current[:references].zip(incoming[:references]).each do |before, after|
+                prefix, first, original = original.partition(canonical(before))
+                other, second, repeated = repeated.partition(canonical(after))
+                return false if first.empty? || second.empty? || prefix != other
+              end
+              original == repeated
             end
 
             def new_entry(state, claim, token)

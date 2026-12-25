@@ -154,10 +154,17 @@ beside individual items adds `display: 'verbatim'` to the evidence requirement.
 The caller verifies the request and checks permission again before showing
 a passage. Memory stores only the display choice and source labels. References
 alone never opt in. A new request for the same source must cover all its
-retained labels to add the choice. Repeating just the references keeps the
-current choice. To return to references alone, submit a reviewed `correct`
-amendment with the current fact ID and the evidence requirement without
-`display`. A different source needs its own request.
+retained labels to add the choice. Memory compares labels using Unicode
+normalization and case folding, keeping their original spelling and order.
+If the list contains `venue.md` and `safety.md`, a request for passages
+from `VENUE.md` alone leaves the fact and its evidence unchanged, even
+when Language also shortens the source phrase to `VENUE.md`.
+
+Repeating just the references keeps the current choice. To remove or
+replace part of the list, submit a reviewed `correct` amendment with the
+current fact ID. To return to references alone, send that amendment
+without `display` in the evidence requirement. A wholly new source
+needs its own request.
 
 The display choice changes the fact ID. Records without it keep their
 existing IDs. Upgrade readers to 0.2.18 or later before writing new records

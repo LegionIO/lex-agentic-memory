@@ -277,7 +277,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
         it 'keeps the original identity without display and binds the choice to this checklist on restore' do
           # This three-requirement fixture was recorded with Memory 0.2.17.
           expect(id).to eq('a6d8af887d2f9ed69d75f35eb43d4f3855f91ec316bb1125fade6f832acb1e14')
-          expect(quoted_id).not_to eq(id)
+          # The same fixture with display was recorded with Memory 0.2.18.
+          expect(quoted_id).to eq('7fba05bf691e19e8e4f1b9601a240b676092e4d2de88fa858eaef2a043d4478c')
           expect(described_class.valid?(state: quoted, scope: scope)).to be(true)
           expect(review(quoted)[:facts]).to contain_exactly(include(id: quoted_id, evidence_requirement: passages,
                                                                     review_requirement: challenge, deliverable_requirement: product))
@@ -322,16 +323,75 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
         end
 
         it 'adds display only for the full source set and preserves the original reference order' do
-          [[], ['venue.md']].each do |labels|
+          [[], ['venue.md'], ['VENUE.md'], ['ｓａｆｅｔｙ.md']].each do |labels|
             incomplete = request.merge(evidence_requirement: passages.merge(references: labels))
             expect(observe(snapshot, incomplete, event: 2, chat: other)).to eq(snapshot)
           end
-          full = quoted_request.merge(evidence_requirement: passages.merge(references: passages[:references].reverse))
+          full = quoted_request.merge(evidence_requirement: passages.merge(references: %w[SAFETY.md venue.md]))
           upgraded = round_trip(observe(snapshot, full, event: 2, chat: other))
           item = review(upgraded)[:facts].first
           expect(item).to include(evidence_requirement: passages, review_requirement: challenge, deliverable_requirement: product, evidence_ids: [token(2)])
           expect(item[:id]).not_to eq(id)
           expect(observe(upgraded, full, event: 2, chat: other)).to eq(upgraded)
+        end
+
+        it 'keeps all required labels when Language rebuilds the source phrase from a shorter list' do
+          documents = requirement.merge(source: 'venue.md or safety.md')
+          initial = round_trip(observe(nil, request.merge(evidence_requirement: documents)))
+          target = initial[:entries].first.fetch(:id)
+          %w[venue.md VENUE.md safety.md].each do |name|
+            subset = documents.merge(source: name, references: [name])
+            partial = request.merge(evidence_requirement: subset.merge(display: 'verbatim'))
+            expect(observe(initial, partial, event: 2, chat: other)).to eq(initial)
+
+            repeated = observe(initial, request.merge(evidence_requirement: subset), event: 2, chat: other)
+            expect(review(round_trip(repeated))[:facts]).to contain_exactly(
+              include(id: target, evidence_requirement: documents, evidence_ids: [token(1), token(2)])
+            )
+          end
+        end
+
+        it 'recognizes a reordered list in the source phrase without discarding a changed qualifier' do
+          documents = requirement.merge(source: 'venue.md or safety.md')
+          initial = round_trip(observe(nil, request.merge(evidence_requirement: documents)))
+          reversed = documents.merge(source: 'SAFETY.md or venue.md', references: %w[SAFETY.md venue.md])
+          repeated = observe(initial, request.merge(evidence_requirement: reversed), event: 2, chat: other)
+          expect(review(repeated)[:facts]).to contain_exactly(include(id: initial[:entries].first[:id], evidence_requirement: documents))
+
+          upgrade = request.merge(evidence_requirement: reversed.merge(display: 'verbatim'))
+          changed = observe(initial, upgrade, event: 2, chat: other)
+          expect(review(changed)[:facts].first[:evidence_requirement]).to eq(documents.merge(display: 'verbatim'))
+          revised = reversed.merge(source: 'SAFETY.md and venue.md')
+          replacement = observe(initial, request.merge(evidence_requirement: revised), event: 2, chat: other)
+          expect(review(replacement)[:facts].first[:evidence_requirement]).to eq(revised)
+        end
+
+        it 'requires a correction when a new label replaces only part of the list' do
+          mixed = passages.merge(source: 'venue.md or lighting.md', references: %w[venue.md lighting.md])
+          change = request.merge(evidence_requirement: mixed)
+          expect(observe(snapshot, change, event: 2, chat: other)).to eq(snapshot)
+          revised = observe(snapshot, change.merge(action: 'correct', ref: id), event: 2)
+          expect(review(revised)[:facts]).to contain_exactly(include(evidence_requirement: mixed, evidence_ids: [token(2)]))
+        end
+
+        it 'accepts a narrower passage request only on a correction to the current fact' do
+          single = passages.merge(source: 'venue.md', references: ['venue.md'])
+          change = request.merge(evidence_requirement: single)
+          unchanged = observe(snapshot, change, event: 2, chat: other)
+          expect(unchanged).to eq(snapshot)
+          expect(observe(unchanged, change.merge(action: 'correct', ref: quoted_id), event: 2)).to eq(snapshot)
+          revised = round_trip(observe(unchanged, change.merge(action: 'correct', ref: id), event: 2))
+          expect(review(revised)[:facts]).to contain_exactly(include(evidence_requirement: single, evidence_ids: [token(2)]))
+          expect(recall(revised, relevant_ids: [id])).to be_empty
+        end
+
+        it 'uses a newly named document with its own display choice and retires the old ID' do
+          replacement = passages.merge(source: 'lighting.md', references: ['lighting.md'])
+          changed = observe(snapshot, request.merge(evidence_requirement: replacement), event: 2, chat: other)
+          expect(review(round_trip(changed))[:facts]).to contain_exactly(
+            include(evidence_requirement: replacement, evidence_ids: [token(2)], deliverable_requirement: product, review_requirement: challenge)
+          )
+          expect(recall(changed, relevant_ids: [id])).to be_empty
         end
 
         it 'preserves display on ordinary corroboration and returns to references alone on a bound correction' do

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.19] - 2026-12-24
+
+### Fixed
+- Preserve required documents when a repeated assertion names only some of them, even if the spelling or source phrase changes. A partial passage request leaves the fact ID and evidence untouched. A reviewed correction can still narrow the list.
+
 ## [0.2.18] - 2026-12-24
 
 ### Added
