@@ -205,18 +205,22 @@ module Legion
 
                 # A correction to one requirement keeps the others on the same
                 # work. A replacement of the work itself needs fresh evidence.
+                amendment = false
                 if same_claim?(row, replacement) && requirements.any?
                   retained = requirements_for(row)
                   replacement = retained.merge(replacement)
                   return unless work_requirements?(replacement)
 
-                  if row[:value] == replacement[:value] && requirements_for(replacement) == retained
+                  amendment = row[:value] == replacement[:value]
+                  if amendment && requirements_for(replacement) == retained
                     yield row[:id], policy if block_given? && concept[:ref] == row[:id]
                     return
                   end
                 end
 
-                discard_alternatives(state, row)
+                # Amending a requirement does not settle other claims on this
+                # topic. Confirmation and a replacement of the claim still do.
+                discard_alternatives(state, row) unless amendment
                 retire(state, row, veto: false)
                 assert_claim(state: state, claim: replacement, evidence: evidence, policy: policy)
               end
@@ -260,6 +264,8 @@ module Legion
               return if updates.empty?
 
               retained = requirements_for(row)
+              return :incompatible if different_product?(current: retained, incoming: updates)
+
               if retained[:evidence_requirement] && updates[:evidence_requirement]
                 source = asserted_source(current: retained[:evidence_requirement], incoming: updates[:evidence_requirement])
                 return :incompatible unless source
@@ -277,6 +283,24 @@ module Legion
               return :incompatible unless work_requirements?(row.merge(combined))
 
               claim.merge(combined)
+            end
+
+            # Two independent products can share a short work summary. When
+            # both the documents and the product change, require a correction.
+            def different_product?(current:, incoming:, **)
+              before = current[:deliverable_requirement]
+              after = incoming[:deliverable_requirement]
+              return false unless before && after
+              return false unless disjoint_labels?(current.dig(:evidence_requirement, :references), incoming.dig(:evidence_requirement, :references))
+
+              before[:format] != after[:format] || disjoint_labels?(before[:criteria], after[:criteria])
+            end
+
+            def disjoint_labels?(before, after)
+              return false unless before&.any? && after&.any?
+
+              earlier = before.map { |label| canonical(label) }
+              after.none? { |label| earlier.include?(canonical(label)) }
             end
 
             # Language can rebuild the source phrase from just the labels in

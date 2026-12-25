@@ -495,6 +495,56 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
         expect(replacement).to include(evidence_requirement: requirement, deliverable_requirement: revised[:deliverable_requirement])
       end
 
+      context 'when different products use the same topic' do
+        let(:other_source) { requirement.merge(source: 'lighting.md and sound.md', references: %w[lighting.md sound.md]) }
+        let(:other_product) { product.merge(criteria: ['Check the bulbs', 'Test the speakers']) }
+        let(:other_request) { work.merge(evidence_requirement: other_source, deliverable_requirement: other_product) }
+        let(:sibling) { other_request.merge(value: 'Checklist for the technical crew') }
+        let(:dispute) { round_trip(observe(snapshot, sibling, event: 2, chat: other)) }
+
+        it 'amends only the named need without deciding between two explicit claims' do
+          peer = dispute[:entries].last
+          episode = dispute[:episodes].last
+          edit = work.merge(action: 'correct', ref: id, evidence_requirement: other_source)
+          revised = round_trip(observe(dispute, edit, event: 3))
+          expect(revised[:entries]).to contain_exactly(peer, include(value: work[:value], evidence_requirement: other_source,
+                                                                     deliverable_requirement: product, review_requirement: challenge))
+          expect(revised[:episodes]).to contain_exactly(episode, include(id: token(3)))
+          expect(review(revised)[:facts]).to be_empty
+          expect(review(revised)[:hypotheses]).to contain_exactly(include(id: peer[:id], evidence_ids: [token(2)]),
+                                                                  include(evidence_ids: [token(3)]))
+          expect(observe(revised, edit, event: 4)).to eq(revised)
+          [id, peer[:id]].each do |held|
+            result = described_class.observe(state: dispute, scope: scope, evidence_id: token(3), conversation: conversation,
+                                             turn: { concepts: [edit] }, held_ids: [held])
+            expect(result).to eq(dispute)
+          end
+        end
+
+        it 'requires an explicit correction when the document list and requested product are both replaced' do
+          [other_request, other_request.merge(deliverable_requirement: product.merge(format: 'draft'))].each do |change|
+            expect(observe(snapshot, change, event: 2, chat: other)).to eq(snapshot)
+            expect(observe(snapshot, change.merge(action: 'correct', ref: token('stale')), event: 2)).to eq(snapshot)
+            changed = round_trip(observe(snapshot, change.merge(action: 'correct', ref: id), event: 2, chat: other))
+            expect(review(changed)[:facts]).to contain_exactly(
+              include(evidence_requirement: other_source, deliverable_requirement: change[:deliverable_requirement], evidence_ids: [token(2)])
+            )
+            expect(recall(changed, relevant_ids: [id])).to be_empty
+          end
+        end
+
+        it 'allows independent scope, a new source alone and explicit settlement of the dispute' do
+          scoped = observe(snapshot, other_request.merge(scope: 'standing'), event: 2)
+          expect(review(scoped)[:facts]).to contain_exactly(include(id: id), include(scope: 'standing', evidence_requirement: other_source))
+          changed = observe(snapshot, request.merge(evidence_requirement: other_source), event: 2)
+          expect(review(changed)[:facts]).to contain_exactly(include(deliverable_requirement: product, evidence_requirement: other_source))
+          selected = observe(dispute, work.merge(action: 'confirm', ref: id), event: 3)
+          expect(review(selected)[:facts]).to contain_exactly(include(id: id, evidence_requirement: requirement))
+          revised = work.merge(action: 'correct', ref: id, value: 'Use a single combined rehearsal plan')
+          expect(review(observe(dispute, revised, event: 3))[:facts]).to contain_exactly(include(value: revised[:value]))
+        end
+      end
+
       it 'binds the exact product to the scoped identity and requires currently sufficient direct support' do
         %i[reordered replaced removed].each do |mutation|
           changed = round_trip(snapshot)

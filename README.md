@@ -166,6 +166,12 @@ current fact ID. To return to references alone, send that amendment
 without `display` in the evidence requirement. A wholly new source
 needs its own request.
 
+A change to the requirements of one need leaves other claims on the
+same topic unresolved. If two assertions share a summary but name
+entirely different documents and different formats or wholly different
+criteria, Memory keeps the existing work. Use a distinct description
+for separate work or a reviewed `correct` amendment to replace it.
+
 The display choice changes the fact ID. Records without it keep their
 existing IDs. Upgrade readers to 0.2.18 or later before writing new records
 with this field. Older versions reject snapshots containing the field.

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.20] - 2026-12-24
+
+### Fixed
+- Preserve other claims on the same topic when a correction changes only a requirement. Keep the original product when a repeated summary supplies unrelated documents and a different format or unrelated criteria without a correction.
+
 ## [0.2.19] - 2026-12-24
 
 ### Fixed
