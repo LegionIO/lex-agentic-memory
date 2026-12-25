@@ -205,14 +205,13 @@ module Legion
 
                 # A correction to one requirement keeps the others on the same
                 # work. A replacement of the work itself needs fresh evidence.
-                amendment = false
-                if same_claim?(row, replacement) && requirements.any?
+                amendment = requirements.any? && same_claim?(row, replacement)
+                if amendment
                   retained = requirements_for(row)
                   replacement = retained.merge(replacement)
                   return unless work_requirements?(replacement)
 
-                  amendment = row[:value] == replacement[:value]
-                  if amendment && requirements_for(replacement) == retained
+                  if row[:value] == replacement[:value] && requirements_for(replacement) == retained
                     yield row[:id], policy if block_given? && concept[:ref] == row[:id]
                     return
                   end

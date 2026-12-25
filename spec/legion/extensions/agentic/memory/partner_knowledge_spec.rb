@@ -533,6 +533,30 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
           end
         end
 
+        it 'preserves the competing claim and episode when an amendment changes only case, spacing or character width in the summary' do
+          peer = dispute[:entries].last
+          episode = dispute[:episodes].last
+          variants = [work[:value].upcase, 'Checklist  for each rehearsal', 'Ｃhecklist for each rehearsal']
+          variants.product([requirement, other_source]).each do |value, source|
+            edit = work.merge(action: 'correct', ref: id, value: value, evidence_requirement: source)
+            revised = round_trip(observe(dispute, edit, event: 3))
+            expect(revised[:entries]).to contain_exactly(peer, include(value: value, evidence_requirement: source, deliverable_requirement: product))
+            expect(revised[:episodes]).to contain_exactly(episode, include(id: token(3)))
+            expect(review(revised)[:facts]).to be_empty
+            expect(review(revised)[:hypotheses]).to contain_exactly(include(id: peer[:id]), include(evidence_ids: [token(3)]))
+            expect(observe(revised, edit, event: 4)).to eq(revised)
+          end
+        end
+
+        it 'still replaces the work when the correction adds an article or changes the request' do
+          ['A checklist for each rehearsal', 'Prepare the rehearsal schedule'].each do |value|
+            edit = work.merge(action: 'correct', ref: id, value: value, evidence_requirement: other_source)
+            revised = round_trip(observe(dispute, edit, event: 3))
+            expect(review(revised)[:facts]).to contain_exactly(include(value: value, evidence_requirement: other_source, evidence_ids: [token(3)]))
+            expect(revised[:entries].first).not_to have_key(:deliverable_requirement)
+          end
+        end
+
         it 'allows independent scope, a new source alone and explicit settlement of the dispute' do
           scoped = observe(snapshot, other_request.merge(scope: 'standing'), event: 2)
           expect(review(scoped)[:facts]).to contain_exactly(include(id: id), include(scope: 'standing', evidence_requirement: other_source))

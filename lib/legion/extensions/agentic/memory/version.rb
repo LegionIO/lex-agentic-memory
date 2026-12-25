@@ -4,7 +4,7 @@ module Legion
   module Extensions
     module Agentic
       module Memory
-        VERSION = '0.2.20'
+        VERSION = '0.2.21'
       end
     end
   end

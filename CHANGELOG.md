@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.21] - 2026-12-24
+
+### Fixed
+- Preserve competing claims and their evidence when a requirement amendment changes only case, spacing or Unicode width in the work summary. Only an exact repeat of the wording and requirements keeps the amended fact ID unchanged.
+
 ## [0.2.20] - 2026-12-24
 
 ### Fixed
