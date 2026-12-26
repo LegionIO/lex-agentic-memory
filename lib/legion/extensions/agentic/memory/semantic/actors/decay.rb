@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/extensions/actors/every'
+require 'legion/extensions/agentic/memory/settings'
 
 module Legion
   module Extensions
@@ -17,8 +18,10 @@ module Legion
                 'update_semantic_memory'
               end
 
-              def time
-                300
+              def time(**)
+                interval = Legion::Extensions::Agentic::Memory.settings[:interval_seconds][:semantic]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: interval, name: 'interval_seconds.semantic')
+                interval
               end
 
               def run_now?

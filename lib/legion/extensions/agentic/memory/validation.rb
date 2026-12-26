@@ -100,6 +100,22 @@ module Legion
             number!(value: trace_query[:filter_min_strength], name: 'trace_query.filter_min_strength', range: 0..1)
           end
 
+          # A scoped contact lookup and its receipt selector must accept the same window.
+          def self.contact_sample!(limit:, **)
+            integer!(value: limit, name: 'trace_query.contact_sample_limit', range: 1..400)
+          end
+
+          def self.dream_window!(window:, **)
+            raise ArgumentError, 'memory.dream_window must be a hash' unless window.is_a?(Hash)
+
+            %i[history_limit agenda_page_size].each do |key|
+              integer!(value: window[key], name: "dream_window.#{key}", range: 1..400)
+            end
+            %i[recent_limit association_limit].each do |key|
+              integer!(value: window[key], name: "dream_window.#{key}", range: 0..400)
+            end
+          end
+
           def self.trace!(trace:, **)
             raise ArgumentError, 'memory.trace must be a hash' unless trace.is_a?(Hash)
 

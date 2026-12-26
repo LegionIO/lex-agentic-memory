@@ -14,6 +14,11 @@ module Legion
             agent_id:          'default',
             tenant_id:         nil,
             trace_store:       :local,
+            interval_seconds:  {
+              archaeology: 120, compression: 300, echo: 60, echo_chamber: 60, episodic: 15,
+              immune_memory: 60, nostalgia: 120, palimpsest: 60, reserve: 60, semantic: 300,
+              semantic_priming: 30, semantic_satiation: 60, source_monitoring: 60
+            },
             pre_compact:       { enabled: true },
             diary:             { default_limit: 20, max_limit: 200, max_content_size: 65_536 },
             persistent_store:  { default_limit: 50, default_confidence: 1.0, min_confidence: 0.0 },
@@ -28,7 +33,11 @@ module Legion
               topic_relevance: 0.95, cue_relevance: 0.8
             },
             work_repository:   { max_pending_scan: 8 },
-            quota:             { max_traces: 10_000, max_bytes: 52_428_800, eviction: :lru, estimated_traces_per_kib: 10, interval_seconds: 300 },
+            dream_window:      { history_limit: 256, recent_limit: 64, association_limit: 80, agenda_page_size: 64 },
+            quota:             {
+              max_traces: 10_000, max_bytes: 52_428_800, eviction: :lru, estimated_traces_per_kib: 10,
+              interval_seconds: 300, initial_delay_seconds: 15, ranking_page_size: 5000
+            },
             batch_decay:       { rate: 0.999, min_confidence: 0.01, interval_hours: 1 },
             error_tracer:      {
               debounce_window: 60, cleanup_threshold: 500, debounce_prefix_length: 101, shutdown_timeout: 5,
@@ -36,7 +45,7 @@ module Legion
             },
             trace_query:       {
               type_limit: 100, domain_limit: 100, sql_domain_limit: 50,
-              association_limit: 20, reinforcement_limit: 10,
+              association_limit: 20, reinforcement_limit: 10, contact_sample_limit: 32,
               max_hops: 12, min_strength: 0.1, filter_min_strength: 0.0
             },
             trace:             {

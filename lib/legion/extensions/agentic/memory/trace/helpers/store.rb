@@ -1,13 +1,17 @@
 # frozen_string_literal: true
 
 require 'time'
+require 'legion/extensions/agentic/memory/trace/helpers/store_state'
 require 'legion/logging'
 require 'legion/json'
 require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/trace/storage_error'
 require 'legion/extensions/agentic/memory/trace/helpers/local_persistence'
 require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
+require 'legion/extensions/agentic/memory/trace/helpers/trace_receipt'
 require 'legion/extensions/agentic/memory/trace/helpers/maintenance'
+require 'legion/extensions/agentic/memory/trace/helpers/maintenance_window'
+require 'legion/extensions/agentic/memory/trace/helpers/dream_window'
 require 'legion/extensions/agentic/memory/trace/helpers/store_compatibility'
 
 module Legion
@@ -24,13 +28,12 @@ module Legion
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence
 
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::Maintenance
+              include Legion::Extensions::Agentic::Memory::Trace::Helpers::MaintenanceWindow
+              include Legion::Extensions::Agentic::Memory::Trace::Helpers::DreamWindow
 
-              attr_reader :traces, :associations, :partition_id, :identity
+              attr_reader :partition_id, :identity
 
               def initialize(partition_id: nil, identity: nil, selection: {}, **)
-                @mutex = Mutex.new
-                @traces = {}
-                @associations = Hash.new { |h, k| h[k] = Hash.new(0) }
                 partition_id = Legion::Extensions::Agentic::Memory.settings[:agent_id] if partition_id.nil?
                 @scope = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(agent_id: partition_id, identity: identity)
                 raise ArgumentError, 'invalid private trace scope' if identity && !@scope.valid?
@@ -38,31 +41,46 @@ module Legion
                 @partition_id = @scope.agent_id
                 @identity = @scope.identity
                 @selection = selection
-                @dirty_trace_ids = Set.new
-                @deleted_trace_ids = Set.new
-                @quota_delete_ids = Set.new
-                @pending_links = Hash.new(0)
-                @persisted_trace_rows = {}
+                prepare_dream_window if @selection[:dream]
+                @cursors = Concurrent::Map.new
+                policy = Legion::Extensions::Agentic::Memory.settings[:trace]
+                Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
+                @page_size = policy[:local_batch_size]
+                initial = View.new(traces: Index.new(entries: {}, page_size: @page_size), associations: {},
+                                   rows: Index.new(entries: {}, page_size: @page_size), dirty: Set.new, deleted: Set.new,
+                                   evictions: Set.new, links: {}, delete_owner: false, submitted: nil, committing: nil)
+                @view = Concurrent::AtomicReference.new(initial)
+                @local_db = Legion::Extensions::Agentic::Memory::Trace.local_database
                 load_from_local
               end
 
-              def write_trace(trace:, **)
-                persisted_trace = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.normalize_trace_affect(trace)
-                persisted_trace[:partition_id] ||= @partition_id
-                raise ArgumentError, 'mismatched trace owner' unless @scope.permits?(tags: persisted_trace[:domain_tags])
-                raise ArgumentError, 'mismatched trace partition' if (@identity || @local_db) && persisted_trace[:partition_id].to_s != @partition_id
+              def traces(**) = @view.get.traces.to_h
+              def associations(**) = @view.get.associations
 
-                @mutex.synchronize do
-                  @deleted_trace_ids.delete(persisted_trace[:trace_id])
-                  @quota_delete_ids.delete(persisted_trace[:trace_id])
-                  @dirty_trace_ids << persisted_trace[:trace_id]
-                  @traces[persisted_trace[:trace_id]] = persisted_trace
+              def write_trace(trace:, **)
+                return if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
+
+                normalized = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.normalize_trace_affect(trace)
+                normalized[:partition_id] ||= @partition_id
+                raise ArgumentError, 'mismatched trace owner' unless @scope.permits?(tags: normalized[:domain_tags])
+                raise ArgumentError, 'mismatched trace partition' if (@identity || @local_db) && normalized[:partition_id].to_s != @partition_id
+
+                record = Record.new(fields: normalized)
+                id = record.fetch(:trace_id)
+                @view.update do |current|
+                  if current.removing?(id: id) || (trace.is_a?(Record) && !trace.version.equal?(current.traces[id]&.version))
+                    raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict, 'trace changed since read'
+                  end
+
+                  dirty = @local_db ? current.dirty | [id] : current.dirty
+                  current.with(traces: current.traces.updated(entries: { id => record }), dirty: dirty,
+                               deleted: current.deleted - [id], evictions: current.evictions - [id])
                 end
-                persisted_trace[:trace_id]
+                id
               end
 
               def trace(trace_id:, **)
-                @mutex.synchronize { @traces[trace_id] }
+                @view.get.traces[trace_id]&.detached
               end
 
               def delete_trace(trace_id:, **)
@@ -70,14 +88,16 @@ module Legion
               end
 
               def delete_many(trace_ids:, **)
-                @mutex.synchronize do
-                  ids = trace_ids.select { |id| @traces.key?(id) }.to_set
-                  next 0 if ids.empty?
+                requested = trace_ids.to_set
+                removed = 0
+                @view.update do |current|
+                  ids = requested.select { |id| current.traces.key?(id: id) }.to_set
+                  return 0 if ids.empty?
 
-                  @deleted_trace_ids.merge(ids.select { |id| @persisted_trace_rows.key?(id) })
-                  remove_traces!(ids: ids)
-                  ids.size
+                  removed = ids.size
+                  without_traces(view: current, ids: ids, stage: true)
                 end
+                removed
               end
 
               def delete_least_recently_used(count:, trace_type: nil, **)
@@ -91,7 +111,7 @@ module Legion
               def traces_by_type(type:,
                                  min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
                                  limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:type_limit], **)
-                snapshot = @mutex.synchronize { @traces.values }
+                snapshot = @view.get.traces.values
                 snapshot.select { |t| t[:trace_type] == type && t[:strength] >= min_strength }
                         .sort_by { |t| -t[:strength] }
                         .first(limit)
@@ -99,8 +119,15 @@ module Legion
 
               def traces_by_domain(domain_tag:,
                                    min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
-                                   limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], **)
-                snapshot = @mutex.synchronize { @traces.values }
+                                   limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:domain_limit], contact: nil, **)
+                snapshot = @view.get.traces.values
+                unless contact.nil?
+                  receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
+                  return [] unless receipt.valid_contact?(contact: contact, identity: identity, domain_tag: domain_tag)
+
+                  snapshot = snapshot.select { |trace| receipt.matches_contact?(trace: trace, identity: identity, contact: contact) }
+                                     .uniq { |trace| trace[:content_payload][:event_id] }
+                end
                 matches = snapshot.select { |t| t[:domain_tags].include?(domain_tag) && t[:strength] >= min_strength }
                                   .sort_by { |t| -t[:strength] }
                 limit ? matches.first(limit) : matches
@@ -110,13 +137,11 @@ module Legion
                                     min_strength: Legion::Extensions::Agentic::Memory.settings[:trace_query][:filter_min_strength],
                                     limit: Legion::Extensions::Agentic::Memory.settings[:trace_query][:association_limit],
                                     **)
-                associated = @mutex.synchronize do
-                  trace = @traces[trace_id]
-                  next [] unless trace
+                snapshot = @view.get.traces
+                trace = snapshot[trace_id]
+                return [] unless trace
 
-                  trace[:associated_traces].filter_map { |id| @traces[id]&.dup }
-                end
-
+                associated = trace[:associated_traces].filter_map { |id| snapshot[id] }
                 associated
                   .select { |t| t[:strength] >= min_strength }
                   .sort_by { |t| -t[:strength] }
@@ -130,40 +155,43 @@ module Legion
 
                 Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
 
-                @mutex.synchronize do
-                  next false unless @traces.key?(trace_id_a) && @traces.key?(trace_id_b)
+                pair = [trace_id_a, trace_id_b].map { |id| id.dup.freeze }.sort.freeze
+                @view.update do |current|
+                  return false if pair.any? { |id| current.removing?(id: id) }
+                  return false unless current.traces.key?(id: trace_id_a) && current.traces.key?(id: trace_id_b)
 
-                  @associations[trace_id_a][trace_id_b] += 1
-                  @associations[trace_id_b][trace_id_a] += 1
-                  @pending_links[[trace_id_a, trace_id_b].sort] += 1
-
-                  threshold = policy[:coactivation_threshold]
-                  link_traces(id_a: trace_id_a, id_b: trace_id_b, max: policy[:max_associations]) if @associations[trace_id_a][trace_id_b] >= threshold
-                  true
+                  total = current.associations.dig(trace_id_a, trace_id_b).to_i + 1
+                  links = @local_db ? current.links.merge(pair => current.links.fetch(pair, 0) + 1) : current.links
+                  traces = current.traces.dup
+                  associations = current.associations.dup
+                  apply_link(traces: traces, associations: associations, pair: pair, count: total, policy: policy)
+                  current.with(traces: traces, associations: associations, links: links)
                 end
+                true
               end
 
               def all_traces(min_strength: 0.0, **)
-                snapshot = @mutex.synchronize { @traces.values }
+                snapshot = @view.get.traces.values
                 snapshot.select { |t| t[:strength] >= min_strength }
               end
 
-              def count(**)
-                @mutex.synchronize { @traces.size }
-              end
+              def count(**) = @view.get.traces.size
 
-              def quota_count(**)
-                @mutex.synchronize { quota_traces.size }
-              end
+              def quota_count(**) = quota_traces(view: @view.get).size
 
-              def synchronize(**, &) = @mutex.synchronize(&)
+              def total_bytes(**)
+                view = @view.get
+                quota_traces(view: view).sum { |trace| content_bytes(trace, view: view) }
+              end
 
               def firmware_traces(**)
                 traces_by_type(type: :firmware)
               end
 
-              def flush(**)
-                save_to_local
+              def flush(source_ids: [], before_trace_id: nil, **)
+                return save_to_local unless @selection[:dream]
+
+                save_to_local(source_ids: source_ids, before_trace_id: before_trace_id)
               end
 
               # Legacy snapshot callers supply their array positionally.
@@ -172,27 +200,27 @@ module Legion
               def restore_traces!(traces:, **)
                 return false if @identity
 
-                return false if Array(traces).any? { |trace| trace.is_a?(Hash) && !@scope.permits?(tags: trace[:domain_tags]) }
+                current = @view.get
+                return false if current.pending?
 
                 snapshot = Array(traces).each_with_object({}) do |trace, memo|
-                  next unless trace.is_a?(Hash) && trace[:trace_id]
+                  return false unless trace.is_a?(Hash) && trace[:trace_id]
 
+                  return false unless @scope.permits?(tags: trace[:domain_tags])
                   return false if trace[:partition_id] && trace[:partition_id].to_s != @partition_id
+                  return false if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
 
                   restored = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.normalize_trace_affect(trace)
                   restored[:partition_id] ||= @partition_id
-                  memo[restored[:trace_id]] = restored
+                  record = Record.new(fields: restored)
+                  memo[record[:trace_id]] = record
                 end
 
-                @mutex.synchronize do
-                  @deleted_trace_ids.merge(@persisted_trace_rows.keys - snapshot.keys)
-                  @deleted_trace_ids.subtract(snapshot.keys)
-                  @quota_delete_ids.clear
-                  @traces = snapshot
-                  @associations = Hash.new { |h, k| h[k] = Hash.new(0) }
-                  @dirty_trace_ids = Set.new(@traces.keys)
-                  @pending_links.clear
-                end
+                updated = current.with(traces: Index.new(entries: snapshot, page_size: @page_size), associations: {},
+                                       deleted: (current.rows.keys - snapshot.keys).to_set,
+                                       dirty: @local_db ? snapshot.keys.to_set : Set.new)
+                return false unless @view.compare_and_set(current, updated)
+
                 @local_db ? flush : true
               end
 
@@ -203,8 +231,8 @@ module Legion
                 min_strength = query[:min_strength] if min_strength.nil?
                 return [] unless max_hops.positive?
 
-                snapshot = @mutex.synchronize { @traces.dup }
-                return [] unless snapshot.key?(start_id)
+                snapshot = @view.get.traces
+                return [] unless snapshot.key?(id: start_id)
 
                 results  = []
                 visited  = Set.new([start_id])
@@ -235,35 +263,58 @@ module Legion
 
               private
 
-              def quota_traces
-                @traces.values.select { |trace| trace[:partition_id].to_s == @partition_id }
+              def quota_traces(view:)
+                view.traces.values.select { |trace| trace[:partition_id].to_s == @partition_id }
               end
 
               def delete_ranked(count:, trace_type:, eviction:)
-                @mutex.synchronize do
-                  victims = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(
-                    traces: quota_traces, count: count, eviction: eviction, trace_type: trace_type
-                  )
-                  ids = victims.map { |trace| trace[:trace_id] }
-                  persisted = ids.select { |id| @persisted_trace_rows.key?(id) }
-                  @deleted_trace_ids.merge(persisted)
-                  @quota_delete_ids.merge(persisted)
-                  remove_traces!(ids: ids.to_set) unless ids.empty?
-                  ids
-                end
+                view = @view.get
+                victims = Legion::Extensions::Agentic::Memory::Trace::Quota.candidates(
+                  traces: quota_traces(view: view), count: count, eviction: eviction, trace_type: trace_type
+                )
+                stage_evictions(view: view, ids: victims.map { |trace| trace[:trace_id] })
               end
 
-              def remove_traces!(ids:)
-                @dirty_trace_ids.subtract(ids)
+              # Never act on a ranking from a replaced view. A later sweep can
+              # recompute it from current sizes and protection flags.
+              def stage_evictions(view:, ids:)
+                return [] if ids.empty?
+
+                updated = without_traces(view: view, ids: ids.to_set, stage: true, quota: true)
+                @view.compare_and_set(view, updated) ? ids : []
+              end
+
+              def without_traces(view:, ids:, stage: false, quota: false)
+                traces = view.traces.dup
+                associations = view.associations.dup
                 ids.each do |id|
-                  @traces.delete(id)
-                  @associations.delete(id)
+                  traces.remove!(id: id)
+                  associations.delete(id)
                 end
-                @traces.each_value do |trace|
-                  Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.detach_references!(trace: trace, ids: ids)
+                traces.each do |id, trace|
+                  next unless references_deleted?(trace: trace, ids: ids)
+
+                  detached = trace.dup
+                  Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.detach_references!(trace: detached, ids: ids)
+                  traces[id] = Record.new(fields: detached)
                 end
-                @associations.each_value { |links| links.delete_if { |id, _| ids.include?(id) } }
-                @pending_links.delete_if { |(a, b), _| ids.include?(a) || ids.include?(b) }
+                associations.transform_values! do |neighbors|
+                  neighbors.except(*ids).freeze
+                end
+                links = view.links.reject { |(a, b), _| ids.include?(a) || ids.include?(b) }
+                # An insert can be on its way to SQLite without a row ID yet.
+                pending = stage ? ids.select { |id| view.rows.key?(id: id) || view.submitted&.dirty&.include?(id) } : []
+                view.with(traces: traces, associations: associations, links: links, dirty: view.dirty - ids,
+                          deleted: view.deleted | pending, evictions: quota ? view.evictions | pending : view.evictions)
+              end
+
+              def references_deleted?(trace:, ids:)
+                return true if ids.include?(trace[:parent_trace_id]) || ids.include?(trace[:parent_id])
+
+                %i[associated_traces child_trace_ids child_ids].any? do |key|
+                  values = trace[key]
+                  values.is_a?(Array) && values.any? { |id| ids.include?(id) }
+                end
               end
 
               # Sequel's SQLite default writes offsetless wall-clock values. Keep
@@ -272,15 +323,24 @@ module Legion
                 value.is_a?(Time) ? value.getutc.iso8601(6) : value
               end
 
-              def serialize_trace_for_db(trace)
+              def content_bytes(trace, view:)
+                id = trace[:trace_id]
+                stored = view.rows[id] unless view.dirty.include?(id)
+                stored ? stored.fetch(:content).bytesize : serialized_content(trace).bytesize
+              end
+
+              def serialized_content(trace)
                 payload = trace.fetch(:content_payload) { trace[:content] }
                 content = payload.is_a?(Hash) || payload.is_a?(Array) ? Legion::JSON.dump(payload) : payload.to_s
-                content = content.dup.force_encoding('UTF-8').scrub.delete("\0")
+                content.dup.force_encoding('UTF-8').scrub.delete("\0")
+              end
+
+              def serialize_trace_for_db(trace)
                 valence = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.normalize_emotional_valence(trace[:emotional_valence])
                 {
                   trace_id:                trace[:trace_id],
                   trace_type:              trace[:trace_type].to_s,
-                  content:                 content,
+                  content:                 serialized_content(trace),
                   strength:                trace[:strength],
                   peak_strength:           trace[:peak_strength],
                   base_decay_rate:         trace[:base_decay_rate],
@@ -316,7 +376,7 @@ module Legion
                   peak_strength:           row[:peak_strength],
                   base_decay_rate:         row[:base_decay_rate],
                   emotional_valence:       deserialize_emotional_valence(row[:emotional_valence]),
-                  emotional_intensity:     row[:emotional_intensity],
+                  emotional_intensity:     row[:emotional_intensity].to_f,
                   domain_tags:             parse_db_json(row[:domain_tags], 'domain_tags') { [] },
                   origin:                  row[:origin]&.to_sym,
                   created_at:              row[:created_at],
@@ -386,24 +446,20 @@ module Legion
                 end
               end
 
-              def link_traces(id_a:, id_b:, max:)
-                trace_a = @traces[id_a]
-                trace_b = @traces[id_b]
-                return unless trace_a && trace_b
+              def apply_link(traces:, associations:, pair:, count:, policy:)
+                a, b = pair
+                return unless traces.key?(id: a) && traces.key?(id: b)
 
-                changed = false
+                [pair, [b, a]].each do |source, target|
+                  associations[source] = associations.fetch(source, {}).merge(target => count).freeze
+                  next if count < policy[:coactivation_threshold]
 
-                unless trace_a[:associated_traces].include?(id_b) || trace_a[:associated_traces].size >= max
-                  trace_a[:associated_traces] << id_b
-                  changed = true
+                  trace = traces.fetch(id: source)
+                  links = trace[:associated_traces]
+                  next if links.include?(target) || links.size >= policy[:max_associations]
+
+                  traces[source] = trace.revised(fields: { associated_traces: links + [target] })
                 end
-
-                unless trace_b[:associated_traces].include?(id_a) || trace_b[:associated_traces].size >= max
-                  trace_b[:associated_traces] << id_a
-                  changed = true
-                end
-
-                changed
               end
             end
           end

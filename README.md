@@ -4,7 +4,7 @@ Memory storage, retrieval and consolidation under `Legion::Extensions::Agentic::
 
 ## Overview
 
-`lex-agentic-memory` 0.2.5 provides agent-scoped trace storage, partner
+`lex-agentic-memory` provides agent-scoped trace storage, partner
 knowledge, a session diary and private work reservations.
 
 ## Sub-Modules
@@ -36,7 +36,12 @@ knowledge, a session diary and private work reservations.
 
 ## Actors
 
-16 actors handle autonomous background processing (all interval-based):
+The 16 actors below use the following default intervals. Set a positive integer
+in `extensions.agentic.memory.interval_seconds.<component>` for each of the
+first 13. For example, `interval_seconds.semantic_priming` defaults to 30.
+Trace uses its own decay, quota and tier migration settings.
+If an interval is invalid, the host logs the construction error and leaves
+that timer disabled until the configuration is corrected and the actor restarted.
 
 - `Memory::Archaeology::Actor::Decay` — every 120s
 - `Memory::Compression::Actor::Maintenance` — every 300s
@@ -79,6 +84,17 @@ Run external work only after that transaction returns. Before applying a result,
 The caller checks the project, epoch and lease inside the block. Returning
 `nil` leaves stale work uncommitted.
 
+Pass `due_by:` to `prepare_next` to consider pending work and due initiatives
+together. `exclude_owners:` keeps busy owners out of the scan. `after_owner:`
+continues in owner-key order and wraps once. A corrupt revision in a combined
+selection suspends both scheduling flags for that revision. Omitting these
+options keeps the original pending-only selection.
+
+A preparation that returns `nil` and leaves both the encoded snapshot and
+its scheduling fields unchanged preserves the revision and update time.
+Changed retry times, repaired scheduling fields and accepted claims still
+commit in the same transaction.
+
 ## Semantic partner memory
 
 `Legion::Extensions::Agentic::Memory::PartnerKnowledge` reduces structured
@@ -100,6 +116,13 @@ Topics and cues are Unicode text. Inputs contain short neutral descriptions
 of preferences, interests, needs or opportunities. By default one explicit observation
 with extraction confidence of at least 0.8 qualifies. Inference needs
 matching evidence at 0.7 or higher in two separate conversations.
+Each conversation contributes at most one vote. Direct evidence has priority,
+followed by qualifying inferences and then tentative observations. This order
+also applies when the evidence limit is reached.
+Established inferred needs and opportunities expose `support_ids` for the
+independent observations that meet the current `support_threshold`. The
+`evidence_ids` list still includes tentative observations for withdrawal. These
+selections are recomputed on read and require no snapshot changes.
 Conflicting values stay out of decisions until clarified. The scores
 describe extraction confidence, without granting permission to act.
 
@@ -108,9 +131,117 @@ Only a reviewed explicit preference may carry an optional work approach
 labels and tentative claims do not select an approach. A correction replaces
 the old label only when the new claim independently supplies one.
 
+An explicit need or opportunity may include an `evidence_requirement`.
+Its `source` names the evidence requested by the human, `scope` is either
+`item` for each check or `work` for the complete product, and `references`
+holds up to six distinct document labels. The existing topic and cue byte
+limits apply. A label grants no access to a file or service. The authenticated
+caller must verify the original wording and enforce source permissions.
+Changing this requirement replaces the fact ID. Ordinary corroboration
+cannot remove it. Each work requirement must meet the current
+`extensions.agentic.memory.partner_knowledge.direct_threshold`.
+Below that threshold, a proposed source cannot create a claim, replace an
+existing requirement or confirm a repeat. Earlier snapshots remain readable.
+
+For an explicit checklist need, a reviewed request to show exact passages
+beside individual items adds `display: 'verbatim'` to the evidence requirement.
+
+```ruby
+{
+  deliverable_requirement: { format: 'checklist', criteria: ['Check the setup'] },
+  evidence_requirement: { source: 'venue manual', scope: 'item', references: ['venue.md'], display: 'verbatim' }
+}
+```
+
+The caller verifies the request and checks permission again before showing
+a passage. Memory stores only the display choice and source labels. References
+alone never opt in. A new request for the same source must cover all its
+retained labels to add the choice. Memory compares labels using Unicode
+normalization and case folding, keeping their original spelling and order.
+If the list contains `venue.md` and `safety.md`, a request for passages
+from `VENUE.md` alone leaves the fact and its evidence unchanged, even
+when Language also shortens the source phrase to `VENUE.md`.
+
+Repeating just the references keeps the current choice. To remove or
+replace part of the list, submit a reviewed `correct` amendment with the
+current fact ID. To return to references alone, send that amendment
+without `display` in the evidence requirement. A wholly new source
+needs its own request.
+
+A change to the requirements of one need leaves other claims on the
+same topic unresolved. If two assertions share a summary but name
+entirely different documents and different formats or wholly different
+criteria, Memory keeps the existing work. Use a distinct description
+for separate work or a reviewed `correct` amendment to replace it.
+
+The display choice changes the fact ID. Records without it keep their
+existing IDs. Upgrade readers to 0.2.18 or later before writing new records
+with this field. Older versions reject snapshots containing the field.
+
+When the human explicitly asks for an independent challenge to a claim,
+the same need or opportunity can also carry a `review_requirement`.
+The caller verifies the human's words and checks the active text limit.
+Memory accepts only the kind and the exact claim, within the existing
+320-byte value format.
+
+```ruby
+{ kind: 'independent_challenge', claim: 'A restart guarantees exactly one child' }
+```
+
+The claim belongs to the standing or project fact. It grants no tool access,
+confirms no review and supplies no feedback about the person. The caller
+must check citations and bind any later review to the current work.
+
+After Language reviews an explicit standing or project need, that need
+can also carry a `deliverable_requirement`. For example, a person can ask
+for a checklist for one release procedure.
+
+```ruby
+{ format: 'checklist', criteria: ['Check the execution count', 'Verify recovery separately'] }
+```
+
+The format can be `checklist`, `comparison`, `draft` or `diagnostic_questions`.
+The snapshot holds up to four distinct criteria of at most 320 UTF-8 bytes
+each. Use an empty array when the person supplied no criteria. This request
+does not set a preferred approach for other work.
+
+Changing a requirement replaces the fact ID. An explicit correction to one
+requirement preserves the others on the same work. A replacement of the work
+itself must supply its own requirements. Withdrawing the need removes them
+together. Existing records without a deliverable requirement keep their IDs.
+
+For a need or opportunity, `feedback(outcome: 'corrected', replacement: ...)`
+compares the replacement text exactly, including case and spacing. Repeating
+the current value leaves the fact ID, evidence and requirements intact and
+does not consume the evidence ID. A different value replaces the work and
+starts with its own evidence. Use `observe` with the reviewed change and
+the current fact ID to amend a requirement on the same work.
+
+When an amendment supplies one or more reviewed requirements, Memory
+compares the resulting set of requirements with the stored set. If the
+text and all requirements match exactly, the existing work keeps its ID
+and evidence. A changed source, review claim, format or criterion still
+replaces the fact. Retry blocked work through the owner's retry action.
+
+An optional block on `observe` receives `unchanged_work_id:` for a single
+reviewed amendment that names the current fact and repeats its requirements.
+The frozen ID can distinguish a confirmed repeat from an ignored input.
+An ordinary mention may update recent references. No ID is yielded for
+mixed claims, held or disputed work, expired evidence, a rejected input
+or a change to any entry. The returned snapshot keeps its existing shape.
+The caller still checks delivery, ownership, permissions and withdrawals.
+
+Pass the current owner’s pending and suspended fact IDs in `held_ids:` to
+`observe` and `feedback`. Include the source facts of suspended work. An
+unlinked restatement cannot replace the held subject. Expiry and capacity
+enforcement leave held rows intact. When all slots are held, the reducer
+declines new assertions. The caller must authorize confirmed owner removal
+and name the exact fact. Callers that omit the keyword
+retain the existing behavior.
+
 - `review` separates usable facts, hypotheses and recent references.
 - `recent` supplies a bounded list for follow-up interpretation. `hypotheses` ranks questions for confirmation.
-- `feedback` accepts explicit confirmation, correction, rejection, resolution or forgetting by exact scoped ID. Corrections invalidate old IDs.
+- `feedback` accepts explicit confirmation, correction, rejection, resolution or forgetting by exact scoped ID. A recorded correction invalidates the old ID.
 - `forget` removes a fact, supporting labels and its links to episodes. Event hashes can remain to prevent replay.
 
 A reviewed turn's `relevant_ids` are an allowlist, even when empty. The
@@ -173,6 +304,87 @@ with both prefixes. A successful erase acknowledges this local partition.
 Historical backups and records already written to other systems are outside
 that acknowledgment.
 
+### Retrying accepted writes
+
+A trusted local host can pass `receipt_id:` to `store_trace` for a verified
+`partner_interaction` or `correction` episode. Each call must supply the
+authorized agent, person, exact partner tag, context and relationship
+generation. The receipt is a 64-character lowercase hexadecimal digest.
+Interactions use the accepted input event digest and may supply the original
+Unix time in seconds as `occurred_at:`. Corrections require a unique occurrence
+digest and the matching feedback and advisory IDs.
+
+The scoped SQLite transaction checks the retained row before inserting. A
+retry returns its original trace ID with `stored: true`, `durable: true` and
+`replayed: true`. A new write returns `replayed: false`. A changed correction
+or conflicting contact returns `receipt_conflict`. Missing transient bond and
+affect data on a recovered contact leaves the original row intact. Unscoped
+writes cannot use a receipt. The host must still authorize each attempt,
+including retries after withdrawal or erasure.
+
+### Contact history
+
+After verifying the person, current project access and relationship generation,
+the host can read a bounded interval sample through the in-process trace client.
+This method has no runner, HTTP or tool entry point.
+
+```ruby
+pattern = client.contact_pattern(
+  agent_id: agent_id, identity: identity,
+  context_key: context_key, generation: generation
+)
+```
+
+Use the current project digest or the explicit `'global'` context and the
+current relationship generation digest. Both digests use 64 lowercase hex
+characters. A missing or invalid scope fails before any lookup. A project
+read never falls back to another project or the global context.
+
+Memory reads retained local `partner_interaction` episodes from direct
+experience with the exact partner tag and matching payload identity, context
+and generation. It verifies the accepted input event digest against the
+recorded conversation and exchange before spending a sample slot. Replays
+share the timestamp of the first valid copy.
+Older rows lacking an event or generation cannot establish a baseline.
+
+On success, `sample_count` is the number of sampled contacts. `intervals`
+contains elapsed seconds between consecutive samples, oldest first.
+`last_contact_at` is a UTC `Time`, `last_event_id` is the accepted input
+digest, and `contact_id` additionally binds it to the agent, owner, context
+and generation. All three are nil for an empty sample. Storage failure
+returns `success: false`. No message text or raw conversation IDs are returned.
+
+The sample is rebuilt from committed traces. Forgetting a source or erasing
+the partner therefore removes its contribution on the next read. A contact
+sample grants no permission, records no new observation and sends nothing.
+The host must recheck current authorization and the event before acting.
+Installation counts, firmware and imported documents supply no contact credit.
+
+### Contacts behind an active goal
+
+When a host has the accepted event digests for a goal, pass them to the
+existing domain query. The host must still check access and confirm the
+conversation and current goal before using a result.
+
+```ruby
+contacts = client.retrieve_by_domain(
+  agent_id: agent_id, identity: identity, domain_tag: "partner:#{identity}",
+  contact: { context_key: context_key, generation: generation, events: event_ids },
+  limit: 2
+)
+```
+
+The selector applies to direct episodic `partner_interaction` records in the
+specified local partition. It matches the context, relationship generation and
+accepted input events before the result limit. It does not reinforce any trace.
+Current receipts resolve through the trace ID index. Historical contacts use
+the original stored event. A replay contributes at most one result.
+
+Supply up to `trace_query.contact_sample_limit` lowercase SHA-256 event IDs.
+An empty list selects nothing. An invalid or oversized selector returns
+`success: false` and `reason: :invalid_contact`. This read never falls back to
+shared storage. Omit `contact` for the original domain query.
+
 ### Store clients
 
 The local trace and diary stores use named models bound to the current
@@ -186,11 +398,29 @@ The local, cache and SQL backends accept `write_trace(trace:)`, `trace(trace_id:
 Use `client.store` to access the injected or current default backend. Older applications can continue using the existing positional store methods.
 Use the trace client above for authenticated partner operations.
 
+The local store publishes immutable snapshots with `concurrent-ruby`. Point
+reads return detached records. To change one, read the current record,
+apply the edit with `merge`, then pass it to `write_trace(trace:)`. This keeps
+the in-process version needed to reject stale edits. Read again before the
+next edit. Collection results are read-only. The old local `synchronize`
+method is removed.
+
 A store bound to SQLite stages changes until `flush` succeeds. If its connection
 disappears or changes, `flush` raises `WriteConflict` and retains pending work.
 Retry on the original connection or reconcile against a fresh store before
 marking the work complete. A memory-only store without local storage returns
 `false` from `flush`. The shared SQL store writes through and its flush is a no-op.
+
+SQLite acknowledges only the edits, deletions and link increments submitted
+by the committed transaction. If the caller owns a larger transaction, its
+commit or rollback determines the outcome. Edits made during a flush remain
+available for the next flush. `pending_changes?` reports outstanding work.
+
+After a host reconnect, the default client opens a clean view on the active
+SQLite connection and invalidates the previous decay measurement. It loads
+only rows already in the selected file. A stale view with uncommitted changes
+or an explicitly supplied store stays pinned. Its client reports a storage
+failure while the original handle is unavailable.
 
 ## Settings
 
@@ -200,6 +430,26 @@ snapshots for a ready GAIA agent. The default directory is
 options both default to `true` within that section. A disabled learning policy
 prevents automatic snapshots. Private sessions and owner-tagged traces are
 excluded. A restart restores public traces only into an empty public partition.
+
+After discovery or reload, the host passes the authorized agent ID and a
+process-local generation directly to `Snapshot.bind_boot!(boot:)`. This works
+when Memory loads after GAIA starts. Repeating discovery for the same boot
+does not repeat a restore. An unreadable snapshot blocks automatic saving
+until the host successfully binds again. Memory never asks GAIA for its
+state or accepts authority from a global startup event.
+
+The host rechecks the active scope with `Snapshot.prepare_checkpoint(boot:)`
+before GAIA stops. It calls `Snapshot.checkpoint_after_drain` once its writers
+have stopped and before disconnecting local storage on shutdown or reload.
+A failed save retains the prepared binding for retry. A successful save
+publishes the complete file atomically.
+
+Standalone clients can still use `Snapshot.save_snapshot` and
+`Snapshot.restore_snapshot` directly. When upgrading an event-only
+integration, explicitly call `Snapshot.register_hooks(events: trusted_bus)`
+with a private bus that authenticates its producers. Its `gaia.started` and
+`service.shutting_down` callbacks cannot capture writes after that shutdown
+notification.
 
 Memory registers `default_settings` once with `legion-settings` for direct
 clients, including clients loaded before extension discovery. The hosted
@@ -236,13 +486,12 @@ before. Confirm the tenant ID before using shared SQL.
 
 Local SQLite partitions, cache keys and snapshot directories use the agent
 ID. Use separate agent IDs and storage for different tenants. The local store
-uses the existing schema. The running GAIA agent reports learning readiness
-and controls automatic snapshot eligibility.
+uses the existing schema.
 
 Changing the configured agent, tenant or backend selects a fresh default
 store on the next use. Pass a store explicitly to keep a client bound to that
-store. Save any in-memory work before switching. Hook registration uses the
-startup switches. Existing hooks check the current policy on each event.
+store. Save any in-memory work before switching. Memory checks the current
+snapshot policy at binding, preparation and save time.
 Set `snapshot.max_count` to a positive integer to change how many snapshots
 to keep per agent and snapshot kind. The default is 10.
 
@@ -327,17 +576,40 @@ The `persistent_store` section controls unkeyed SQL records. The default
 `default_limit` is 50 rows, `min_confidence` is 0 and `default_confidence`
 is 1. Per-call arguments take precedence, including zero.
 
-### Error traces
+### Operational errors
 
-The `error_tracer` section groups log events by severity and the first
-`debounce_prefix_length` characters (101 by default). The `debounce_window`
-defaults to 60 seconds. Set it to zero to keep repeated events.
-`cleanup_threshold` defaults to 500 entries and `shutdown_timeout` to
-5 seconds. Both, and the prefix length, must be positive integers.
-The initial `confidence` is 0.9. By default `error_valence` and
-`error_intensity` are -0.6 and 0.7, while `fatal_valence` and
-`fatal_intensity` are -0.8 and 0.9. Valence ranges from -1 to 1.
-Intensity and confidence range from 0 to 1.
+When the host enables Memory tracing, the normal logging hooks group failures
+by severity, component, operation and exception class. Older logging producers
+that omit structured exception labels fall back to the caller function and
+an unknown class. Memory never parses exception text to recover them. It keeps a counter
+and first and last occurrence times. It discards log text, caller paths,
+exception messages, stacks and user context. The local SQLite partition is
+specific to the configured agent and tenant. Its counters cannot participate
+in ordinary history, reinforcement, personal learning or snapshots.
+
+The existing decay actor flushes at most one local batch per pass.
+`error_tracer.debounce_window` sets the minimum interval between automatic
+flushes in seconds (60 by default). Repeat occurrences increment the counter.
+`cleanup_threshold` caps pending and stored groups at 500 by default.
+The configured trace count and byte limits also bound the operational
+partition. `debounce_prefix_length` now limits each technical label to 101
+bytes by default. Invalid labels become `unknown`. Legacy confidence, affect
+and worker timeout options remain accepted and have no scoring effect.
+
+`Trace::Helpers::ErrorTracer.status` reports pending groups and dropped
+occurrences. `recent` returns scoped technical counters. A verified recovery
+can call `recover(fault_id:, count:)` with the observed count. An intervening
+failure invalidates that acknowledgment. Cooperating hosts drain pending
+groups before shutdown or reload. A stalled batch leaves the remaining
+groups pending for retry. Without local SQLite the counters stay in memory,
+the flush reports `durable: false` and shutdown counts discarded occurrences.
+
+Existing unresolved direct-experience episodes in the old logger format
+remain stored and protected. Reads suppress plain-text rows with exactly
+the original `error` and derived component tags. Resolved records with the
+two tags `error` and `unknown` and a Ruby exception followed by stack frames
+are also omitted. Ordinary tagged records remain eligible for their usual
+scoped reads. These filters never delete or rewrite history.
 
 ## Scoped retrieval and decay
 
@@ -348,6 +620,7 @@ for clients, runners and direct store calls. Counts are positive integers.
 | --- | --- | --- |
 | `type_limit` | 100 | Type queries across all stores |
 | `domain_limit` | 100 | Runner domain queries and direct local or cache reads |
+| `contact_sample_limit` | 32 | Most recent distinct contacts considered for a scoped sample, from 1 to 400 |
 | `sql_domain_limit` | 50 | Direct SQL domain reads, including positional calls |
 | `association_limit` | 20 | Direct neighbors |
 | `reinforcement_limit` | 10 | Strongest traces to reinforce |
@@ -366,27 +639,145 @@ Decay derives cumulative age from persisted `last_reinforced` at the
 configured tick interval, which defaults to 60 seconds. An explicit `tick_count:` overrides age. Maintenance
 never increases strength.
 
+### Background dreams
+
+Use `client.store(window: :dream)` to sample a cold local SQLite partition.
+Each read includes a rotating page of older records, a recent tail and a
+bounded set of public neighbors. The client leaves the default shared store
+unloaded. A plain `client.store` still returns a full store. Injected stores
+and other configured backends retain their existing behavior.
+
+| Setting under `extensions.agentic.memory.dream_window` | Default | Meaning |
+| --- | --- | --- |
+| `history_limit` | 256 | Physical records per rotating page, 1 to 400 |
+| `recent_limit` | 64 | Most recent records considered separately, 0 to 400 |
+| `association_limit` | 80 | Additional linked IDs to examine within the hop limit, 0 to 400 |
+| `agenda_page_size` | 64 | Records per agenda history query, 1 to 400 |
+
+Supply a positive `history_limit:` to `client.store(window: :dream)` to
+lower the rotating page size for a smaller prompt. Zero or nil keeps the
+configured size. `view.dream_history_ids` lists the visible records on that
+page in physical order. If the prompt fills before the page is consumed,
+pass `before_trace_id:` to `view.flush` with the first eligible record left
+over. The next page resumes at that record, including after a restart.
+Recent and linked records outside the rotating page cannot move this cursor.
+
+Scheduled dreams supply `history_limit:`. This gives them a separate SQLite
+window even when ordinary recall has opened the full store. The window checks
+the selected sources at commit and publishes new agenda records and links to
+the shared store only after commit. Pending edits in the shared store stay
+with their writer. Omitting the limit still reuses an already open full store.
+
+Use the same view for reads, link edits and writes. Call
+`view.flush(source_ids: ids)` after selection to check the original evidence
+and advance the page with the staged writes. A failed transaction preserves
+the prior cursor. A journal retry can request the same view on that client
+with `client.store(window: :dream, resume: true)`. Discard a missing view
+or a `Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::StaleWindow`
+and reconsider the evidence on the next cycle.
+
+Reinforcing an unchanged SQLite record preserves its original content and
+tag encoding, including older JSON spacing. A concurrent change to the
+selected evidence or its ownership still invalidates the held window.
+
+On a bounded view, `dream_agenda_traces(since: time, scopes: [scope])`
+streams public semantic proposals in chronological order from the inclusive
+timestamp. Pass `since: nil` for the beginning, `newest: true` for reverse
+order and include `nil` in `scopes` only when reading legacy unscoped proposals.
+Omitting the scope list reads all public proposals in that partition. A
+complete store returns nil so callers can use its existing collection.
+The local migration adds partial indexes for agenda history and nonempty
+trace references. It leaves the underlying records and existing cursors intact.
+
 ### Background maintenance
 
-The Decay and TierMigration actors own their passes. Both release the store
-lock between batches of at most `extensions.agentic.memory.trace.local_batch_size`
-traces (400 by default). A shutdown request stops further batches. The next
-pass calculates age from the last reinforcement, including elapsed downtime.
+Decay and TierMigration examine **one page per scheduled wake**. Both use
+`extensions.agentic.memory.trace.local_batch_size` (400 by default). Their
+intervals are `tick_interval` (60 seconds) and `tier_migration_interval`
+(300 seconds). A backlog of 124,117 rows takes 311 decay wakes on one local
+partition at the defaults. Later arrivals enter the next sweep. Explicit
+`decay_cycle` and `migrate_tier` calls retain their full-pass behavior.
 
-For local SQLite traces each batch holds its own short write transaction.
+SQLite stores a separate cursor for each partition and operation in
+`memory_maintenance_cursors`. A restart resumes after the last examined ID
+up to the original high-water mark. Rows excluded by ownership, firmware,
+or unresolved status count against the allowance without contributing
+content. Skipped rows cannot trap the cursor at the start of a partition.
+A failed checkpoint rolls back the entire page, including both cached and
+newly discovered rows. Cold timers read the page without hydrating the
+default store or its association graph.
+
+Other stores retain their cursor for the lifetime of the store instance.
+A cache-backed client initializes its index on first use. The timer defers
+while that index is unavailable. See `operation=decay` and `operation=tier`
+in the Memory logs for elapsed time, examined rows and pending work.
+`examined` is a page count. `more` refers to the current sweep.
+`remaining` counts selected traces retained after decay.
+An overlapping or superseded public cache `flush` raises `IOError` and leaves
+the edits pending. Scheduled cache maintenance defers instead.
+
+For local SQLite traces each scheduled page holds one short write transaction.
 It rechecks ownership, timestamps and reinforcement before applying changed
 strengths, decay times, tiers or prunes. Deleted or concurrently edited rows
 are skipped. Ordinary saves keep their original transaction boundaries and
 retain any unrelated pending edits.
 
+`Trace.last_maintenance_summary(agent_id:)` returns the last acknowledged decay
+page counts and UTC completion time for the matching default store. It returns
+`nil` when the requested agent differs or no measurement is available.
+The receipt is immutable. Private views, explicitly supplied stores,
+interrupted passes and failed writes cannot publish a default measurement.
+
+On a cooperating host, `Trace.bind_maintenance!(boot:)` binds the active
+agent's public SQLite partition independently of snapshot settings. If
+Memory's `agent_id` is `default`, both partitions share the same allowance.
+The less recently serviced partition goes first. Even a page of protected
+slots spends a turn, but it publishes no decay measurement. The other uses any
+remaining slots. The additional host partition never prunes rows or
+changes the configured store, quota limits or tier migration targets.
+
+Local producers can call `Trace.bound_agent_id` to read the current public
+agent ID without loading a store. The result is an immutable string or
+`nil` when no host is bound, shutdown is in progress, the configuration
+differs or SQLite has disconnected or changed. It never supplies a person,
+generation, database handle or default agent. Recheck the binding before
+committing an observation.
+
+Use `Trace.last_maintenance_summary(agent_id:, generation:)` with the
+host's process-local generation to read the completed batch counts. An
+empty or partially updated batch produces no new measurement. A matching
+explicit agent reuses the normal pass. A different explicit agent or a
+shared backend disables hosted measurements. The host releases the binding
+before draining writers. Reconnecting SQLite requires a fresh binding.
+
+If a client opened the default store before SQLite connected, its rows
+stay in memory. A host can still measure a separate public SQLite
+partition. A memory-only pass never counts as a SQLite measurement, even
+when the agent IDs match.
+
 ## Trace quotas
 
 Configure `extensions.agentic.memory.quota` with positive integer
 `max_traces` and `max_bytes` values and an `eviction` policy. Defaults are
-10,000 traces, 52,428,800 bytes and `lru`. The byte limit applies to stores that
-report their total size. The quota actor reads `interval_seconds` (300 by default).
-The eviction estimate uses `estimated_traces_per_kib` (10 per KiB over budget).
-Both values are positive integers.
+10,000 traces, 52,428,800 bytes (50 MiB) and `lru`. The quota actor reads
+`interval_seconds` (300 by default). The host delays the start of the quota
+timer by `initial_delay_seconds` (15 by default) to reduce overlap with tier
+migration and decay. The first quota check runs about 315 seconds after
+activation, then every 300 seconds. Set the delay to `0` to start the timer
+immediately and run the first check after one interval. The delay must be
+a nonnegative integer and applies only when the actor starts.
+On hosts where `Every#cancel` does not cancel delayed startup, cancellation
+during this window can restart the timer. Set the delay to `0` to avoid
+that window until the host handles cancellation.
+
+Since 0.2.6 the local SQLite and in-memory trace stores enforce both limits.
+Earlier versions enforced only the count on these backends. The byte budget
+covers the serialized `content` column in the authorized view. Strings use
+their stored UTF-8 bytes. Arrays and hashes use the bytes of their stored JSON.
+The budget excludes tags, links, indexes and SQLite file overhead.
+Shared cache and shared SQL trace adapters enforce the count limit. Legacy
+adapters exposing only an aggregate byte total use `estimated_traces_per_kib`
+(10 per KiB over budget) to estimate additional removals.
 
 `Legion::Extensions::Agentic::Memory::Trace::Quota.new(max_traces:, eviction:)`
 supports `:lru` (oldest `last_reinforced`) and `:lowest_confidence` across eligible
@@ -406,14 +797,26 @@ default). Large backlogs drain over successive ticks. For example, with
 and 100 if no other writes occur. The return value includes `evicted` and
 `within_limits`. A full scheduled batch can succeed while more work remains.
 
-At 10,004 traces with the default cap, the actor removes four eligible
+Scheduled SQLite LRU ranking walks indexed ranges of trace IDs. Set
+`extensions.agentic.memory.quota.ranking_page_size` to an integer from 1 to
+10,000 (default 5,000) to bound each new range of physical IDs. Each query
+also considers the oldest candidates from earlier ranges, up to the current
+eviction allowance (400 by default). Smaller ranges give other work more
+opportunities to run. The eviction order, byte budget and per-tick removal
+limit stay the same.
+
+At 10,004 traces within the byte budget, the default count cap removes four eligible
 records. If protected or pending records prevent reaching the target,
 the runner returns `success: false`, `reason: :quota_blocked` and
 `within_limits: false`. The `evicted` count includes completed removals.
 Explicit, authorized erasure remains available independently of quotas.
 
-SQLite checks the visible count and ranks eligible records inside one write
-transaction. The actor leaves staged writes, deletes and coactivations for
+Scheduled SQLite checks rank from a read snapshot. If another writer changes
+the database before deletion, the actor rolls back the batch and reports
+`deferred` with `reason: :writer_busy`. The next scheduled wake ranks the
+current records again. Count removals credit their actual bytes before any
+additional records are selected. Byte-only eviction skips empty content.
+The actor leaves staged writes, deletes and coactivations for
 their original writer. Uncommitted inserts can leave an overage until the next
 flush and tick. The default actor sees only the public partition. To enforce
 a private quota explicitly, use the complete matching local store and pass
@@ -429,8 +832,6 @@ Direct `Quota#enforce!(store)` callers remain responsible for flushing
 local or cache changes. If a staged SQLite candidate becomes protected
 before flush, the transaction rolls back with `WriteConflict`. Reconcile
 the pending edits against a fresh store before retrying.
-The SQLite and cache trace stores enforce the count
-limit. Byte enforcement requires a store that reports `total_bytes`.
 
 ## Cache upgrade and rollback
 

@@ -139,13 +139,11 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
       expect(associated.size).to eq(0)
     end
 
-    it 'snapshots associated traces while holding the store mutex' do
+    it 'reads associated traces from a stable view without sharing the input array' do
+      semantic_trace[:associated_traces] << episodic_trace[:trace_id]
       store.store(semantic_trace)
       store.store(episodic_trace)
-      semantic_trace[:associated_traces] << episodic_trace[:trace_id]
-
-      mutex = store.instance_variable_get(:@mutex)
-      expect(mutex).to receive(:synchronize).and_call_original
+      semantic_trace[:associated_traces].clear
 
       associated = store.retrieve_associated(semantic_trace[:trace_id])
       expect(associated.map { |trace| trace[:trace_id] }).to eq([episodic_trace[:trace_id]])
@@ -219,10 +217,6 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
     let(:trace_d) { trace_helper.new_trace(type: :semantic, content_payload: { label: 'd' }) }
 
     before do
-      store.store(trace_a)
-      store.store(trace_b)
-      store.store(trace_c)
-      store.store(trace_d)
       # Chain: a -> b -> c -> d
       trace_a[:associated_traces] << trace_b[:trace_id]
       trace_b[:associated_traces] << trace_a[:trace_id]
@@ -230,6 +224,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
       trace_c[:associated_traces] << trace_b[:trace_id]
       trace_c[:associated_traces] << trace_d[:trace_id]
       trace_d[:associated_traces] << trace_c[:trace_id]
+      [trace_a, trace_b, trace_c, trace_d].each { |trace| store.store(trace) }
     end
 
     it 'walks multiple hops from start trace' do
@@ -256,6 +251,8 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
       # Add a back-edge from d to a to create a cycle
       trace_d[:associated_traces] << trace_a[:trace_id]
       trace_a[:associated_traces] << trace_d[:trace_id]
+      store.store(trace_a)
+      store.store(trace_d)
       expect { store.walk_associations(start_id: trace_a[:trace_id]) }.not_to raise_error
       results = store.walk_associations(start_id: trace_a[:trace_id])
       found_ids = results.map { |r| r[:trace_id] }
@@ -281,7 +278,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
     end
 
     it 'filters by min_strength and does not traverse beyond filtered nodes' do
-      store.traces[trace_b[:trace_id]][:strength] = 0.05
+      store.write_trace(trace: store.trace(trace_id: trace_b[:trace_id]).merge(strength: 0.05))
       results = store.walk_associations(start_id: trace_a[:trace_id], min_strength: 0.1)
       found_ids = results.map { |r| r[:trace_id] }
       expect(found_ids).not_to include(trace_b[:trace_id])

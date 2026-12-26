@@ -15,6 +15,7 @@ require 'legion/extensions/agentic/memory/immune_memory'
 require 'legion/extensions/agentic/memory/reserve'
 require 'legion/extensions/agentic/memory/consolidation'
 require 'legion/extensions/agentic/memory/trace'
+require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
 require 'legion/extensions/agentic/memory/episodic'
 require 'legion/extensions/agentic/memory/semantic'
 require 'legion/extensions/agentic/memory/partner_knowledge'
@@ -55,11 +56,6 @@ end
 if defined?(Legion::Events)
   config = Legion::Extensions::Agentic::Memory.settings
   Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
-  if config[:snapshot][:enabled]
-    require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
-
-    Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot.register_hooks(events: Legion::Events)
-  end
 
   if config[:pre_compact][:enabled]
     %w[chat.pre_compact context.pre_compact conversation.pre_compact].each do |event_name|

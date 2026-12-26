@@ -1,5 +1,134 @@
 # Changelog
 
+## [0.2.22] - 2026-12-26
+
+### Fixed
+- Reject unacknowledged public cache flushes, sanitize quota failures, and exclude resolved logger stacks before shared SQL ranking and maintenance.
+- Validate scoped input digests and receipt eligibility before applying contact limits. Commit warm and late SQLite records with one page checkpoint. Count protected memory-only slots for scheduling, not decay measurements.
+- Use keyword lookups on the store index and name the diagnostic drain `flush!`. The coordinated legion-logging 1.5.23 producer supplies exception class and operation to native hooks. Older releases remain supported with fallback labels.
+
+## [0.2.21] - 2026-12-24
+
+### Fixed
+- Preserve competing claims and their evidence when a requirement amendment changes only case, spacing or Unicode width in the work summary. Only an exact repeat of the wording and requirements keeps the amended fact ID unchanged.
+
+## [0.2.20] - 2026-12-24
+
+### Fixed
+- Preserve other claims on the same topic when a correction changes only a requirement. Keep the original product when a repeated summary supplies unrelated documents and a different format or unrelated criteria without a correction.
+
+## [0.2.19] - 2026-12-24
+
+### Fixed
+- Preserve required documents when a repeated assertion names only some of them, even if the spelling or source phrase changes. A partial passage request leaves the fact ID and evidence untouched. A reviewed correction can still narrow the list.
+
+## [0.2.18] - 2026-12-24
+
+### Added
+- Remember a reviewed request to show an exact passage beside each checklist item. Keep existing fact IDs when the request is absent and reject incomplete source changes without recording support.
+
+## [0.2.17] - 2026-12-24
+
+### Fixed
+- Apply the configured `partner_knowledge.direct_threshold` to source requirements even when no deliverable or review is requested. A source proposal below the threshold can no longer replace an established need or opportunity, create a new requirement or confirm a repeated one. The default stays at 0.8.
+
+## [0.2.16] - 2026-12-24
+
+### Added
+- Let a caller of `PartnerKnowledge.observe` distinguish one confirmed, unchanged work amendment from rejected or stale input. The optional block receives only the current fact ID and adds no stored fields.
+
+## [0.2.15] - 2026-12-24
+
+### Fixed
+- Keep a need or opportunity and its existing goal when a reviewed amendment repeats the exact text and leaves every requirement unchanged. A repeated amendment no longer restarts blocked work.
+
+## [0.2.14] - 2026-12-24
+
+### Fixed
+- Leave a need or opportunity unchanged when a text-only correction repeats its exact value. Preserve its ID, evidence, sources, independent review and deliverable criteria without consuming the correction's evidence ID.
+
+## [0.2.13] - 2026-12-24
+
+### Added
+- Keep a reviewed deliverable format and its criteria on the explicit need that requested them. The format survives restart alongside source and challenge requirements without changing standing preferences. Changing the format or criteria replaces the fact ID. Existing records keep their IDs.
+
+## [0.2.12] - 2026-12-24
+
+### Added
+- Retain an explicitly requested independent challenge with the scoped need or opportunity. Keep the human claim separate from the evidence requirement. Changing either replaces the fact ID, and withdrawing the fact removes both. Existing work without a challenge keeps its ID.
+
+### Changed
+- Validate contact sampling and receipt selection against the same configured count. The existing 1 to 400 range remains independent of write batch size.
+
+## [0.2.11] - 2026-12-24
+
+### Fixed
+- Preserve the original source order, evidence and fact ID when a repeat assertion only reorders or omits known document labels. A newly named source or an explicit correction still invalidates prior work.
+- Protect claims awaiting a removal decision during fresh assertions, automatic expiry and capacity enforcement. Owner-confirmed forgetting frees only its specific target.
+
+### Added
+- Retain an explicit source requirement on the scoped need or opportunity that it qualifies. A replacement changes the fact ID, ordinary corroboration preserves the requirement, and forgetting the item removes it. Existing facts without a requirement keep their IDs.
+
+## [0.2.10] - 2026-12-24
+
+### Changed
+- Read each component’s maintenance interval from its Memory settings. All 13 timers retain their previous defaults and reject nonpositive or noninteger intervals.
+
+### Fixed
+- Scheduled dreams now check their SQLite evidence again before committing, even when the full trace store is already open. An edited or removed source leaves the agenda and cursor unchanged. Committed additions and links appear in the shared store without flushing unrelated edits.
+
+## [0.2.9] - 2026-12-23
+
+### Fixed
+- Preserve the stored JSON bytes of unchanged SQLite trace content and tags during reinforcement. A pending dream can still commit that evidence. Actual edits, concurrent writes and changes in ownership retain their existing checks.
+
+## [0.2.8] - 2026-12-23
+
+### Added
+- Stagger the quota timer by 15 seconds at startup to reduce contention with tier migration and decay. Set `extensions.agentic.memory.quota.initial_delay_seconds` to zero to opt out. The normal 300-second interval and eviction rules are unchanged.
+- Rank scheduled SQLite LRU candidates in smaller queries. Configure `extensions.agentic.memory.quota.ranking_page_size` from 1 to 10,000 physical IDs per query, with a default of 5,000.
+- Expose the active public agent ID to local producers through `Trace.bound_agent_id`. It returns nil during shutdown and after a binding, configuration or database change until a valid host binding is available.
+- Return `support_ids` on established inferred needs and opportunities so stricter goal policies can count only qualifying observations. Preserve the full `evidence_ids` for withdrawal.
+- Let background dreams request a bounded public SQLite view. Rotate older records across restarts, include recent work and linked neighbors, and read earlier agenda proposals separately in chronological order.
+- Commit the dream cursor, coactivations and agenda writes together. Reject stale windows when the partition, selected evidence or cursor changes.
+- Retain unreviewed records when a dream can use only part of its page. A smaller prompt no longer leaves the same lower-ranked observations behind every cycle.
+
+### Fixed
+- Keep diagnostic status available while SQLite checks its schema and the error hook computes a fault identifier. A concurrent drain can retry after setup finishes.
+- Preserve independent support for an observed need when a matching tentative assertion repeats in the same conversation or the evidence history fills up.
+- Exclude resolved Ruby exception stacks in the historical two-tag logger format from ordinary recall. Preserve the stored records, tagged issues and structured observations.
+- Add two local SQLite indexes for agenda queries and link cleanup. Use physical IDs for scoped quota deletion and skip empty link lists when removing stale references.
+
+## [0.2.7] - 2026-12-23
+
+### Fixed
+- Select the accepted contacts behind a goal before applying the domain result limit. Unrelated projects, relationship generations and replayed events can no longer crowd those contacts out of a dream audit.
+- Use the existing trace index for receipt-backed contacts. Match historical interactions by their stored input event without rewriting them. Ordinary domain reads retain their existing behavior.
+
+## [0.2.6] - 2026-12-22
+### Added
+- Bound scheduled decay and tier changes to one configured page per wake. Resume local sweeps after restart with independent SQLite cursors and share the decay allowance with the active host partition.
+- Report runner decisions, retention pressure, scope, elapsed time and page progress through the native logger. Keep the explicit full-pass calls available.
+- Let foreground SQLite writes proceed while scheduled quota cleanup ranks candidates. Defer stale rankings and retry on the next wake.
+- Read bounded contact intervals from retained local interaction traces through `Trace::Client#contact_pattern`. The read requires an exact agent, person, context and relationship generation. It validates event identifiers, ignores replays and returns no message text.
+- Configure `extensions.agentic.memory.trace_query.contact_sample_limit` from 1 to 400, with a default of 32. A fresh read reflects committed erasures without a second stored history.
+- Accept scoped occurrence receipts for partner interactions and corrections. Retries reuse the retained trace and preserve the original contact time. Conflicting content cannot overwrite an earlier occurrence.
+- Let a private work scan include due initiatives, skip busy owners and rotate from the last owner in a single bounded selection.
+
+### Fixed
+- Defer scheduled SQLite maintenance after a failed readiness check. The next wake retries the same page without loading the full partition. In-memory stores can keep advancing their own pages.
+- Publish local trace views atomically during decay, tier changes, quota enforcement and flush. Preserve overlapping edits, deletes and coactivations across commits and rollbacks. Reject stale reinforcement after erasure. Use explicit writes for edits to local reads in place of the former store mutex.
+- Enforce local trace byte quotas using the stored content size. Count and byte eviction share one batch and preserve scoped ownership, firmware, unresolved evidence and pending edits.
+- Checkpoint enabled public snapshots after writers drain on cooperating hosts. Retry interrupted saves before storage teardown and publish complete files atomically.
+- Bind public recovery once per authorized boot, including late discovery. Reject unreadable snapshots before enabling saves. Event-only integrations now opt in with an explicit trusted bus.
+- Keep the configured public store and its decay measurement intact. When Memory uses the default ID, the same timer also updates one bounded public SQLite batch for the host's active agent without pruning. Only a matching boot can read its separate measurement.
+- Keep early in-memory rows in place when SQLite connects later. A separate hosted partition can publish its own measurement without inheriting counts from memory.
+- Reopen a clean default SQLite store after reconnect. Preserve pending and explicitly supplied views on their original connection and invalidate stale maintenance results.
+- Replace raw error episodes and the separate logging worker with bounded local operational counters. Exclude historical logger records from recall and snapshots without migrating or deleting them.
+- Report failed diagnostic reads, recovery acknowledgments and writes separately with the original error class and sanitized stack locations. Suppress recursive error capture.
+- Bound shutdown by the pending diagnostic groups and retain unacknowledged batches for retry when a write makes no progress.
+- Preserve the stored revision and timestamp on unchanged deferred preparations. Continue committing changed retry schedules and actual claims.
+
 ## [0.2.5] - 2026-12-22
 ### Fixed
 - Raise `WriteConflict` when a SQLite-backed trace store loses its connection before flush. Keep pending writes and coactivations available for retry.

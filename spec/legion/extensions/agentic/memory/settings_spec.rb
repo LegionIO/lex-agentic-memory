@@ -23,9 +23,10 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Validation do
   it 'registers the same defaults for standalone clients and hosted extension initialization' do
     expect(memory.settings).to equal(settings)
     expect(settings[:trace]).to include(coactivation_threshold: 3, tick_interval: 60, max_associations: 20)
+    expect(settings[:quota]).to include(interval_seconds: 300, initial_delay_seconds: 15, ranking_page_size: 5000)
     expect(settings[:work_repository]).to eq(max_pending_scan: 8)
     expect(settings[:trace_query]).to eq(type_limit: 100, domain_limit: 100, sql_domain_limit: 50, association_limit: 20,
-                                         reinforcement_limit: 10, max_hops: 12, min_strength: 0.1, filter_min_strength: 0.0)
+                                         reinforcement_limit: 10, contact_sample_limit: 32, max_hops: 12, min_strength: 0.1, filter_min_strength: 0.0)
     initial = memory.default_settings
     expect(settings[:trace]).not_to be_frozen
     settings[:trace][:tick_interval] = 120
@@ -36,6 +37,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Validation do
   it 'preserves nested false, zero and nil settings alongside sibling defaults across loader replay' do
     loader = Legion::Settings::Loader.new
     loader.settings[:extensions] = { agentic: { memory: { agent_id: 'current', tenant_id: nil, snapshot: { enabled: false, directory: '/current' },
+                                                       quota: { initial_delay_seconds: 0, ranking_page_size: 1250 },
                                                        trace_query: { min_strength: 0 } }, sibling: { active: true } } }
     allow(Legion::Settings).to receive(:get).and_return(loader)
     load 'legion/extensions/agentic/memory/settings.rb'
@@ -46,6 +48,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Validation do
     current = loader.settings[:extensions][:agentic][:memory]
     expect(current).to include(agent_id: 'current', tenant_id: nil, trace_store: :local)
     expect(current[:snapshot]).to include(enabled: false, directory: '/current', auto_restore_on_boot: true)
+    expect(current[:quota]).to include(interval_seconds: 300, initial_delay_seconds: 0, ranking_page_size: 1250)
     expect(current[:trace_query]).to include(min_strength: 0, max_hops: 12)
   end
 

@@ -20,6 +20,8 @@ module Legion
           MAX_CUE_BYTES = 64
           MAX_TOPIC_BYTES = 120
           MAX_VALUE_BYTES = 320
+          # Snapshot ceiling for the four literal criteria Language can review.
+          MAX_CRITERIA = 4
           # Snapshot v1 encodes a reviewed approach only for explicit evidence.
           # Tightening the live promotion policy cannot invalidate that record.
           DIRECT_EVIDENCE_FLOOR = 0.8
@@ -28,6 +30,7 @@ module Legion
           SOURCES = %w[explicit inferred].freeze
           APPROACHES = %w[checklist draft comparison diagnostic_questions].freeze
           ENTRY_FIELDS = %i[id kind scope topic value cues first last evidence].freeze
+          WORK_REQUIREMENTS = %i[evidence_requirement review_requirement deliverable_requirement].freeze
 
           module Schema
             private
@@ -107,10 +110,71 @@ module Legion
 
             def entry_fields?(row)
               return false unless row.is_a?(Hash)
+
+              requirements = requirements_for(row)
+              unless requirements.empty?
+                return fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS + requirements.keys) &&
+                       work_requirements?(row)
+              end
               return fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS) unless row.key?(:approach)
 
               row[:kind] == 'preference' && Legion::Extensions::Agentic::Memory::PartnerKnowledge::APPROACHES.include?(row[:approach]) &&
                 fields?(row, Legion::Extensions::Agentic::Memory::PartnerKnowledge::ENTRY_FIELDS + [:approach])
+            end
+
+            def requirements_for(row)
+              row.slice(*Legion::Extensions::Agentic::Memory::PartnerKnowledge::WORK_REQUIREMENTS)
+            end
+
+            # The caller has verified the wording. Keep the requested work,
+            # claim and labels without granting access or retaining a transcript.
+            def work_requirements?(row)
+              return false unless %w[need opportunity].include?(row[:kind])
+              return false if row.key?(:deliverable_requirement) && !deliverable_requirement?(row)
+              return false if row.key?(:review_requirement) && !review_requirement?(row[:review_requirement])
+              return true unless row.key?(:evidence_requirement)
+
+              item = row[:evidence_requirement]
+              return false unless evidence_fields?(row, item)
+              return false unless source_name?(item[:source], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_TOPIC_BYTES)
+
+              labels = item[:references]
+              limit = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUE_BYTES
+              return false unless bounded?(labels, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CUES) { |label| source_name?(label, limit) }
+
+              labels.map { |label| canonical(label) }.uniq.size == labels.size
+            end
+
+            def evidence_fields?(row, item)
+              return false unless item.is_a?(Hash)
+              return fields?(item, %i[source references scope]) && %w[item work].include?(item[:scope]) unless item.key?(:display)
+
+              fields?(item, %i[source references scope display]) && item.values_at(:scope, :display) == %w[item verbatim] &&
+                row.dig(:deliverable_requirement, :format) == 'checklist'
+            end
+
+            def deliverable_requirement?(row)
+              item = row[:deliverable_requirement]
+              return false unless row[:kind] == 'need' && fields?(item, %i[format criteria])
+              return false unless Legion::Extensions::Agentic::Memory::PartnerKnowledge::APPROACHES.include?(item[:format])
+
+              criteria = item[:criteria]
+              limit = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES
+              count = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_CRITERIA
+              return false unless bounded?(criteria, count) { |text| label?(text, limit) && text == text.strip }
+
+              criteria.uniq { |text| canonical(text) }.size == criteria.size
+            end
+
+            def review_requirement?(item)
+              return false unless fields?(item, %i[kind claim]) && item[:kind] == 'independent_challenge'
+
+              text = item[:claim]
+              label?(text, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES) && text == text.strip
+            end
+
+            def source_name?(label, limit)
+              label?(label, limit) && label == label.strip && !canonical(label).match?(%r{[/\\:;?!#]|(?:\A\.|\.\.)})
             end
 
             def valid_entry?(row, scope)
@@ -127,7 +191,7 @@ module Legion
             def supported_entry?(row)
               max_evidence = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EVIDENCE
               return false unless bounded?(row[:evidence], max_evidence) { |evidence| valid_evidence?(evidence) }
-              return false if row.key?(:approach) && !explicit?(row)
+              return false if (row.key?(:approach) || requirements_for(row).any?) && !explicit?(row)
 
               !row[:evidence].empty? &&
                 digests?(row[:evidence].map { |item| item[:id] }, max_evidence) &&
@@ -147,6 +211,13 @@ module Legion
             def fact_id(row, scope)
               fields = [scope, *topic_key(row), canonical(row[:value]), row[:first]]
               fields << row[:approach] if row.key?(:approach)
+              if row.key?(:evidence_requirement)
+                item = row[:evidence_requirement]
+                fields << item.values_at(:source, :references, :scope)
+                fields << item[:display] if item.key?(:display)
+              end
+              fields << row[:review_requirement].values_at(:kind, :claim) if row.key?(:review_requirement)
+              fields << row[:deliverable_requirement].values_at(:format, :criteria) if row.key?(:deliverable_requirement)
               digest(fields)
             end
 

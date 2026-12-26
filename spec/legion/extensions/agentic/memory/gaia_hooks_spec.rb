@@ -21,141 +21,174 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
     load File.expand_path('../../../../../lib/legion/extensions/agentic/memory.rb', __dir__)
   end
 
+  after do
+    config[:enabled] = false
+    described_class.checkpoint_after_drain
+    described_class.bind_boot!(boot: nil)
+  end
+
+  let(:boot) { { agent_id: 'running', generation: Object.new.freeze }.freeze }
+
   def emit(name, **payload)
     listeners.fetch(name).call({ event: name, timestamp: Time.now, **payload })
   end
 
-  def install_runtime(status)
-    runtime = Module.new
-    stub_const('Legion::Gaia', runtime)
-    allow(runtime).to receive(:started?) { status[:started] }
-    allow(runtime).to receive(:router_mode?) { status[:mode] == :router }
-    allow(runtime).to receive(:shutting_down?) { status[:shutting_down] }
-    allow(runtime).to receive(:status) { status }
-    allow(runtime).to receive(:agent_id) { status[:agent_id] }
-    allow(runtime).to receive(:mind) { status[:mind] }
+  private :emit
+
+  it 'does not accept startup or shutdown authority from a global event bus' do
+    expect(listeners.keys).not_to include('gaia.started', 'service.ready', 'service.shutting_down')
+    expect(described_class.prepare_checkpoint).to be(false)
   end
 
-  private :emit, :install_runtime
-
-  let(:runtime_status) do
-    { started: true, mode: :agent, persistence_ready: true, learning_ready: true, agent_id: 'running', mind: Object.new }
-  end
-
-  it 'does not treat the optional settings namespace alone as a running agent' do
-    stub_const('Legion::Gaia', Module.new)
-    allow(Legion::Gaia).to receive(:settings).and_return(enabled: true, learning: { enabled: true })
-    expect(described_class).not_to receive(:restore_snapshot)
-    expect(described_class).not_to receive(:save_snapshot)
-
+  it 'returns before the standalone hook lock when a shutdown retries an outstanding checkpoint' do
     described_class.register_hooks(events: events)
-    emit('gaia.started', agent_id: 'configured')
-    emit('service.shutting_down')
+    expect(described_class).not_to receive(:dispatch_hook)
+    emit('service.shutting_down', checkpoint_deferred: true)
   end
 
-  it 'ignores the legacy host with startup methods but no scoped mind or learning policy' do
-    stub_const('Legion::Gaia', Module.new)
-    allow(Legion::Gaia).to receive(:started?).and_return(true)
-    allow(Legion::Gaia).to receive(:router_mode?).and_return(false)
-    allow(Legion::Gaia).to receive(:shutting_down?).and_return(false)
-    allow(Legion::Gaia).to receive(:settings).and_return(enabled: true)
-    allow(Legion::Gaia).to receive(:status).and_return(started: true, mode: :agent)
-    expect(described_class).not_to receive(:restore_snapshot)
-    expect(described_class).not_to receive(:save_snapshot)
-
-    described_class.register_hooks(events: events)
-    emit('gaia.started', agent_id: 'legacy-agent')
-    emit('service.shutting_down')
-  end
-
-  context 'when GAIA initializes before or during extension discovery' do
+  context 'with a host-approved boot' do
     let(:agent_id) { 'configured' }
 
     before do
-      install_runtime(runtime_status)
-      allow(described_class).to receive(:restore_snapshot)
-      allow(described_class).to receive(:save_snapshot)
+      allow(described_class).to receive(:restore_snapshot).and_return(success: false, reason: :no_snapshot)
+      allow(described_class).to receive(:save_snapshot).and_return(success: true)
     end
 
-    it 'binds the live owner once across discovery, late event delivery and hook re-registration' do
-      described_class.register_hooks(events: events)
-      emit('gaia.started', agent_id: 'running')
-      described_class.register_hooks(events: events)
-      emit('service.shutting_down')
-
+    it 'binds once on late attach and saves after the current boot is independently rechecked' do
+      expect(described_class.bind_boot!(boot: nil)).to include(bound: false)
+      expect(described_class).not_to have_received(:restore_snapshot)
+      2.times { expect(described_class.bind_boot!(boot: boot.dup)).to include(success: true, bound: true) }
       expect(described_class).to have_received(:restore_snapshot).once.with(agent_id: 'running', runtime: true)
+      expect(described_class.prepare_checkpoint(boot: boot.dup)).to be(true)
+      expect(described_class).not_to have_received(:save_snapshot)
+      2.times { expect(described_class.checkpoint_after_drain).to eq(success: true) }
       expect(described_class).to have_received(:save_snapshot).once.with(agent_id: 'running', runtime: true)
+      expect(described_class.bind_boot!(boot: boot)).to include(bound: false, reason: :retired_boot)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(false)
     end
 
-    it 'waits for a real startup if the host has yet to finish hydration' do
-      runtime_status[:persistence_ready] = false
-      described_class.register_hooks(events: events)
-      expect(described_class).not_to have_received(:restore_snapshot)
+    it 'never restores again after a pause and rebind of the same generation' do
+      described_class.bind_boot!(boot: boot)
+      described_class.bind_boot!(boot: nil)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(false)
+      expect(described_class.bind_boot!(boot: boot)).to include(bound: true, restored: false)
+      expect(described_class).to have_received(:restore_snapshot).once
+    end
 
-      runtime_status[:persistence_ready] = true
-      emit('gaia.started', agent_id: 'running')
+    it 'recognizes a new generation for the same agent without needing a shutdown event' do
+      described_class.bind_boot!(boot: boot)
+      fresh = boot.merge(generation: Object.new.freeze)
+      2.times { described_class.bind_boot!(boot: fresh) }
+      expect(described_class).to have_received(:restore_snapshot).twice.with(agent_id: 'running', runtime: true)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(false)
+      expect(described_class.prepare_checkpoint(boot: fresh)).to be(true)
+    end
+
+    it 'does not treat serializable values, a bare agent or a mutable token as an active host' do
+      [nil, 'generation', 10, {}.freeze, Object.new].each do |token|
+        expect(described_class.bind_boot!(boot: boot.merge(generation: token))).to include(success: false, bound: false)
+      end
+      [nil, ' ', 'unknown', 'anonymous', 'default'].each do |id|
+        expect(described_class.bind_boot!(boot: boot.merge(agent_id: id))).to include(success: false, bound: false)
+      end
+      expect(described_class.bind_boot!(boot: { agent_id: agent_id })).to include(bound: false)
+      expect(described_class).not_to have_received(:restore_snapshot)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(false)
+    end
+
+    it 'cannot transfer a generation to another agent' do
+      described_class.bind_boot!(boot: boot)
+      next_owner = boot.merge(agent_id: 'other')
+      expect(described_class.prepare_checkpoint(boot: next_owner)).to be(false)
+      expect(described_class.bind_boot!(boot: next_owner)).to include(success: false, reason: :agent_mismatch)
+      expect(described_class.prepare_checkpoint(boot: next_owner)).to be(false)
+      expect(described_class).to have_received(:restore_snapshot).once
+    end
+
+    it 'stays disabled until a trusted attachment and honors a later policy denial' do
+      config[:enabled] = false
+      expect(described_class.bind_boot!(boot: boot)).to include(bound: false)
+      expect(described_class).not_to have_received(:restore_snapshot)
+      config[:enabled] = true
+      described_class.bind_boot!(boot: boot)
+      expect(described_class.prepare_checkpoint).to be(false)
+      expect(described_class.prepare_checkpoint(boot: nil)).to be(false)
+      expect(described_class.checkpoint_after_drain).to include(success: true)
+      expect(described_class).not_to have_received(:save_snapshot)
+    end
+
+    it 'keeps automatic save and automatic restore independently configurable' do
+      config[:auto_restore_on_boot] = false
+      expect(described_class.bind_boot!(boot: boot)).to include(bound: true, restored: false)
+      expect(described_class).not_to have_received(:restore_snapshot)
+      config[:auto_save_on_shutdown] = false
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(false)
+      config[:auto_save_on_shutdown] = true
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(true)
+    end
+
+    it 'does not save over corrupt or unreadable recovery state' do
+      allow(described_class).to receive(:restore_snapshot).and_return(success: false, reason: :invalid_signature)
+      expect(described_class.bind_boot!(boot: boot)).to include(success: false, bound: false, reason: :invalid_signature)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(false)
+    end
+
+    it 'retries a missing restore or save acknowledgment before advancing the boot' do
+      allow(described_class).to receive(:restore_snapshot).and_return(nil, { success: true })
+      expect(described_class.bind_boot!(boot: boot)).to include(success: false, bound: false, reason: :restore_not_acknowledged)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(false)
+      expect(described_class.bind_boot!(boot: boot)).to include(success: true, bound: true, restored: true)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(true)
+      allow(described_class).to receive(:save_snapshot).and_return(nil, { success: true })
+      expect(described_class.checkpoint_after_drain).to include(success: false, reason: :checkpoint_not_acknowledged)
+      expect(described_class.bind_boot!(boot: nil)).to include(reason: :checkpoint_pending)
+      expect(described_class.checkpoint_after_drain).to include(success: true)
+      expect(described_class).to have_received(:save_snapshot).twice
+    end
+
+    it 'detaches legacy callbacks so an old signal cannot bind, clear or save a managed boot' do
+      described_class.register_hooks(events: events)
+      start = listeners.fetch('gaia.started')
+      stop = listeners.fetch('service.shutting_down')
+      described_class.bind_boot!(boot: boot)
+      start.call({ agent_id: 'other' })
+      stop.call({})
+      expect(described_class.register_hooks(events: events)).to be(false)
+      expect(described_class).not_to have_received(:save_snapshot)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(true)
       expect(described_class).to have_received(:restore_snapshot).once.with(agent_id: 'running', runtime: true)
     end
 
-    it 'recognizes a new boot of the same agent even when the service reload skips shutdown events' do
-      described_class.register_hooks(events: events)
-      runtime_status[:mind] = Object.new
-      emit('gaia.started', agent_id: 'running')
-      described_class.register_hooks(events: events)
-
-      expect(described_class).to have_received(:restore_snapshot).twice.with(agent_id: 'running', runtime: true)
+    it 'retains only the prepared boot through a failed save and retries after host shutdown' do
+      described_class.bind_boot!(boot: boot)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(true)
+      expect(described_class).to receive(:save_snapshot).with(agent_id: 'running', runtime: true)
+                                                        .twice.and_return({ success: false, reason: :storage_error }, { success: true })
+      expect(described_class.checkpoint_after_drain).to include(success: false, reason: :storage_error)
+      expect(described_class.prepare_checkpoint(boot: nil)).to be(true)
+      expect(described_class.bind_boot!(boot: nil)).to include(reason: :checkpoint_pending)
+      expect(described_class.bind_boot!(boot: boot.merge(generation: Object.new.freeze))).to include(reason: :checkpoint_pending)
+      expect(described_class.register_hooks(events: events)).to be(false)
+      2.times { expect(described_class.checkpoint_after_drain).to include(success: true) }
     end
 
-    it 'ignores disabled, stopped, router, unready and anonymous hosts even with explicit configuration' do
-      [
-        { started: false }, { mode: :router }, { shutting_down: true }, { persistence_ready: false },
-        { learning_ready: false }, { agent_id: nil }, { agent_id: 'unknown' }, { mind: nil }
-      ].each do |overrides|
-        current = runtime_status.dup
-        runtime_status.merge!(overrides)
-        described_class.register_hooks(events: events)
-        emit('gaia.started', agent_id: 'configured')
-        emit('service.shutting_down')
-        runtime_status.replace(current)
-      end
-      runtime_status[:learning_ready] = false
-      described_class.register_hooks(events: events)
-      emit('gaia.started', agent_id: 'running')
-      emit('service.shutting_down')
-      expect(described_class).not_to have_received(:restore_snapshot)
-      expect(described_class).not_to have_received(:save_snapshot)
-    end
-
-    it 'fails closed when an optional host omits the learning policy' do
-      runtime_status.delete(:learning_ready)
-      described_class.register_hooks(events: events)
-      emit('gaia.started', agent_id: 'running')
-      emit('service.shutting_down')
-      expect(described_class).not_to have_received(:restore_snapshot)
-      expect(described_class).not_to have_received(:save_snapshot)
-    end
-
-    it 'reads a live change to the host learning policy before saving' do
-      described_class.register_hooks(events: events)
-      expect(described_class).to have_received(:restore_snapshot).once
-      runtime_status[:learning_ready] = false
-      emit('service.shutting_down')
-      expect(described_class).not_to have_received(:save_snapshot)
-    end
-
-    it 'does not save stale state after an unannounced runtime switch' do
-      described_class.register_hooks(events: events)
-      runtime_status[:agent_id] = 'new'
-      emit('service.shutting_down')
+    it 'releases a pending checkpoint without saving if the operator disables it' do
+      described_class.bind_boot!(boot: boot)
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(true)
+      config[:enabled] = false
+      expect(described_class.checkpoint_after_drain).to include(success: true)
+      config[:enabled] = true
+      expect(described_class.prepare_checkpoint(boot: boot)).to be(false)
       expect(described_class).not_to have_received(:save_snapshot)
     end
   end
 
-  context 'when the agent is supplied at boot' do
+  context 'with an explicitly registered standalone event bus' do
     let(:agent_id) { 'configured' }
 
     before do
-      allow(described_class).to receive(:restore_snapshot)
+      described_class.register_hooks(events: events)
+      allow(described_class).to receive(:restore_snapshot).and_return(success: false, reason: :no_snapshot)
       allow(described_class).to receive(:save_snapshot)
     end
 
@@ -203,8 +236,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
   end
 
   it 'clears a previous binding when a later boot is anonymous, missing, blank or default' do
-    allow(described_class).to receive(:restore_snapshot)
+    allow(described_class).to receive(:restore_snapshot).and_return(success: false, reason: :no_snapshot)
     allow(described_class).to receive(:save_snapshot)
+    described_class.register_hooks(events: events)
     emit('gaia.started', agent_id: 'previous')
     [nil, ' ', 'default', 'anonymous', 'unknown'].each do |id|
       emit('gaia.started', agent_id: id)
@@ -228,6 +262,29 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
     let(:client) { Legion::Extensions::Agentic::Memory::Trace::Client.new }
     let(:unsafe_id) { '../untrusted/../../name' }
 
+    %i[shutdown reload].each do |path|
+      it "checkpoints the final public writes once on #{path}" do
+        config[:enabled] = false
+        load File.expand_path('../../../../../lib/legion/extensions/agentic/memory.rb', __dir__)
+        config[:enabled] = true
+        current = boot.merge(agent_id: 'active')
+        expect(described_class.bind_boot!(boot: current)).to include(success: true, bound: true)
+        client.store_trace(agent_id: 'active', type: :semantic, content_payload: 'first')
+        expect(described_class.prepare_checkpoint(boot: current)).to be(true)
+        expect(listeners).not_to have_key('service.shutting_down') if path == :shutdown
+        expect(Dir.children(config[:directory])).to be_empty
+        client.store_trace(agent_id: 'active', type: :semantic, content_payload: 'late')
+        client.store_trace(agent_id: 'active', identity: 'person', type: :semantic, content_payload: 'private', domain_tags: ['owner:person'])
+        client.store_trace(agent_id: 'other', type: :semantic, content_payload: 'foreign')
+        2.times { expect(described_class.checkpoint_after_drain).to eq(success: true) }
+        files = Dir.glob(File.join(config[:directory], '*', '*.snapshot'))
+        expect(files.size).to eq(1)
+        expect(File.stat(files.first).mode & 0o777).to eq(0o600)
+        state = MessagePack.unpack(File.binread(files.first)[0..-65], symbolize_keys: true)
+        expect(state[:memory_traces].map { |row| row[:content_payload] }).to contain_exactly('first', 'late')
+      end
+    end
+
     it 'uses a digest directory and restores only the same agent’s public records into an empty partition' do
       client.store_trace(agent_id: unsafe_id, type: :semantic, content_payload: { value: 'public' })
       client.store_trace(agent_id: unsafe_id, identity: 'human', type: :semantic,
@@ -240,6 +297,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
       expect(fake_self).not_to receive(:restore_personality)
       expect(fake_self).not_to receive(:session)
 
+      described_class.register_hooks(events: events)
       emit('gaia.started', agent_id: unsafe_id)
       saved = emit('service.shutting_down')
       expect(saved[:success]).to be(true)
@@ -264,13 +322,13 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
       expect(described_class.save_snapshot(agent_id: 'running', runtime: true)).to include(success: true)
       Legion::Data::Model::Local::Memory::Trace.on(database: db).delete
 
-      install_runtime(runtime_status)
-      described_class.register_hooks(events: events)
+      expect(described_class.bind_boot!(boot: boot)).to include(success: true, bound: true, restored: true)
       expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).select_map(:content)).to eq(['safe'])
       expect(client.retrieve_by_type(agent_id: 'running', identity: 'person', type: :episodic)).to include(count: 0)
     end
 
     it 'never restores stale snapshots over live data or unscoped session payloads' do
+      described_class.register_hooks(events: events)
       emit('gaia.started', agent_id: 'mind')
       saved = emit('service.shutting_down')
       client.store_trace(agent_id: 'mind', type: :semantic, content_payload: 'newer')
@@ -278,16 +336,20 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
       expect(client.retrieve_by_type(agent_id: 'mind', type: :semantic)[:count]).to eq(1)
 
       unsafe = { agent_id: 'mind', schema_version: 1, memory_traces: [], personality_state: { scope: { person: 'private' } } }
-      [1, Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot::SCHEMA_VERSION].each do |schema|
+      { 1 => :unsupported_schema, Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot::SCHEMA_VERSION => :unscoped_state }.each do |schema, reason|
+        described_class.register_hooks(events: events)
         packed = MessagePack.pack(unsafe.merge(schema_version: schema))
         File.binwrite(saved[:path], described_class.send(:sign_data, packed, 'mind'))
-        expect(emit('gaia.started', agent_id: 'mind')).to include(success: false)
+        expect(emit('gaia.started', agent_id: 'mind')).to include(success: false, reason: reason)
+        expect(emit('service.shutting_down')).to be_nil
+        expect(described_class.list_snapshots(agent_id: 'mind', runtime: true)[:snapshots].size).to eq(1)
       end
     end
 
     it 'does not fall back to a shared backend on missing local storage' do
       allow(Legion::Data::Local).to receive(:connected?).and_return(false)
       expect(Legion::Extensions::Agentic::Memory::Trace).not_to receive(:shared_store)
+      described_class.register_hooks(events: events)
       emit('gaia.started', agent_id: 'mind')
       expect(emit('service.shutting_down')).to include(success: false, reason: :local_store_unavailable)
       expect(Dir.children(config[:directory])).to be_empty

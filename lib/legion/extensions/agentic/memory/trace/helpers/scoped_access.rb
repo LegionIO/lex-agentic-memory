@@ -24,6 +24,11 @@ module Legion
                 tagged = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.private_tags?(tags: tags)
                 return failure.merge(success: false, reason: :identity_required) if identity.nil? && tagged
 
+                provided = store || @default_store
+                unless Legion::Extensions::Agentic::Memory::Trace.current_binding?(store: provided)
+                  return failure.merge(success: false, reason: :persistence_failed)
+                end
+
                 if identity.nil? && agent_id.nil?
                   public_store = store || default_store
                   return failure.merge(success: false, reason: :identity_required) if local_view?(store: public_store) && public_store.identity
@@ -33,7 +38,7 @@ module Legion
 
                 scope = Legion::Extensions::Agentic::Memory::Trace.local_scope(agent_id: agent_id, identity: identity)
                 return failure.merge(success: false, reason: :invalid_scope) unless scope.valid?
-                if (tagged && !scope.permits?(tags: tags)) || !store_matches?(store: store || @default_store, scope: scope)
+                if (tagged && !scope.permits?(tags: tags)) || !store_matches?(store: provided, scope: scope)
                   return failure.merge(success: false, reason: :scope_mismatch)
                 end
 
@@ -67,7 +72,8 @@ module Legion
               def store_matches?(store:, scope:)
                 return true unless store
 
-                local_view?(store: store) && store.partition_id == scope.agent_id && store.identity == scope.identity
+                local_view?(store: store) && store.partition_id == scope.agent_id && store.identity == scope.identity &&
+                  Legion::Extensions::Agentic::Memory::Trace.current_binding?(store: store)
               end
 
               def local_view?(store:)
@@ -76,12 +82,17 @@ module Legion
 
               def visible_trace?(store:, trace:)
                 return false unless trace
+                return false if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
                 return true if local_view?(store: store)
 
                 !Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.private_tags?(tags: trace[:domain_tags])
               end
 
               def flush_public_store(store:, agent_id:, identity:)
+                # Dream commits links and its page cursor together after
+                # verifying the selected sources, not during an association walk.
+                return if local_view?(store: store) && store.dream_window_current?
+
                 store.flush if agent_id.nil? && identity.nil?
               end
             end
