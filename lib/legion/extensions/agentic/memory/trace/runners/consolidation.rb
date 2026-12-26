@@ -51,7 +51,7 @@ module Legion
               def decay_pass(store:, publish:, tick_count:, prune:)
                 policy = Legion::Extensions::Agentic::Memory.settings[:trace]
                 Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer.flush(force: false) if publish && !Legion::Settings[:client][:shutting_down]
+                Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer.flush!(force: false) if publish && !Legion::Settings[:client][:shutting_down]
                 decayed = 0
                 pruned = 0
                 total = maintenance_count(store)
@@ -159,7 +159,9 @@ module Legion
               rescue Sequel::Error, IOError, SystemCallError, Legion::JSON::ParseError,
                      Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
                 elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - started) * 1000).round(3) if started
-                handle_exception(e, level: :warn, operation: :memory_quota, scheduled: scheduled, elapsed_ms: elapsed, reason: :persistence_failed)
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_quota, error_class: e.class.name,
+                                 scheduled: scheduled, elapsed_ms: elapsed, reason: :persistence_failed)
                 { success: false, reason: :persistence_failed, within_limits: false }
               end
 
@@ -246,7 +248,7 @@ module Legion
 
                 policy = Legion::Extensions::Agentic::Memory.settings[:trace]
                 now = Time.now.utc.freeze
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer.flush(force: false) if !store && kind == :decay
+                Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer.flush!(force: false) if !store && kind == :decay
                 result = Legion::Extensions::Agentic::Memory::Trace.scheduled_maintenance(kind: kind, store: store) do |trace, prune|
                   if kind == :decay
                     decay_change(trace: trace, now: now, policy: policy, prune: prune)

@@ -56,6 +56,16 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, '#contact_pat
     expect(client.contact_pattern(**scope)).to include(sample_count: 4, intervals: [1.0, 1.0, 1.0])
   end
 
+  it 'skips mismatched digests before choosing the original and spending a single result slot' do
+    contact(at: 1, exchange: 'first', payload: { conversation_id: 'not-the-input' })
+    contact(at: 2, exchange: 'first')
+    contact(at: 3, exchange: 'first')
+    contact(at: 4, exchange: 'second', payload: { event_id: 'a' * 64 })
+    Legion::Settings.with_overlay(extensions: { agentic: { memory: { trace_query: { contact_sample_limit: 1 } } } }) do
+      expect(client.contact_pattern(**scope)).to include(sample_count: 1, last_contact_at: started + 2)
+    end
+  end
+
   it 'ignores imports, unrelated rows, unbound legacy activity, conflicting owners and fabricated event identifiers' do
     contact(at: 1, exchange: 'mesh', origin: :mesh_transfer)
     contact(at: 2, exchange: 'import', type: :semantic)

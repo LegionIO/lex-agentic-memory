@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.22] - 2026-12-26
+
+### Fixed
+- Reject unacknowledged public cache flushes, sanitize quota failures, and exclude resolved logger stacks before shared SQL ranking and maintenance.
+- Validate scoped input digests and receipt eligibility before applying contact limits. Commit warm and late SQLite records with one page checkpoint. Count protected memory-only slots for scheduling, not decay measurements.
+- Use keyword lookups on the store index and name the diagnostic drain `flush!`. The coordinated legion-logging 1.5.23 producer supplies exception class and operation to native hooks. Older releases remain supported with fallback labels.
+
 ## [0.2.21] - 2026-12-24
 
 ### Fixed

@@ -19,19 +19,19 @@ RSpec.describe Legion::Extensions::Agentic::Memory, 'maintenance intervals' do
   invalid_values = [0, -1, 1.5, nil, false, '60'].freeze
 
   {
-    archaeology:        [described_class::Archaeology::Actor::Decay, 120],
-    compression:        [described_class::Compression::Actor::Maintenance, 300],
-    echo:               [described_class::Echo::Actor::Decay, 60],
-    echo_chamber:       [described_class::EchoChamber::Actor::Decay, 60],
-    episodic:           [described_class::Episodic::Actor::Decay, 15],
-    immune_memory:      [described_class::ImmuneMemory::Actor::Decay, 60],
-    nostalgia:          [described_class::Nostalgia::Actor::Maintenance, 120],
-    palimpsest:         [described_class::Palimpsest::Actor::Decay, 60],
-    reserve:            [described_class::Reserve::Actor::Maintenance, 60],
-    semantic:           [described_class::Semantic::Actor::Decay, 300],
-    semantic_priming:   [described_class::SemanticPriming::Actor::Decay, 30],
-    semantic_satiation: [described_class::SemanticSatiation::Actor::Recovery, 60],
-    source_monitoring:  [described_class::SourceMonitoring::Actor::Decay, 60]
+    archaeology:        [Legion::Extensions::Agentic::Memory::Archaeology::Actor::Decay, 120],
+    compression:        [Legion::Extensions::Agentic::Memory::Compression::Actor::Maintenance, 300],
+    echo:               [Legion::Extensions::Agentic::Memory::Echo::Actor::Decay, 60],
+    echo_chamber:       [Legion::Extensions::Agentic::Memory::EchoChamber::Actor::Decay, 60],
+    episodic:           [Legion::Extensions::Agentic::Memory::Episodic::Actor::Decay, 15],
+    immune_memory:      [Legion::Extensions::Agentic::Memory::ImmuneMemory::Actor::Decay, 60],
+    nostalgia:          [Legion::Extensions::Agentic::Memory::Nostalgia::Actor::Maintenance, 120],
+    palimpsest:         [Legion::Extensions::Agentic::Memory::Palimpsest::Actor::Decay, 60],
+    reserve:            [Legion::Extensions::Agentic::Memory::Reserve::Actor::Maintenance, 60],
+    semantic:           [Legion::Extensions::Agentic::Memory::Semantic::Actor::Decay, 300],
+    semantic_priming:   [Legion::Extensions::Agentic::Memory::SemanticPriming::Actor::Decay, 30],
+    semantic_satiation: [Legion::Extensions::Agentic::Memory::SemanticSatiation::Actor::Recovery, 60],
+    source_monitoring:  [Legion::Extensions::Agentic::Memory::SourceMonitoring::Actor::Decay, 60]
   }.each do |component, (actor_class, seconds)|
     describe component.to_s do
       subject(:actor) { actor_class.allocate }

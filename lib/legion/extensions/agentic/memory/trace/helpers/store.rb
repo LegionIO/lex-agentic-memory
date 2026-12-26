@@ -91,7 +91,7 @@ module Legion
                 requested = trace_ids.to_set
                 removed = 0
                 @view.update do |current|
-                  ids = requested.select { |id| current.traces.key?(id) }.to_set
+                  ids = requested.select { |id| current.traces.key?(id: id) }.to_set
                   return 0 if ids.empty?
 
                   removed = ids.size
@@ -158,7 +158,7 @@ module Legion
                 pair = [trace_id_a, trace_id_b].map { |id| id.dup.freeze }.sort.freeze
                 @view.update do |current|
                   return false if pair.any? { |id| current.removing?(id: id) }
-                  return false unless current.traces.key?(trace_id_a) && current.traces.key?(trace_id_b)
+                  return false unless current.traces.key?(id: trace_id_a) && current.traces.key?(id: trace_id_b)
 
                   total = current.associations.dig(trace_id_a, trace_id_b).to_i + 1
                   links = @local_db ? current.links.merge(pair => current.links.fetch(pair, 0) + 1) : current.links
@@ -232,7 +232,7 @@ module Legion
                 return [] unless max_hops.positive?
 
                 snapshot = @view.get.traces
-                return [] unless snapshot.key?(start_id)
+                return [] unless snapshot.key?(id: start_id)
 
                 results  = []
                 visited  = Set.new([start_id])
@@ -303,7 +303,7 @@ module Legion
                 end
                 links = view.links.reject { |(a, b), _| ids.include?(a) || ids.include?(b) }
                 # An insert can be on its way to SQLite without a row ID yet.
-                pending = stage ? ids.select { |id| view.rows.key?(id) || view.submitted&.dirty&.include?(id) } : []
+                pending = stage ? ids.select { |id| view.rows.key?(id: id) || view.submitted&.dirty&.include?(id) } : []
                 view.with(traces: traces, associations: associations, links: links, dirty: view.dirty - ids,
                           deleted: view.deleted | pending, evictions: quota ? view.evictions | pending : view.evictions)
               end
@@ -448,13 +448,13 @@ module Legion
 
               def apply_link(traces:, associations:, pair:, count:, policy:)
                 a, b = pair
-                return unless traces.key?(a) && traces.key?(b)
+                return unless traces.key?(id: a) && traces.key?(id: b)
 
                 [pair, [b, a]].each do |source, target|
                   associations[source] = associations.fetch(source, {}).merge(target => count).freeze
                   next if count < policy[:coactivation_threshold]
 
-                  trace = traces.fetch(source)
+                  trace = traces.fetch(id: source)
                   links = trace[:associated_traces]
                   next if links.include?(target) || links.size >= policy[:max_associations]
 

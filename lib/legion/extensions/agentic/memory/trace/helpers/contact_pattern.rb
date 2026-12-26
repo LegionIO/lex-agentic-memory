@@ -30,7 +30,9 @@ module Legion
                 return { success: false, reason: :local_store_unavailable } unless db
 
                 started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-                samples = contact_samples(db: db, scope: scope, context_key: context_key, generation: generation, limit: limit)
+                samples = db.transaction do
+                  scope.contact_samples(rows: scope.rows(db: db), context_key: context_key, generation: generation, limit: limit)
+                end
                 log.debug do
                   elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - started) * 1000).round(3)
                   "[memory] operation=contact_pattern scope=#{context_key == 'global' ? :global : :project} " \
@@ -57,19 +59,6 @@ module Legion
               def valid_contact_scope?(scope:, context_key:, generation:)
                 receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
                 scope.valid? && receipt.digest?(value: generation) && (context_key == 'global' || receipt.digest?(value: context_key))
-              end
-
-              def contact_samples(db:, scope:, context_key:, generation:, limit:)
-                # Use only the scalar contact fields. A replay cannot move
-                # the first occurrence forward or crowd out another event.
-                payload = Sequel.lit('CASE WHEN json_valid(content) THEN content END')
-                event = Sequel.function(:json_extract, payload, '$.event_id')
-                scope.contact_rows(rows: scope.rows(db: db), context_key: context_key, generation: generation)
-                     .select(:created_at, event.as(:event_id), Sequel.function(:json_extract, payload, '$.conversation_id').as(:conversation_id),
-                             Sequel.function(:json_extract, payload, '$.exchange_id').as(:exchange_id))
-                     .order(Sequel.desc(:created_at), Sequel.desc(:id)).limit(limit).all.reverse.select do |row|
-                  Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt.accepted_input?(payload: row)
-                end
               end
             end
           end

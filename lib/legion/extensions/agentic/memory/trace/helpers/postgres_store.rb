@@ -204,7 +204,7 @@ module Legion
                 deleted = Legion::Data::Model::Memory::Trace.db.transaction do
                   rows = Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id, trace_id: trace_id)
                   rows = Legion::Extensions::Agentic::Memory::Trace::Quota.evictable_rows(rows: rows) if eviction
-                  row = rows.for_update.select(:id, :domain_tags).first
+                  row = rows.for_update.select(:id, :domain_tags, :trace_type, :unresolved).first
                   next unless row && public_tags?(row: row)
                   next unless rows.where(id: row[:id], domain_tags: row[:domain_tags]).delete == 1
 
@@ -387,8 +387,7 @@ module Legion
                 page = window.select(*MAINTENANCE_FIELDS).order(:id).limit(limit).all
                 following = { after: page.last[:id], finish: finish }.freeze if page.size == limit && page.last[:id] < finish
                 records = page.filter_map do |row|
-                  # Charge protected rows to this wake without reading any
-                  # payloads, including historical unresolved log entries.
+                  # Charge protected rows without loading their payloads.
                   next if row[:unresolved] || row[:trace_type] == 'firmware'
                   next if row[:partition_id] && row[:partition_id] != @agent_id
                   next unless public_tags?(row: row)
@@ -411,7 +410,7 @@ module Legion
               def visible_count
                 visible = 0
                 Legion::Data::Model::Memory::Trace.where(agent_id: @agent_id, tenant_id: @tenant_id)
-                                                  .exclude(trace_id: nil).select(:domain_tags).each do |row|
+                                                  .exclude(trace_id: nil).select(:id, :domain_tags, :trace_type, :unresolved).each do |row|
                   visible += 1 if public_tags?(row: row)
                 end
                 visible
@@ -425,7 +424,7 @@ module Legion
                 rows = rows.where(trace_type: trace_type.to_s) unless trace_type.nil?
                 ids = []
                 fallback = order == :confidence ? 0.0 : Time.at(0).utc
-                rows.select(:trace_id, :domain_tags).order(Sequel.function(:coalesce, order, fallback), :trace_id).each do |row|
+                rows.select(:id, :trace_id, :domain_tags, :trace_type, :unresolved).order(Sequel.function(:coalesce, order, fallback), :trace_id).each do |row|
                   next unless public_tags?(row: row)
 
                   ids << row[:trace_id]
@@ -469,8 +468,19 @@ module Legion
                 tags = raw.nil? ? [] : Legion::JSON.load(raw)
                 return false unless tags.is_a?(Array) && Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: tags)
 
-                if tags.first == 'error' && row[:unresolved]
-                  trace = { domain_tags: tags, trace_type: row[:trace_type], origin: row[:origin], unresolved: true, content: parse_json_or_raw(row[:content]) }
+                return false if row[:trace_type] == 'operational_fault'
+
+                if row[:trace_type] == 'episodic' && tags.size == 2 && tags.first == 'error' && (row[:unresolved] || tags.last == 'unknown')
+                  # Narrow projections fetch the legacy envelope only for plausible
+                  # candidates, never the rest of the maintenance page.
+                  fields = row.values
+                  unless fields.key?(:content)
+                    fields = maintenance_rows.where(row.values.slice(:id, :domain_tags, :trace_type, :unresolved))
+                                             .naked.select(:origin, :content).first
+                    return false unless fields
+                  end
+                  trace = { domain_tags: tags, trace_type: row[:trace_type], origin: fields[:origin],
+                            unresolved: row[:unresolved], content: parse_json_or_raw(fields[:content]) }
                   return false if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.operational_trace?(trace: trace)
                 end
 

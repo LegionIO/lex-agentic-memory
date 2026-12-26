@@ -19,12 +19,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     }
   end
 
+  around do |example|
+    Legion::Settings.with_overlay(extensions: { agentic: { memory: config } }) { example.run }
+  end
+
   before do
     stub_const('Legion::Logging::Hooks', Legion::Logging::Hooks.dup)
     Legion::Logging::Hooks.clear_hooks!
     described_class.instance_variable_set(:@hooks_registered, false)
-    allow(Legion::Settings).to receive(:[]).and_call_original
-    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: config })
     described_class.setup
   end
 
@@ -35,6 +37,52 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
 
   def report(level: :error, payload: event, **)
     Legion::Logging::Hooks.fire(level, marker, payload)
+  end
+
+  [false, true].each do |async|
+    it "counts each native helper exception once with the dimensions supplied by the logger (async=#{async})" do
+      # The async consumer runs outside the request overlay, under the host identity.
+      described_class.shutdown
+      config[:agent_id] = Legion::Extensions::Agentic::Memory.default_settings[:agent_id]
+      described_class.setup
+      previous = Legion::Logging.current_settings
+      delivered = Queue.new
+      Legion::Logging::Hooks.on_error { |_, fields| delivered << fields.slice(:exception_class, :operation) }
+      Dir.mktmpdir('memory-exceptions') do |directory|
+        Legion::Logging.setup(level: 'debug', format: :json, async: async, log_file: File.join(directory, 'errors.log'), log_stdout: false)
+        inputs = [IOError, ArgumentError].product(%i[open_record save_record])
+        inputs.each do |klass, operation|
+          client.handle_exception(klass.new(marker), operation: operation)
+        end
+        labels = Array.new(4) { delivered.pop(timeout: 2) }
+        expect(labels).to all(be_a(Hash))
+        expect(Legion::Logging.stop_async_writer).to be(true) if async
+        expect(described_class.flush!).to include(success: true)
+        faults = described_class.recent.fetch(:faults)
+        expect(faults.sum { |fault| fault[:count] }).to eq(4)
+        expect(faults.inspect).not_to include(marker)
+        if Gem::Version.new(Legion::Logging::VERSION) < Gem::Version.new('1.5.23') && labels.all?(&:empty?)
+          expect(faults).to all(include(fault_class: 'unknown'))
+        else
+          expected = inputs.map { |klass, operation| [klass.name, operation.to_s] }
+          expect(faults.map { |row| row.values_at(:fault_class, :operation) }).to match_array(expected)
+        end
+      ensure
+        Legion::Logging.setup(async: false, **previous)
+      end
+    end
+  end
+
+  it 'prefers structured producer dimensions over caller and exception fallbacks' do
+    report(payload: event.merge(exception_class: 'ArgumentError', operation: :read_record))
+    report(payload: event.merge(exception_class: 'IOError', operation: :read_record))
+    report(payload: event.merge(exception_class: 'IOError', operation: :write_record))
+    described_class.flush!
+    expect(described_class.recent[:faults]).to contain_exactly(
+      include(fault_class: 'ArgumentError', operation: 'read_record', count: 1),
+      include(fault_class: 'IOError', operation: 'read_record', count: 1),
+      include(fault_class: 'IOError', operation: 'write_record', count: 1)
+    )
   end
 
   it 'keeps status available while SQLite readiness and fault identifiers are computed' do
@@ -72,13 +120,13 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     expect(described_class.status).to include(active: true, pending: 1, dropped: 0)
     expect(described_class.instance_variable_get(:@pending).inspect).not_to include(marker)
     expect(Thread.list.map(&:name)).not_to include('legion-error-tracer')
-    expect(described_class.flush).to include(success: true, durable: true, flushed: 1)
+    expect(described_class.flush!).to include(success: true, durable: true, flushed: 1)
     expect(described_class.shutdown).to include(success: true)
     report
     described_class.setup
     expect(Legion::Logging.method(:error)).to eq(original)
     report
-    described_class.flush
+    described_class.flush!
     expect(described_class.recent[:faults]).to contain_exactly(
       include(level: 'error', count: 4, component: 'data', operation: 'save_record', fault_class: 'IOError', resolved: false)
     )
@@ -88,7 +136,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
 
   it 'rejects paths, identity text and unbounded data in the technical fields' do
     report(level: :fatal, payload: { operation: '/file/name', lex: 'operator@example.test', exception_class: 'x' * 1024 })
-    described_class.flush
+    described_class.flush!
     expect(described_class.recent[:faults]).to contain_exactly(
       include(level: 'fatal', count: 1, component: 'unknown', operation: 'unknown', fault_class: 'unknown')
     )
@@ -115,7 +163,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     config[:quota][:max_traces] = 1
     %w[first second third].each { |name| report(payload: event.merge(operation: name)) }
     expect(described_class.status).to include(pending: 2, dropped: 1)
-    expect(described_class.flush).to include(processed: 1, flushed: 1, dropped: 0)
+    expect(described_class.flush!).to include(processed: 1, flushed: 1, dropped: 0)
     expect(described_class.status).to include(pending: 1)
     expect(described_class.shutdown).to include(success: true, flushed: 0, dropped: 2)
     described_class.setup
@@ -125,7 +173,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
   it 'does not exceed the configured byte budget or silently lose its overflow count' do
     config[:quota][:max_bytes] = 1
     2.times { report }
-    expect(described_class.flush).to include(flushed: 0, dropped: 2)
+    expect(described_class.flush!).to include(flushed: 0, dropped: 2)
     expect(described_class.status).to include(pending: 0, dropped: 2)
     expect(described_class.recent[:faults]).to be_empty
   end
@@ -202,7 +250,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
       method.call(**args)
     end
     report
-    expect(described_class.flush).to include(success: true)
+    expect(described_class.flush!).to include(success: true)
     expect(described_class.status).to include(pending: 0)
     expect(described_class.recent[:faults]).to contain_exactly(include(level: 'error', count: 2))
   end
@@ -211,28 +259,28 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     report
     backend = described_class.instance_variable_get(:@store)
     allow(backend).to receive(:persist).and_wrap_original do |method, **args|
-      Fiber.new { report }.resume
+      Fiber.new { Legion::Settings.with_overlay(extensions: { agentic: { memory: config } }) { report } }.resume
       method.call(**args)
     end
-    described_class.flush
+    described_class.flush!
     expect(described_class.status).to include(pending: 1)
     allow(backend).to receive(:persist).and_call_original
-    described_class.flush
+    described_class.flush!
     expect(described_class.recent[:faults]).to contain_exactly(include(count: 2))
   end
 
   it 'requires a current recovery acknowledgment and prevents a different agent from reading or resolving it' do
     report
-    described_class.flush
+    described_class.flush!
     fault = described_class.recent[:faults].first
     report
     expect(described_class.recover(fault_id: fault[:fault_id], count: 1)).to include(success: false, reason: :pending)
-    described_class.flush
+    described_class.flush!
     expect(described_class.recover(fault_id: fault[:fault_id], count: 1)).to include(success: false)
     expect(described_class.recover(fault_id: fault[:fault_id], count: 2)).to include(success: true)
     expect(described_class.recent[:faults]).to contain_exactly(include(resolved: true))
     report
-    described_class.flush
+    described_class.flush!
     expect(described_class.recent[:faults]).to contain_exactly(include(resolved: false, count: 3))
     described_class.shutdown
     config[:agent_id] = 'agent-two'
@@ -240,13 +288,13 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     expect(described_class.recent[:faults]).to be_empty
     expect(described_class.recover(fault_id: fault[:fault_id], count: 3)).to include(success: false)
     report
-    described_class.flush
+    described_class.flush!
     expect(described_class.recent[:faults]).to contain_exactly(include(count: 1))
   end
 
   it 'excludes technical counters from recall and reinforcement even with a known row ID or partition' do
     report
-    described_class.flush
+    described_class.flush!
     row = Legion::Data::Model::Local::Memory::Trace.on(database: db).first
     expect(row).to include(trace_type: 'operational_fault', origin: 'operational', reinforcement_count: 0)
     expect(client.retrieve_by_type(type: :episodic)).to include(count: 0)
@@ -265,7 +313,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::ErrorTracer 
     expect(Legion::Extensions::Agentic::Memory::Trace).not_to receive(:shared_store)
     described_class.setup
     report
-    expect(described_class.flush).to include(success: true, durable: false, flushed: 0)
+    expect(described_class.flush!).to include(success: true, durable: false, flushed: 0)
     expect(described_class.shutdown).to include(success: true, durable: false, dropped: 1)
     expect(described_class.status).to include(active: false, pending: 0)
   end

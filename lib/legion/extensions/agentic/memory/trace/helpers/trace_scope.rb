@@ -109,13 +109,15 @@ module Legion
                 rows.where(Sequel.lit("NOT EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE (#{forbidden})#{allowed})", *@owner_tags))
               end
 
-              # A contact replay cannot displace another event from a bounded
-              # retrieval. Use the original retained row for each input.
-              def contact_rows(rows:, context_key:, generation:, events: nil, **)
+              # Project scalar fields only. Different input pairs claiming the
+              # same event must not suppress each other before digest validation.
+              def contact_samples(rows:, context_key:, generation:, limit:, events: nil, **)
                 raise ArgumentError, 'contact reads require a private scope' unless identity && valid?
 
                 payload = Sequel.lit('CASE WHEN json_valid(content) THEN content END')
                 event = Sequel.function(:json_extract, payload, '$.event_id')
+                conversation = Sequel.function(:json_extract, payload, '$.conversation_id')
+                exchange = Sequel.function(:json_extract, payload, '$.exchange_id')
                 rows = rows.where(trace_type: 'episodic', origin: 'direct_experience').exclude(storage_tier: 'erased')
                            .where(Sequel.lit("EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value = 'partner_interaction')"))
                            .where(Sequel.lit('EXISTS (SELECT 1 FROM json_each(domain_tags) WHERE value = ?)', "partner:#{identity}"))
@@ -124,10 +126,38 @@ module Legion
                                   Sequel.function(:json_extract, payload, '$.generation')  => generation,
                                   Sequel.function(:length, event)                          => 64)
                 rows = rows.where(event => events) unless events.nil?
-                rows.where(id: rows.group(event).select(Sequel.function(:min, :id)))
+                return [] if limit.zero?
+
+                high_water = rows.max(:id)
+                return [] unless high_water
+
+                rows = rows.where(Sequel[:id] <= high_water)
+                originals = rows.group(event, conversation, exchange).select(Sequel.function(:min, :id))
+                candidates = rows.where(id: originals).order(Sequel.desc(:created_at), Sequel.desc(:id)).limit(limit)
+                                 .select(:id, :created_at, Sequel.cast(:created_at, String).as(:position), event.as(:event_id),
+                                         conversation.as(:conversation_id), exchange.as(:exchange_id))
+                accepted_contact_samples(candidates: candidates, limit: limit)
               end
 
               private
+
+              def accepted_contact_samples(candidates:, limit:)
+                samples = {}
+                cursor = nil
+                while samples.size < limit
+                  page = cursor ? candidates.where(Sequel.lit('(created_at, id) < (?, ?)', cursor[:position], cursor[:id])).all : candidates.all
+                  page.each do |row|
+                    next unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt.accepted_input?(payload: row)
+
+                    samples[row[:event_id]] = row
+                    break if samples.size == limit
+                  end
+                  break if page.size < limit
+
+                  cursor = page.last
+                end
+                samples.values.reverse
+              end
 
               def identifier(value)
                 return '' unless value.is_a?(String) || value.is_a?(Symbol) || value.is_a?(Integer)

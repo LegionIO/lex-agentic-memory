@@ -60,10 +60,10 @@ module Legion
               def publish_dream!(snapshot:, changes:, counts:, policy:, **)
                 @view.update do |current|
                   inserts = changes.reject do |id, _|
-                    snapshot.rows.key?(id) || current.rows.key?(id) || current.traces.key?(id) || current.deleted.include?(id)
+                    snapshot.rows.key?(id: id) || current.rows.key?(id: id) || current.traces.key?(id: id) || current.deleted.include?(id)
                   end
                   traces = current.traces.dup
-                  inserts.each_key { |id| traces[id] = snapshot.traces.fetch(id) }
+                  inserts.each_key { |id| traces[id] = snapshot.traces.fetch(id: id) }
                   rows = current.rows.updated(entries: inserts)
                   associations = current.associations.dup
                   counts.each do |pair, count|

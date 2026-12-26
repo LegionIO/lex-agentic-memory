@@ -40,6 +40,8 @@ The 16 actors below use the following default intervals. Set a positive integer
 in `extensions.agentic.memory.interval_seconds.<component>` for each of the
 first 13. For example, `interval_seconds.semantic_priming` defaults to 30.
 Trace uses its own decay, quota and tier migration settings.
+If an interval is invalid, the host logs the construction error and leaves
+that timer disabled until the configuration is corrected and the actor restarted.
 
 - `Memory::Archaeology::Actor::Decay` — every 120s
 - `Memory::Compression::Actor::Maintenance` — every 300s
@@ -341,7 +343,8 @@ read never falls back to another project or the global context.
 Memory reads retained local `partner_interaction` episodes from direct
 experience with the exact partner tag and matching payload identity, context
 and generation. It verifies the accepted input event digest against the
-recorded conversation and exchange. Replays share the first event timestamp.
+recorded conversation and exchange before spending a sample slot. Replays
+share the timestamp of the first valid copy.
 Older rows lacking an event or generation cannot establish a baseline.
 
 On success, `sample_count` is the number of sampled contacts. `intervals`
@@ -576,7 +579,9 @@ is 1. Per-call arguments take precedence, including zero.
 ### Operational errors
 
 When the host enables Memory tracing, the normal logging hooks group failures
-by severity, component, operation and exception class. Memory keeps a counter
+by severity, component, operation and exception class. Older logging producers
+that omit structured exception labels fall back to the caller function and
+an unknown class. Memory never parses exception text to recover them. It keeps a counter
 and first and last occurrence times. It discards log text, caller paths,
 exception messages, stacks and user context. The local SQLite partition is
 specific to the configured agent and tenant. Its counters cannot participate
@@ -698,8 +703,9 @@ SQLite stores a separate cursor for each partition and operation in
 up to the original high-water mark. Rows excluded by ownership, firmware,
 or unresolved status count against the allowance without contributing
 content. Skipped rows cannot trap the cursor at the start of a partition.
-A failed checkpoint rolls back its write transaction. Cold timers read
-the page without hydrating the default store or its association graph.
+A failed checkpoint rolls back the entire page, including both cached and
+newly discovered rows. Cold timers read the page without hydrating the
+default store or its association graph.
 
 Other stores retain their cursor for the lifetime of the store instance.
 A cache-backed client initializes its index on first use. The timer defers
@@ -707,8 +713,10 @@ while that index is unavailable. See `operation=decay` and `operation=tier`
 in the Memory logs for elapsed time, examined rows and pending work.
 `examined` is a page count. `more` refers to the current sweep.
 `remaining` counts selected traces retained after decay.
+An overlapping or superseded public cache `flush` raises `IOError` and leaves
+the edits pending. Scheduled cache maintenance defers instead.
 
-For local SQLite traces each batch holds its own short write transaction.
+For local SQLite traces each scheduled page holds one short write transaction.
 It rechecks ownership, timestamps and reinforcement before applying changed
 strengths, decay times, tiers or prunes. Deleted or concurrently edited rows
 are skipped. Ordinary saves keep their original transaction boundaries and
@@ -723,7 +731,8 @@ interrupted passes and failed writes cannot publish a default measurement.
 On a cooperating host, `Trace.bind_maintenance!(boot:)` binds the active
 agent's public SQLite partition independently of snapshot settings. If
 Memory's `agent_id` is `default`, both partitions share the same allowance.
-The less recently serviced partition goes first. The other uses any
+The less recently serviced partition goes first. Even a page of protected
+slots spends a turn, but it publishes no decay measurement. The other uses any
 remaining slots. The additional host partition never prunes rows or
 changes the configured store, quota limits or tier migration targets.
 
@@ -757,6 +766,9 @@ migration and decay. The first quota check runs about 315 seconds after
 activation, then every 300 seconds. Set the delay to `0` to start the timer
 immediately and run the first check after one interval. The delay must be
 a nonnegative integer and applies only when the actor starts.
+On hosts where `Every#cancel` does not cancel delayed startup, cancellation
+during this window can restart the timer. Set the delay to `0` to avoid
+that window until the host handles cancellation.
 
 Since 0.2.6 the local SQLite and in-memory trace stores enforce both limits.
 Earlier versions enforced only the count on these backends. The byte budget

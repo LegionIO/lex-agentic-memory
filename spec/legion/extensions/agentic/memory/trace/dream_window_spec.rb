@@ -40,7 +40,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, 'local dream 
   end
 
   def checkpoint
-    Legion::Data::Model::Local::Memory::MaintenanceCursor.on(database: db).first(partition_id: 'default', kind: 'dream')
+    Legion::Data::Model::Local::Memory::MaintenanceCursor.on(database: db)[partition_id: 'default', kind: 'dream']
   end
 
   def stage(store)

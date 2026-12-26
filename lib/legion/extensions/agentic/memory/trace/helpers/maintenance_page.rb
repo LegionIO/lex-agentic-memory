@@ -33,7 +33,7 @@ module Legion
 
                 @key = { partition_id: partition_id.to_s.dup.freeze, kind: kind.name }.freeze
                 @cursors = Legion::Data::Model::Local::Memory::MaintenanceCursor.on(database: database)
-                previous = @cursors.where(@key).first || {}
+                previous = @cursors[@key] || {}
                 @last_advance = previous.fetch(:last_advance, 0)
                 traces = Legion::Data::Model::Local::Memory::Trace.on(database: database).where(partition_id: @key[:partition_id])
                 @high_water = previous[:high_water] || traces.order(Sequel.desc(:id)).get(:id)

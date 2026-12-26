@@ -53,6 +53,22 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, 'contact sele
     expect(client.retrieve_by_domain(**query, contact: cue, min_strength: 1.0)[:traces]).to be_empty
   end
 
+  it 'validates indexed rows before a stronger erased receipt can take the only slot' do
+    live = save(exchange: 'first')
+    erased = save(exchange: 'second')
+    rows = Legion::Data::Model::Local::Memory::Trace.on(database: db)
+    rows.where(trace_id: erased).update(storage_tier: 'erased', strength: 1.0)
+    cue = contact.merge(events: [event('first'), event('second')])
+    expect(client.retrieve_by_domain(**query, contact: cue)[:traces]).to contain_exactly(include(trace_id: live))
+  end
+
+  it 'keeps the first valid historical copy despite earlier and stronger invalid inputs' do
+    save(exchange: 'first', indexed: false, conversation_id: 'wrong')
+    live = save(exchange: 'first', indexed: false)
+    save(exchange: 'first', indexed: false)
+    expect(client.retrieve_by_domain(**query, contact: contact)[:traces]).to contain_exactly(include(trace_id: live))
+  end
+
   it 'does not use dream summaries, transferred reports or a mismatched input digest' do
     entry = attributes(exchange: 'first')
     client.store_trace(**scope, **entry, type: :semantic)

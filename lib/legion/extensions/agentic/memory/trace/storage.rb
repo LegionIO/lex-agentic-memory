@@ -19,9 +19,9 @@ module Legion
     module Agentic
       module Memory
         module Trace
-          StoreBinding = ::Data.define(:version, :config, :store, :summary, :boot, :host_summary, :database)
+          StoreBinding = ::Data.define(:version, :config, :store, :summary, :boot, :host_summary, :database, :serviced_at)
           private_constant :StoreBinding
-          @binding = Concurrent::AtomicReference.new(StoreBinding.new(Object.new.freeze, nil, nil, nil, nil, nil, nil))
+          @binding = Concurrent::AtomicReference.new(StoreBinding.new(Object.new.freeze, nil, nil, nil, nil, nil, nil, nil))
 
           class << self
             include Legion::Logging::Helper
@@ -61,7 +61,7 @@ module Legion
                 @binding.update do |active|
                   next active unless active.version.equal?(prior.version)
 
-                  active.with(version: version, config: config, store: store, summary: nil, host_summary: nil, database: nil)
+                  active.with(version: version, config: config, store: store, summary: nil, host_summary: nil, database: nil, serviced_at: nil)
                 end
               end
 
@@ -138,7 +138,7 @@ module Legion
               Legion::Extensions::Agentic::Memory::Validation.trace!(trace: policy)
               schedule = Legion::Extensions::Agentic::Memory::Trace::Helpers::ScheduledMaintenance.new(
                 source: source, kind: kind, host: boot&.fetch(:agent_id), limit: policy[:local_batch_size],
-                current: current, last_run: binding.summary&.fetch(:maintained_at)
+                current: current, last_run: binding.serviced_at
               )
               reports = schedule.run(&operation)
               publish_scheduled(reports: reports, primary: primary, boot: boot, binding: binding) if kind == :decay && !store
@@ -231,7 +231,7 @@ module Legion
             end
 
             def reset_store!(**)
-              @binding.set(StoreBinding.new(Object.new.freeze, nil, nil, nil, nil, nil, nil))
+              @binding.set(StoreBinding.new(Object.new.freeze, nil, nil, nil, nil, nil, nil, nil))
               nil
             end
 
@@ -277,7 +277,8 @@ module Legion
               return true if !current.store && current.config == config && current.database.equal?(database)
               return false if current.store && current.config == config && (current_binding?(store: current.store) || current.store.pending_changes?)
 
-              replacement = current.with(version: Object.new.freeze, config: config, store: nil, database: database, summary: nil, host_summary: nil)
+              replacement = current.with(version: Object.new.freeze, config: config, store: nil, database: database, summary: nil,
+                                         host_summary: nil, serviced_at: nil)
               @binding.compare_and_set(current, replacement)
             end
 
@@ -296,12 +297,14 @@ module Legion
 
             def publish_scheduled(reports:, primary:, boot:, binding:)
               report = reports[primary]
-              if report && report[:total].positive?
+              if report && report[:examined].positive?
                 @binding.update do |current|
                   next current unless current.version.equal?(binding.version)
-                  next current if current.summary && current.summary[:maintained_at] >= report[:maintained_at]
 
-                  current.with(summary: report)
+                  # A protected or deleted slot spends a turn but is not a measurement.
+                  serviced = current.serviced_at && current.serviced_at >= report[:maintained_at] ? current.serviced_at : report[:maintained_at]
+                  measured = report[:total].positive? && (!current.summary || current.summary[:maintained_at] < report[:maintained_at])
+                  current.with(serviced_at: serviced, summary: measured ? report : current.summary)
                 end
               end
               return unless boot

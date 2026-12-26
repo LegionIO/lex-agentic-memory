@@ -24,6 +24,18 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store, 'conc
     let(:items) { %w[first second third fourth fifth].to_h { |id| [id, Object.new.freeze] } }
     let(:index) { index_class.new(entries: items, page_size: 2).freeze }
 
+    it 'accepts extensible keyword lookups without changing Ruby index operators' do
+      expect(index.key?(id: 'first', context: :test)).to be(true)
+      expect(index.fetch(id: 'first', context: :test)).to equal(index['first'])
+      expect { index.fetch(id: 'absent') }.to raise_error(KeyError)
+      expect(index.keys(context: :test)).to eq(items.keys)
+      expect(index.values(context: :test)).to eq(items.values)
+      expect(index.to_h(context: :test)).to eq(items)
+      pairs = {}
+      index.each(context: :test) { |id, record| pairs[id] = record }
+      expect(pairs).to eq(items)
+    end
+
     it 'returns the original records and charges deleted slots without extending an active cycle' do
       first, cursor, examined = index.maintenance_page(cursor: nil, limit: 1)
       expect(first.first).to equal(items['first'])

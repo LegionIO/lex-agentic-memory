@@ -28,6 +28,28 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::PostgresStor
     expect(rows.get(:content)).to eq('[Worker] historical failure')
   end
 
+  it 'filters resolved legacy stacks before ranking, scheduled work and explicit decay' do
+    id = store.write_trace(trace: episodic_trace)
+    rows = Legion::Data::Model::Memory::Trace.where(trace_id: id)
+    stack = "RuntimeError: private failure\nworker.rb:7:in run"
+    rows.update(domain_tags: Legion::JSON.dump(%w[error unknown]), content: stack, unresolved: false, strength: 1.0)
+    issue = episodic_trace.merge(trace_id: 'issue', domain_tags: %w[error unknown], content_payload: 'operator report', strength: 0.8)
+    structured = issue.merge(trace_id: 'structured', content_payload: { error: stack }, strength: 0.5)
+    [issue, structured].each { |trace| expect(store.write_trace(trace: trace)).to eq(trace[:trace_id]) }
+    expect(store.trace(trace_id: id)).to be_nil
+    expect(store.traces_by_domain(domain_tag: 'error', limit: 1)).to contain_exactly(include(trace_id: 'issue'))
+    expect(store.count).to eq(2)
+    expect(store.all_traces.map { |trace| trace[:trace_id] }).to eq(%w[issue structured])
+    store.maintenance_slice(kind: :decay, limit: 3) do |records, examined:, **|
+      expect(examined).to eq(3)
+      expect(records.map { |trace| trace[:trace_id] }).to eq(%w[issue structured])
+      true
+    end
+    client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store)
+    expect(client.decay_cycle(tick_count: 1)).to include(decayed: 2, total: 2)
+    expect(rows.first.values).to include(strength: 1.0, content: stack)
+  end
+
   let(:semantic_trace) do
     trace_helper.new_trace(
       type:            :semantic,

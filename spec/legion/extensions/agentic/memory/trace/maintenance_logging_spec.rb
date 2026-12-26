@@ -2,25 +2,35 @@
 
 require 'legion/extensions/agentic/memory/trace/client'
 require 'legion/extensions/agentic/memory/trace/sqlite_context'
+require 'tmpdir'
 
 RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Client, 'memory workflow logging' do
   include_context 'with local memory SQLite'
 
   let(:memory) { Legion::Extensions::Agentic::Memory::Trace }
   let(:client) { described_class.new }
-  let(:events) { [] }
+  let(:log_path) { File.join(@directory, 'maintenance.log') }
   let(:settings) { Legion::Extensions::Agentic::Memory.default_settings }
   let(:rows) { Legion::Data::Model::Local::Memory::Trace.on(database: db) }
 
-  before do
+  around do |example|
+    previous = Legion::Logging.current_settings
     settings[:trace][:local_batch_size] = 2
-    allow(Legion::Settings).to receive(:[]).and_call_original
-    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: settings })
-    allow(Legion::Logging::TaggedLogger).to receive(:new).and_wrap_original do |build, **options|
-      build.call(**options, level: :debug)
+    Dir.mktmpdir('memory-logging') do |directory|
+      @directory = directory
+      Legion::Logging.setup(level: 'debug', format: :json, async: false, log_file: log_path, log_stdout: false)
+      Legion::Settings.with_overlay(extensions: { agentic: { memory: settings } }, logging: { level: :debug }) { example.run }
+    ensure
+      Legion::Logging.setup(async: false, **previous)
     end
-    allow(Legion::Logging).to receive(:emit_tagged) do |level, message, **|
-      events << [level, message, Legion::Logging::Helper.current_log_method]
+  end
+
+  def events
+    File.foreach(log_path).filter_map do |line|
+      next unless line.start_with?('{')
+
+      event = Legion::JSON.load(line)
+      [event.fetch(:level).to_sym, event.fetch(:message), event[:method]]
     end
   end
 

@@ -291,7 +291,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
             altered = round_trip(prior)
             altered[:entries].first[:evidence_requirement] = prior == quoted ? requirement : passages
             expect(described_class.valid?(state: altered, scope: scope)).to be(false)
-            expect { observe(altered, work, event: 2) }.to raise_error(described_class::InvalidState)
+            expect { observe(altered, work, event: 2) }.to raise_error(Legion::Extensions::Agentic::Memory::PartnerKnowledge::InvalidState)
           end
         end
 

@@ -227,11 +227,13 @@ module Legion
 
               # Write dirty traces to cache as individual keys
               def flush(**)
-                return false unless @publishing.make_true
+                raise IOError, 'memory cache publication in progress' unless @publishing.make_true
 
                 begin
                   snapshot = synchronize { flush_snapshot }
-                  publish_snapshot(snapshot)
+                  raise IOError, 'memory cache changed during publication' unless publish_snapshot(snapshot)
+
+                  true
                 ensure
                   @publishing.make_false
                 end

@@ -14,10 +14,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay'
   let(:store_class) { Legion::Extensions::Agentic::Memory::Trace::Helpers::Store }
   let(:rows) { Legion::Data::Model::Local::Memory::Trace.on(database: db) }
 
-  before do
+  around do |example|
     config[:trace][:local_batch_size] = 2
-    allow(Legion::Settings).to receive(:[]).and_call_original
-    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: config })
+    Legion::Settings.with_overlay(extensions: { agentic: { memory: config } }) { example.run }
   end
 
   def seed(type: :semantic, agent_id: 'active', **)
@@ -44,14 +43,12 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay'
   end
 
   it 'drops the host agent at shutdown or unbind and only returns the reloaded boot' do
-    client_settings = Legion::Settings[:client].dup
-    allow(Legion::Settings).to receive(:[]).with(:client).and_return(client_settings)
     described_class.bind_maintenance!(boot: boot)
     expect(described_class.bound_agent_id).to eq('active')
-    client_settings[:shutting_down] = true
-    expect(described_class.bound_agent_id).to be_nil
-    described_class.bind_maintenance!(boot: nil)
-    client_settings[:shutting_down] = false
+    Legion::Settings.with_overlay(client: { shutting_down: true }) do
+      expect(described_class.bound_agent_id).to be_nil
+      described_class.bind_maintenance!(boot: nil)
+    end
     expect(described_class.bound_agent_id).to be_nil
     described_class.bind_maintenance!(boot: { agent_id: 'next', generation: Object.new.freeze })
     expect(described_class.bound_agent_id).to eq('next')
@@ -193,6 +190,21 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay'
     before do
       allow(described_class).to receive_messages(shared_sql_adapter?: false, cache_connected?: false)
       allow(Legion::Data::Local).to receive(:connected?).and_return(false)
+    end
+
+    it 'charges protected default slots without starving a previously serviced SQLite host' do
+      config[:trace][:local_batch_size] = 1
+      seed(agent_id: nil, unresolved: true)
+      allow(Legion::Data::Local).to receive(:connected?).and_return(true)
+      seed
+      seed
+      expect(described_class.bind_maintenance!(boot: boot)).to be(true)
+      2.times do
+        expect(runner.decay_cycle(scheduled: true)).to include(examined: 1, total: 0)
+        expect(described_class.last_maintenance_summary).to be_nil
+        expect(runner.decay_cycle(scheduled: true)).to include(deferred: true, reason: :batch_limit)
+      end
+      expect(described_class.last_maintenance_summary(**boot)).to include(total: 1, more: false)
     end
 
     it 'keeps the early default in memory and measures only the separately bound SQLite page' do

@@ -49,7 +49,7 @@ module Legion
                 enforce_memory_limit!(quota: quota, limit: limit)[:evicted]
               end
 
-              def maintain_batch(traces:, checkpoint: nil, **)
+              def maintain_batch(traces:, page_writes: nil, **)
                 view = @view.get
                 protected_ids = pending_trace_ids(view: view)
                 changes = {}
@@ -59,16 +59,28 @@ module Legion
                   next unless view.traces[id]&.version.equal?(trace.version)
                   next if protected_ids.include?(id)
 
-                  change = yield view.traces.fetch(id)
+                  change = yield view.traces.fetch(id: id)
                   changes[id] = change if change
                 end
-                return { updated: 0, removed: 0 } if changes.empty? && !checkpoint
+                return { updated: 0, removed: 0 } if changes.empty?
 
                 references = {}
-                if @local_db && !persist_maintenance!(view: view, changes: changes, references: references, checkpoint: checkpoint)
-                  return { updated: 0, removed: 0, deferred: true } if checkpoint
+                if @local_db
+                  db = maintenance_database
+                  if page_writes
+                    return page_writes << lambda do
+                      persist_maintenance!(db: db, view: view, changes: changes, references: references)
+                      db.after_commit { publish_committed_maintenance!(expected: changes) }
+                      removed = changes.count { |_, change| change == :prune }
+                      { updated: changes.size - removed, removed: removed }
+                    end
+                  end
 
-                  return { updated: 0, removed: 0 }
+                  committed = db.transaction(mode: :immediate) do
+                    persist_maintenance!(db: db, view: view, changes: changes, references: references)
+                    true
+                  end
+                  return { updated: 0, removed: 0 } unless committed
                 end
 
                 apply_maintenance!(view: view, changes: changes, references: references)
@@ -83,7 +95,7 @@ module Legion
                 bytes = sizes.values.sum
                 # Direct callers can trim uncommitted inserts before flushing,
                 # while submitted writes and edits to existing rows are protected.
-                protected_ids = pending_trace_ids(view: view).keep_if { |id| view.rows.key?(id) || view.submitted&.dirty&.include?(id) }
+                protected_ids = pending_trace_ids(view: view).keep_if { |id| view.rows.key?(id: id) || view.submitted&.dirty&.include?(id) }
                 ids = quota.eviction_ids(count: traces.size, bytes: bytes, limit: limit || traces.size) do |limit:, positive_only:, skip:|
                   excluded = protected_ids | skip
                   candidates = traces.reject { |row| excluded.include?(row[:trace_id]) || (positive_only && sizes.fetch(row[:trace_id]).zero?) }
@@ -128,7 +140,8 @@ module Legion
               rescue Sequel::DatabaseError => e
                 raise unless scheduled && e.wrapped_exception.is_a?(::SQLite3::BusyException)
 
-                handle_exception(e, level: :warn, operation: :memory_quota_deferred)
+                handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
+                                 level: :warn, operation: :memory_quota_deferred, error_class: e.class.name, scheduled: scheduled, reason: :writer_busy)
                 :writer_busy
               end
 
@@ -153,7 +166,7 @@ module Legion
                 # increase counts toward the report only until it is committed.
                 current = rows.where(trace_id: view.dirty.to_a).select_map([:trace_id, stored_bytes.as(:payload_bytes)]).to_h
                 view.dirty.each do |id|
-                  delta = content_bytes(view.traces.fetch(id), view: view) - current.fetch(id, 0)
+                  delta = content_bytes(view.traces.fetch(id: id), view: view) - current.fetch(id, 0)
                   usage[:count] += 1 unless evicting || current.key?(id)
                   usage[:bytes] += evicting ? [delta, 0].min : [delta, 0].max
                 end
@@ -235,33 +248,25 @@ module Legion
                 db
               end
 
-              def persist_maintenance!(view:, changes:, references:, checkpoint: nil)
-                db = maintenance_database
+              def persist_maintenance!(db:, view:, changes:, references:)
                 rows = @scope.rows(db: db)
-                db.transaction(mode: :immediate) do
-                  publish_committed_maintenance!
-                  # Recheck both the durable rows and the in-process versions.
-                  filter_stale!(rows: rows, changes: changes, view: view)
-                  current = @view.get
-                  protected_ids = pending_trace_ids(view: current)
-                  changes.keep_if { |id, _| !protected_ids.include?(id) && current.traces[id].equal?(view.traces[id]) }
-                  expired = changes.select { |_, change| change == :prune }.keys
-                  persist_deletes(db: db, rows: rows, trace_ids: expired, batch_size: changes.size, changes: references, view: view) unless expired.empty?
-                  updates = changes.except(*expired)
-                  write_maintenance!(rows: rows, updates: updates, view: view) unless updates.empty?
-                  latest = @view.get
-                  unless latest.equal?(current)
-                    pending = pending_trace_ids(view: latest)
-                    raise Sequel::Rollback if changes.any? { |id, _| !latest.traces[id].equal?(current.traces[id]) || pending.include?(id) }
-                  end
-
-                  stage_maintenance(db: db, current: latest, view: view, changes: changes, references: references)
-                  # The next wake sees either the whole committed page or the
-                  # previous position. A failed or superseded pass cannot jump ahead.
-                  raise Sequel::Rollback if checkpoint && !checkpoint.call
-
-                  true
+                publish_committed_maintenance!
+                # Recheck both the durable rows and the in-process versions.
+                filter_stale!(rows: rows, changes: changes, view: view)
+                current = @view.get
+                protected_ids = pending_trace_ids(view: current)
+                changes.keep_if { |id, _| !protected_ids.include?(id) && current.traces[id].equal?(view.traces[id]) }
+                expired = changes.select { |_, change| change == :prune }.keys
+                persist_deletes(db: db, rows: rows, trace_ids: expired, batch_size: changes.size, changes: references, view: view) unless expired.empty?
+                updates = changes.except(*expired)
+                write_maintenance!(rows: rows, updates: updates, view: view) unless updates.empty?
+                latest = @view.get
+                unless latest.equal?(current)
+                  pending = pending_trace_ids(view: latest)
+                  raise Sequel::Rollback if changes.any? { |id, _| !latest.traces[id].equal?(current.traces[id]) || pending.include?(id) }
                 end
+
+                stage_maintenance(db: db, current: latest, view: view, changes: changes, references: references)
               end
 
               # Publish only after COMMIT. If the next writer reaches SQLite
@@ -296,7 +301,7 @@ module Legion
                 valid = {}
                 # SQLite can resolve the partition and row IDs together. An
                 # IN list of external trace IDs may scan the whole partition.
-                ids = changes.keys.map { |id| view.rows.fetch(id).fetch(:id) }
+                ids = changes.keys.map { |id| view.rows.fetch(id: id).fetch(:id) }
                 rows.where(id: ids).select(
                   :id, :trace_id, *fields, Sequel.cast(:last_reinforced, String).as(:reinforced),
                   Sequel.cast(:last_decayed, String).as(:decayed), Sequel.cast(:created_at, String).as(:created)
@@ -313,7 +318,7 @@ module Legion
 
               def write_maintenance!(rows:, updates:, view:)
                 # A sweep changes either tiers or decay fields, never payloads.
-                updates = updates.transform_keys { |id| view.rows.fetch(id).fetch(:id) }
+                updates = updates.transform_keys { |id| view.rows.fetch(id: id).fetch(:id) }
                 values = if updates.values.first.key?(:storage_tier)
                            tiers = updates.transform_values { |change| change.fetch(:storage_tier).to_s }
                            { storage_tier: Sequel.case(tiers, Sequel[:storage_tier], Sequel[:id]) }

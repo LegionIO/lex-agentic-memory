@@ -336,7 +336,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
       expect(client.retrieve_by_type(agent_id: 'mind', type: :semantic)[:count]).to eq(1)
 
       unsafe = { agent_id: 'mind', schema_version: 1, memory_traces: [], personality_state: { scope: { person: 'private' } } }
-      { 1 => :unsupported_schema, described_class::SCHEMA_VERSION => :unscoped_state }.each do |schema, reason|
+      { 1 => :unsupported_schema, Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot::SCHEMA_VERSION => :unscoped_state }.each do |schema, reason|
         described_class.register_hooks(events: events)
         packed = MessagePack.pack(unsafe.merge(schema_version: schema))
         File.binwrite(saved[:path], described_class.send(:sign_data, packed, 'mind'))

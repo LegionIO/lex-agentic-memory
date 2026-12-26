@@ -95,7 +95,7 @@ module Legion
                                   view: snapshot, trace_ids: snapshot.deleted)
                   snapshot.links.each do |pair, delta|
                     counts[pair] = persist_link(db: db, rows: rows, pair: pair, delta: delta, policy: policy,
-                                                expected: pair.map { |id| (changes[id] || snapshot.rows.fetch(id)).fetch(:id) })
+                                                expected: pair.map { |id| (changes[id] || snapshot.rows.fetch(id: id)).fetch(:id) })
                   end
                   db.after_commit(savepoint: true) do
                     acknowledge_changes(snapshot: snapshot, changes: changes, counts: counts, policy: policy)
@@ -238,10 +238,10 @@ module Legion
                 receipt = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceReceipt
                 events = contact.fetch(:events).uniq
                 ids = events.map { |event| receipt.trace_id_for(kind: 'partner_interaction', scope: @scope, payload: contact, event_id: event) }
-                indexed = rows.where(trace_id: ids)
-                return indexed if indexed.count == ids.size
-
-                @scope.contact_rows(rows: rows, context_key: contact.fetch(:context_key), generation: contact.fetch(:generation), events: events)
+                query = contact.slice(:context_key, :generation).merge(events: events, limit: events.size)
+                matches = @scope.contact_samples(rows: rows.where(trace_id: ids), **query)
+                matches = @scope.contact_samples(rows: rows, **query) unless matches.size == events.size
+                rows.where(id: matches.map { |row| row[:id] })
               end
 
               # An older store may have linked owners. Do not expose even the
@@ -284,7 +284,7 @@ module Legion
               end
 
               def persist_trace(rows:, id:, view:)
-                row = serialize_trace_for_db(view.traces.fetch(id))
+                row = serialize_trace_for_db(view.traces.fetch(id: id))
                 unless row[:partition_id].to_s == @partition_id && @scope.permits?(tags: view.traces[id][:domain_tags])
                   raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict, 'trace moved outside its scope'
                 end

@@ -88,11 +88,11 @@ module Legion
                   @pages[@locations.fetch(id, @pages.size - 1)][id]
                 end
 
-                def fetch(id)
+                def fetch(id:, **)
                   @pages[@locations.fetch(id, @pages.size - 1)].fetch(id)
                 end
 
-                def key?(id) = !self[id].nil?
+                def key?(id:, **) = !self[id].nil?
 
                 def []=(id, value)
                   offset = @locations.fetch(id, @pages.size - 1)
@@ -148,10 +148,10 @@ module Legion
                   dup.tap { |copy| entries.each { |id, value| copy[id] = value } }
                 end
 
-                def each(&) = @pages.each { |page| page.each(&) }
-                def keys = @pages.flat_map(&:keys)
-                def values = @pages.flat_map(&:values)
-                def to_h = @pages.each_with_object({}) { |page, result| result.merge!(page) }.freeze
+                def each(**, &) = @pages.each { |page| page.each(&) }
+                def keys(**) = @pages.flat_map(&:keys)
+                def values(**) = @pages.flat_map(&:values)
+                def to_h(**) = @pages.each_with_object({}) { |page, result| result.merge!(page) }.freeze
 
                 private
 

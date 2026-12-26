@@ -312,6 +312,26 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
     expect(reader.associations[second][third]).to eq(1)
   end
 
+  [false, true].each do |busy|
+    it "sanitizes a #{busy ? 'busy' : 'failed'} quota write before native exception reporting" do
+      seed(count: 3)
+      error = Sequel::DatabaseError.new('private quota marker')
+      error.wrapped_exception = SQLite3::BusyException.new('private quota marker') if busy
+      allow(store).to receive(:persist_deletes).and_raise(error)
+      receiver = busy ? store : runner
+      expect(receiver).to receive(:handle_exception) do |sanitized, **options|
+        expect(sanitized).to be_a(Legion::Extensions::Agentic::Memory::Trace::StorageError)
+        expect(sanitized.backtrace).to all(match(%r{\Alegion/.*\.rb:\d+\z}))
+        expect([sanitized.message, sanitized.backtrace, options].inspect).not_to include('private quota marker')
+        expect(options).to include(level: :warn, scheduled: true, error_class: 'Sequel::DatabaseError',
+                                   operation: busy ? :memory_quota_deferred : :memory_quota)
+      end
+      with_quota do
+        expect(runner.enforce_quota(scheduled: true)).to include(reason: busy ? :writer_busy : :persistence_failed)
+      end
+    end
+  end
+
   it 'does not report success or discard in-memory state when the write rolls back' do
     first = seed(count: 3).first
     allow(store).to receive(:persist_deletes).and_wrap_original do |method, **options|

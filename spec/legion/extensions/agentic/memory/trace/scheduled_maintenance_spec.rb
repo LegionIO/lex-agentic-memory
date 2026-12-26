@@ -11,10 +11,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
   let(:old) { (Time.now.utc - 604_800).floor }
   let(:settings) { Legion::Extensions::Agentic::Memory.default_settings }
 
-  before do
+  around do |example|
     settings[:trace][:local_batch_size] = 2
-    allow(Legion::Settings).to receive(:[]).and_call_original
-    allow(Legion::Settings).to receive(:[]).with(:extensions).and_return(agentic: { memory: settings })
+    Legion::Settings.with_overlay(extensions: { agentic: { memory: settings } }) { example.run }
   end
 
   def add(id, partition: 'default', **fields)
@@ -185,6 +184,40 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Runners::Consolidatio
     expect(store.pending_changes?).to be(true)
     expect(store.flush).to be(true)
     expect(rows.where(trace_id: 'second').get(:confidence)).to eq(0.84)
+  end
+
+  it 'rolls back both warm and newly loaded records if the shared checkpoint fails' do
+    add('warm')
+    store = memory.shared_store
+    add('late')
+    pages = Legion::Extensions::Agentic::Memory::Trace::Helpers::MaintenancePage
+    allow(pages).to receive(:new).and_wrap_original do |original, **args|
+      original.call(**args).tap do |page|
+        allow(page).to receive(:advance!) do
+          expect(processed).to eq(%w[warm late])
+          expect(store.trace(trace_id: 'warm')[:strength]).to eq(0.7)
+          false
+        end
+      end
+    end
+    expect(described_class.decay_cycle(scheduled: true)).to include(deferred: true, reason: :interrupted)
+    expect(processed).to be_empty
+    expect(rows.select_map(:strength)).to eq([0.7, 0.7])
+    expect(store.trace(trace_id: 'warm')[:strength]).to eq(0.7)
+    allow(pages).to receive(:new).and_call_original
+    expect(described_class.decay_cycle(scheduled: true)).to include(decayed: 2)
+    expect(store.trace(trace_id: 'warm')[:strength]).to be < 0.7
+  end
+
+  it 'does not advance past an interrupted warm write in a mixed page' do
+    add('warm')
+    store = memory.shared_store
+    add('late')
+    allow(store).to receive(:write_maintenance!).and_raise(Sequel::Rollback)
+    expect(described_class.decay_cycle(scheduled: true)).to include(deferred: true, reason: :interrupted)
+    expect(processed).to be_empty
+    allow(store).to receive(:write_maintenance!).and_call_original
+    expect(described_class.decay_cycle(scheduled: true)).to include(decayed: 2)
   end
 
   it 'rolls back a page when the cursor cannot commit and then retries the same records' do

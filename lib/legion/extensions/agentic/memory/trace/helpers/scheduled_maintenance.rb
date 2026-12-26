@@ -145,22 +145,25 @@ module Legion
               end
 
               def apply_batches(batches:, partition:, checkpoint:)
-                updated = removed = 0
-                return if batches.empty? && !@database.transaction(mode: :immediate) { checkpoint.call }
-
+                # Compute both views before reserving the writer. Every staged
+                # view and the cursor share this transaction's commit or rollback.
+                writes = []
                 batches.each do |store, rows|
                   return nil unless @current.call(partition)
 
-                  final = store.equal?(batches.last.first)
-                  counts = store.maintain_batch(traces: rows, checkpoint: final ? checkpoint : nil) do |trace|
-                    yield(trace, partition == @primary)
-                  end
-                  return nil if counts[:deferred]
-
-                  updated += counts[:updated]
-                  removed += counts[:removed]
+                  store.maintain_batch(traces: rows, page_writes: writes) { |trace| yield(trace, partition == @primary) }
                 end
-                { updated: updated, removed: removed }
+                @database.transaction(mode: :immediate) do
+                  updated = removed = 0
+                  writes.each do |write|
+                    counts = write.call
+                    updated += counts[:updated]
+                    removed += counts[:removed]
+                  end
+                  raise Sequel::Rollback unless checkpoint.call
+
+                  { updated: updated, removed: removed }
+                end
               end
 
               # Use the original records for cached IDs to detect concurrent edits.

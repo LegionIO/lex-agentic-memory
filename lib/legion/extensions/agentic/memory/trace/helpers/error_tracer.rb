@@ -83,7 +83,7 @@ module Legion
                   { success: false, durable: false, reason: :persistence_failed }
                 end
 
-                def flush(force: true, **)
+                def flush!(force: true, **)
                   with_drain do
                     return { success: true, flushed: 0 } unless active?
 

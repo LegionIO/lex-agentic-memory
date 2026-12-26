@@ -147,7 +147,6 @@ RSpec.describe 'shared trace maintenance pages' do
         original = store.trace(trace_id: 'live')
         entered = Queue.new
         resume = Queue.new
-        edited = Queue.new
         pause = true
         allow(store).to receive(operation).and_wrap_original do |method, key, *args, **opts|
           if pause && key.end_with?('trace:live')
@@ -165,9 +164,10 @@ RSpec.describe 'shared trace maintenance pages' do
         expect(entered.pop(timeout: 2)).to be(true)
         foreground = Concurrent::Promises.future do
           saved = store.write_trace(trace: original.merge(strength: 0.9, reinforcement_count: 5))
-          edited << [saved, store.flush]
+          expect { store.flush }.to raise_error(IOError, /publication in progress/)
+          saved
         end
-        expect(edited.pop(timeout: 2)).to eq(['live', false])
+        expect(foreground.value!(2)).to eq('live')
         resume << true
         expect(worker.value!(5)).to include(deferred: true, updated: 0, removed: 0)
         expect(store.flush).to be(true)
@@ -178,6 +178,22 @@ RSpec.describe 'shared trace maintenance pages' do
         worker&.wait(5)
         foreground&.wait(5)
       end
+    end
+
+    it 'does not acknowledge a public delete during a competing publication' do
+      seed('live')
+      client = Legion::Extensions::Agentic::Memory::Trace::Client.new(store: store)
+      allow(store).to receive(:cache_set).and_wrap_original do |write, key, *args, **options|
+        expect(client.delete_trace(trace_id: 'live')).to include(success: false, deleted: false, reason: :persistence_failed) if key.end_with?('trace:live')
+        write.call(key, *args, **options)
+      end
+      store.write_trace(trace: store.trace(trace_id: 'live').merge(strength: 0.9))
+      expect { store.flush }.to raise_error(IOError, /changed during publication/)
+      reopened = Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore.new(partition_id: 'agent-a')
+      expect(reopened.trace(trace_id: 'live')).to include(strength: 0.9)
+      expect(store.flush).to be(true)
+      reopened.reload
+      expect(reopened.trace(trace_id: 'live')).to be_nil
     end
 
     it 'persists just the selected key and rebuilds its page index on reload' do
