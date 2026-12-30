@@ -102,7 +102,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Consolidation::PreCompact do
       expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).count).to eq(0)
     end
 
-    it 'passes derived lineage through the existing Apollo material field' do
+    it 'uses the native global context contract without transmitting personal attribution' do
       apollo = class_double('Apollo', ingest: true)
       materials = []
       allow(apollo).to receive(:ingest) { |**payload|
@@ -110,7 +110,23 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Consolidation::PreCompact do
         true
       }
       described_class.before_compact(session: session, agent_id: 'agent-1', store: store, apollo: apollo)
-      expect(materials).to all(include(content: 'Always retain the source.', is_inference: true))
+      expect(materials).to all(include(content: 'Always retain the source.', is_inference: true,
+                                       context: { origin: 'derived_summary', is_inference: true }))
+      expect(materials.flat_map(&:keys)).not_to include(:raw_content, :source_agent, :speaker, :occurred_at, :basis)
+      expect(materials.map { |payload| Legion::JSON.load(Legion::JSON.dump(payload[:context])) })
+        .to all(eq(origin: 'derived_summary', is_inference: true))
+    end
+
+    it 'retains full attributed material only for the explicit native local Apollo writer' do
+      local = Module.new
+      stub_const('Legion::Apollo::Local', local)
+      materials = []
+      allow(local).to receive(:ingest) { |**payload|
+        materials << payload
+        true
+      }
+      described_class.before_compact(session: session, agent_id: 'agent-1', store: store, apollo: local)
+      expect(materials).to all(include(content: 'Always retain the source.', is_inference: true, source_agent: 'agent-1'))
       expect(materials.map { |payload| Legion::JSON.load(payload[:raw_content]) }).to match_array(session[:messages].map do |message|
         message.except(:content).merge(role: 'user', text: message[:content], origin: 'derived_summary')
       end)

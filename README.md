@@ -466,9 +466,21 @@ no-ops, including across cold reads. A conflicting saved entry is refused.
 Only an acknowledged write followed by a successful local flush counts as
 saved; a conflict or false flush returns `success: false`,
 `reason: :persistence_failed`, `saved: 0`. No automatic write retry occurs.
-Apollo promotion keeps its existing controls and marks summaries as
-inferences while passing source-bearing material as `raw_content`. Equal
-text may still deduplicate at Apollo; local traces retain distinct sources.
+Apollo promotion keeps its existing controls and ordinary text. Global
+promotion uses the native `context` Hash, persisted as `source_context`,
+to retain only `origin: 'derived_summary'` and `is_inference: true`.
+Original speaker, time and source references remain in local Memory.
+An explicitly supplied native `Legion::Apollo.local` writer also retains
+the attributed entry as local `raw_content`. Equal text may still
+deduplicate at Apollo; a later source does not replace its first context.
+Full original ancestry is therefore unavailable through the global
+promotion result. No audience or publication authority is added.
+
+```ruby
+Legion::Extensions::Agentic::Memory::Consolidation::PreCompact.before_compact(
+  session: session, agent_id: 'agent-1', apollo: Legion::Apollo.local
+)
+```
 
 Run the normal local migrations before enabling this release. The additive
 nullable `source_agent_id` column preserves source-agent identity after

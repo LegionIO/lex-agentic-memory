@@ -69,13 +69,18 @@ module Legion
 
                 summary.each do |category, entries|
                   entries.each do |entry|
+                    local_material = if defined?(Legion::Apollo::Local) && writer.equal?(Legion::Apollo::Local)
+                                       { source_agent: agent_id, raw_content: Legion::JSON.dump(entry.merge(origin: :derived_summary)) }
+                                     else
+                                       {}
+                                     end
                     writer.ingest(
                       content:        entry[:text],
                       tags:           ['pre_compact', category.to_s, "agent:#{agent_id}"],
                       source_channel: 'memory_pre_compact',
                       is_inference:   true,
-                      source_agent:   agent_id,
-                      raw_content:    Legion::JSON.dump(entry.merge(origin: :derived_summary))
+                      context:        { origin: 'derived_summary', is_inference: true },
+                      **local_material
                     )
                   end
                 end
