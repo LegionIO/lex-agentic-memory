@@ -99,7 +99,7 @@ module Legion
                   end
                   db.after_commit(savepoint: true) do
                     acknowledge_changes(snapshot: snapshot, changes: changes, counts: counts, policy: policy)
-                    @selection[:shared]&.publish_dream!(snapshot: snapshot, changes: changes, counts: counts, policy: policy)
+                    committed_view_recipient&.publish_dream!(snapshot: snapshot, changes: changes, counts: counts, policy: policy)
                   end
                   true
                 end
@@ -141,6 +141,21 @@ module Legion
 
                 raise Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict, 'store changed during load'
               end
+
+              # Compaction resolves the existing local reader only at terminal
+              # commit. Dream windows retain their explicitly selected reader.
+              def committed_view_recipient
+                recipient = @selection[:shared]
+                return recipient unless recipient == true
+
+                recipient = Legion::Extensions::Agentic::Memory::Trace.cached_store
+                return unless recipient.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store)
+                return if recipient.equal?(self) || recipient.identity != identity || recipient.partition_id != partition_id
+                return unless recipient.bound_to?(database: @local_db)
+
+                recipient
+              end
+              private :committed_view_recipient
 
               # Run only on a fresh private view inside the caller's write transaction.
               # Select IDs directly so erasure has no retrieval cap or payload load.

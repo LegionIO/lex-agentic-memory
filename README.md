@@ -466,19 +466,36 @@ no-ops, including across cold reads. A conflicting saved entry is refused.
 Only an acknowledged write followed by a successful local flush counts as
 saved; a conflict or false flush returns `success: false`,
 `reason: :persistence_failed`, `saved: 0`. No automatic write retry occurs.
-Apollo promotion keeps its existing controls and ordinary text. Global
-promotion uses the native `context` Hash, persisted as `source_context`,
-to retain only `origin: 'derived_summary'` and `is_inference: true`.
-Original speaker, time and source references remain in local Memory.
-An explicitly supplied native `Legion::Apollo.local` writer also retains
-the attributed entry as local `raw_content`. Equal text may still
-deduplicate at Apollo; a later source does not replace its first context.
-Full original ancestry is therefore unavailable through the global
-promotion result. No audience or publication authority is added.
+Since 0.2.25, compaction saves to Memory without implicitly publishing to
+Apollo. Without an explicit `store:`, it uses the existing native local
+store for only the summary IDs, preserving unrelated committed and pending
+records. Terminal commit publishes only clean new IDs to an already-open
+local reader in the same database and scope, so the original client can
+recall them without resetting its cache or flushing unrelated work.
+An unavailable local database returns a persistence failure;
+there is no shared-storage fallback. Explicit store injection retains its
+native scope and persistence controls. An open outer transaction is not a
+committed save: compaction reports zero saved and withholds publication
+until an ordinary later call can reconcile committed rows.
+When no `apollo:` writer is supplied, native logging records
+`status=not_requested reason=no_writer`; the committed summary and legacy
+response remain available. Installing Apollo no longer publishes a personal
+summary by default, and Memory does not select a fallback writer.
+
+For an approved project or technical summary, explicitly supply its existing
+Apollo writer. The ordinary text, tags, channel and native audience controls
+remain in effect. Global promotion uses the native `context` Hash, persisted
+as `source_context`, to retain only `origin: 'derived_summary'` and
+`is_inference: true`. Original speaker, time and source references stay in
+Memory and do not automatically enrich any Apollo payload. Selecting a local
+Apollo writer alone does not establish device-only inference or prevent
+later promotion; its normal settings and input eligibility still apply.
+Equal text may deduplicate at Apollo without replacing the first context.
+Full original ancestry is unavailable through that promotion result.
 
 ```ruby
 Legion::Extensions::Agentic::Memory::Consolidation::PreCompact.before_compact(
-  session: session, agent_id: 'agent-1', apollo: Legion::Apollo.local
+  session: approved_project_session, agent_id: 'agent-1', apollo: Legion::Apollo
 )
 ```
 

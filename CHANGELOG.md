@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.25] - 2026-12-30
+
+### Fixed
+- Keep compaction durable in local Memory without an implicit Apollo publication. Log when no writer was supplied; preserve explicitly supplied project and technical writers.
+- Keep original source ancestry and attribution in Memory instead of automatically enriching remote or later-promotable Apollo material.
+- Use a bounded native local view for default compaction writes. Do not fall back to shared storage on local failure or load and flush another writer's backlog.
+- Publish newly committed summary IDs to an already-open local reader in the same database and scope without replacing dirty or deleted cached records.
+- Withhold saved counts and Apollo publication while a native outer transaction still owns an uncommitted flush.
+
 ## [0.2.24] - 2026-12-30
 
 ### Fixed

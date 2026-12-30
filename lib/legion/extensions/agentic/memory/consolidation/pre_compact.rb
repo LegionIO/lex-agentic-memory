@@ -36,12 +36,12 @@ module Legion
               private
 
               def persist_summary(summary, session:, agent_id:, store:)
-                memory_store = store || Legion::Extensions::Agentic::Memory::Trace.shared_store
-                return false unless store || memory_store.partition_id == agent_id.to_s
-
                 traces = summary.flat_map do |category, entries|
                   entries.map { |entry| trace_for(category, entry, session: session, agent_id: agent_id) }
                 end
+                memory_store = store || Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(
+                  partition_id: agent_id, selection: { trace_ids: traces.map { |trace| trace[:trace_id] }, shared: true }
+                )
                 pending = traces.reject do |trace|
                   next false unless session_id(session)
 
@@ -58,29 +58,38 @@ module Legion
                 pending.each do |trace|
                   return false unless memory_store.write_trace(trace: trace) == trace[:trace_id]
                 end
-                return false unless memory_store.flush == true
+                unless flush_summary(store: memory_store)
+                  log.warn '[memory] operation=memory_pre_compact status=persistence_failed reason=flush_unacknowledged'
+                  return false
+                end
 
                 pending.size
               end
 
+              def flush_summary(store:)
+                return false unless store.flush == true
+
+                !store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store) || !store.pending_changes?
+              end
+
               def promote_summary(summary, agent_id:, apollo:)
-                writer = apollo || (Legion::Apollo if defined?(Legion::Apollo))
-                return unless writer.respond_to?(:ingest)
+                if apollo.nil?
+                  log.info '[memory] operation=memory_pre_compact_apollo status=not_requested reason=no_writer'
+                  return
+                end
+                unless apollo.respond_to?(:ingest)
+                  log.warn '[memory] operation=memory_pre_compact_apollo status=unavailable reason=unsupported_writer'
+                  return
+                end
 
                 summary.each do |category, entries|
                   entries.each do |entry|
-                    local_material = if defined?(Legion::Apollo::Local) && writer.equal?(Legion::Apollo::Local)
-                                       { source_agent: agent_id, raw_content: Legion::JSON.dump(entry.merge(origin: :derived_summary)) }
-                                     else
-                                       {}
-                                     end
-                    writer.ingest(
+                    apollo.ingest(
                       content:        entry[:text],
                       tags:           ['pre_compact', category.to_s, "agent:#{agent_id}"],
                       source_channel: 'memory_pre_compact',
                       is_inference:   true,
-                      context:        { origin: 'derived_summary', is_inference: true },
-                      **local_material
+                      context:        { origin: 'derived_summary', is_inference: true }
                     )
                   end
                 end

@@ -117,19 +117,84 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Consolidation::PreCompact do
         .to all(eq(origin: 'derived_summary', is_inference: true))
     end
 
-    it 'retains full attributed material only for the explicit native local Apollo writer' do
+    it 'keeps lifecycle compaction local and logs the absent publication writer even when Apollo is available' do
+      global = Module.new
       local = Module.new
+      stub_const('Legion::Apollo', global)
       stub_const('Legion::Apollo::Local', local)
-      materials = []
-      allow(local).to receive(:ingest) { |**payload|
-        materials << payload
-        true
-      }
-      described_class.before_compact(session: session, agent_id: 'agent-1', store: store, apollo: local)
-      expect(materials).to all(include(content: 'Always retain the source.', is_inference: true, source_agent: 'agent-1'))
-      expect(materials.map { |payload| Legion::JSON.load(payload[:raw_content]) }).to match_array(session[:messages].map do |message|
-        message.except(:content).merge(role: 'user', text: message[:content], origin: 'derived_summary')
-      end)
+      allow(global).to receive(:ingest)
+      allow(local).to receive(:ingest)
+      logger = double('compaction logger', info: nil)
+      allow(described_class).to receive(:log).and_return(logger)
+      allow(Legion::Extensions::Agentic::Memory::Trace).to receive(:shared_store).and_return(store)
+      result = Legion::Extensions::Agentic::Memory.handle_pre_compact_event(event: { agent: 'agent-1', session: session })
+      expect(result).to include(success: true, saved: 2, summary: include(preferences: ['Always retain the source.']))
+      expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).count).to eq(2)
+      expect(global).not_to have_received(:ingest)
+      expect(local).not_to have_received(:ingest)
+      expect(logger).to have_received(:info).with('[memory] operation=memory_pre_compact_apollo status=not_requested reason=no_writer')
+    end
+
+    it 'publishes only committed summary IDs to the same warm client without flushing pending edits or restoring deleted rows' do
+      helper = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace
+      client = Legion::Extensions::Agentic::Memory::Trace::Client.new
+      cached = client.store
+      first = helper.new_trace(type: :semantic, content_payload: 'earlier record', partition_id: 'default')
+      deleted = helper.new_trace(type: :semantic, content_payload: 'deleted record', partition_id: 'default')
+      pending = helper.new_trace(type: :semantic, content_payload: 'pending record', partition_id: 'default')
+      cached.write_trace(trace: first)
+      cached.write_trace(trace: deleted)
+      cached.flush
+      Legion::Data::Model::Local::Memory::Trace.on(database: db).where(trace_id: deleted[:trace_id]).delete
+      cached.write_trace(trace: pending)
+      cached.delete_trace(trace_id: first[:trace_id])
+      allow(Legion::Extensions::Agentic::Memory::Trace).to receive(:shared_store).and_raise('compaction must not select a shared backend')
+      views = []
+      allow(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store).to receive(:new).and_wrap_original do |constructor, **arguments|
+        views << constructor.call(**arguments)
+        views.last
+      end
+      expect(described_class.before_compact(session: session, agent_id: 'default')).to include(success: true, saved: 2)
+      allow(Legion::Extensions::Agentic::Memory::Trace).to receive(:shared_store).and_call_original
+      recalled = client.retrieve_by_domain(domain_tag: 'pre_compact')
+      expect(recalled[:traces].map { |trace| trace[:content_payload][:basis] }).to match_array(session[:messages].map { |message| message[:basis] })
+      expect(client.trace(trace_id: recalled[:traces].first[:trace_id])[:found]).to be true
+      expect(client.store).to equal(cached)
+      rows = Legion::Data::Model::Local::Memory::Trace.on(database: db)
+      expect(rows.count).to eq(3)
+      expect(rows.where(trace_id: pending[:trace_id]).count).to eq(0)
+      expect(rows.where(trace_id: deleted[:trace_id]).count).to eq(0)
+      expect(views.last.count).to eq(2)
+      expect(cached.pending_changes?).to be true
+      expect(rows.where(trace_id: first[:trace_id]).count).to eq(1)
+    end
+
+    it 'does not publish another agent partition into the warm client' do
+      client = Legion::Extensions::Agentic::Memory::Trace::Client.new
+      cached = client.store
+      expect(described_class.before_compact(session: session, agent_id: 'agent-1')).to include(success: true, saved: 2)
+      expect(cached.count).to eq(0)
+      expect(client.retrieve_by_domain(domain_tag: 'pre_compact')[:traces]).to eq([])
+      expect(client.retrieve_by_domain(domain_tag: 'pre_compact', agent_id: 'agent-1')[:traces].size).to eq(2)
+    end
+
+    it 'does not claim saves or publish while the owning outer transaction is still pending' do
+      apollo = class_double('Apollo', ingest: true)
+      db.transaction do
+        expect(described_class.before_compact(session: session, agent_id: 'agent-1', apollo: apollo))
+          .to include(success: false, reason: :persistence_failed, saved: 0)
+        expect(apollo).not_to have_received(:ingest)
+      end
+      expect(Legion::Data::Model::Local::Memory::Trace.on(database: db).count).to eq(2)
+      expect(described_class.before_compact(session: session, agent_id: 'agent-1')).to include(success: true, saved: 0)
+    end
+
+    it 'reports unavailable local storage without falling back to the shared store' do
+      allow(Legion::Extensions::Agentic::Memory::Trace).to receive(:local_database).and_return(nil)
+      allow(Legion::Extensions::Agentic::Memory::Trace).to receive(:shared_store)
+      expect(described_class.before_compact(session: session, agent_id: 'agent-1'))
+        .to include(success: false, reason: :persistence_failed, saved: 0)
+      expect(Legion::Extensions::Agentic::Memory::Trace).not_to have_received(:shared_store)
     end
   end
 end
