@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.23] - 2026-12-30
+
+### Fixed
+- Preserve explicit schema-2 evidence ancestry through cold reads and count overlapping original sources once. Keep schema-1 writing as the default and reject unsupported downgrades.
+- Retain original message attribution in derived compaction traces, reconcile stable session retries, and acknowledge saved summaries only after a successful local flush.
+- Persist nullable source-agent identity through the existing local migration and trace codec. Keep legacy rows unknown.
+
 ## [0.2.22] - 2026-12-26
 
 ### Fixed

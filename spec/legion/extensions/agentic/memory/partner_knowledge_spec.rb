@@ -35,6 +35,80 @@ RSpec.describe Legion::Extensions::Agentic::Memory::PartnerKnowledge do
 
   private :token, :observe, :review, :recall, :round_trip
 
+  describe 'source-preserving schema 2' do
+    let(:inference) { claim.merge(source: 'inferred', confidence: 0.8) }
+    let(:basis) { [%w[accepted_turn event-1 revision-1]] }
+
+    def sourced(prior, event:, roots:, chat: token("chat #{event}"), **metadata)
+      described_class.observe(state: prior, scope: scope, turn: { concepts: [inference] }, schema: 2,
+                              evidence_id: token(event), conversation: chat, basis: roots,
+                              occurred_at: '2026-12-01T10:00:00Z', speaker: 'speaker-1', **metadata)
+    end
+
+    it 'retains the original occurrence through relays, cold reads and changed recall' do
+      original = sourced(nil, event: 1, roots: basis)
+      relayed = sourced(round_trip(original), event: 2, roots: [%w[accepted_turn event-1 revision-2]],
+                        occurred_at: '2026-12-02T10:00:00Z', speaker: 'relay')
+      expect(relayed[:entries].first[:evidence]).to eq(original[:entries].first[:evidence])
+      view = review(round_trip(relayed))
+      expect(view[:facts]).to be_empty
+      expect(view[:hypotheses].first).to include(evidence_ids: [token(1)], evidence: original[:entries].first[:evidence])
+      expect(described_class.hypotheses(state: relayed, scope: scope, conversation: token('chat 2'),
+                                        turn: { input_id: token(2), relevant_ids: [] })).to eq([])
+      third = sourced(relayed, event: 3, roots: [%w[accepted_turn event-3 revision-1]])
+      stored = round_trip(third)
+      id = stored[:entries].first[:id]
+      expect(review(stored)[:facts].first[:evidence_ids]).to eq([token(1), token(3)])
+      expect(recall(stored, relevant_ids: [id]).first[:evidence].first[:basis]).to eq(basis)
+      expect(recall(stored, relevant_ids: [])).to eq([])
+      expect(round_trip(third)).to eq(stored)
+      %w[assistant tool dream].each do |role|
+        rejected = sourced(stored, event: 4, roots: basis, turn: { role: role, concepts: [inference] })
+        expect(rejected).to eq(stored)
+      end
+    end
+
+    it 'collapses transitive root overlaps and never corroborates unknown ancestry' do
+      first = sourced(nil, event: 1, roots: basis)
+      second_basis = [%w[accepted_turn event-2 revision-1]]
+      second = sourced(first, event: 2, roots: second_basis)
+      joined = sourced(second, event: 3, roots: basis + second_basis)
+      expect(review(round_trip(joined))[:facts]).to be_empty
+      expect(review(joined)[:hypotheses].first[:evidence_ids]).to eq([token(1)])
+      unknown = sourced(nil, event: 1, roots: [])
+      unknown = sourced(unknown, event: 2, roots: [])
+      expect(review(unknown)[:hypotheses].first[:evidence_ids]).to eq([])
+      expect(review(unknown)[:facts]).to be_empty
+    end
+
+    it 'retains the earlier roots when a conversation supplies another occurrence' do
+      first = sourced(nil, event: 1, roots: basis)
+      second = sourced(first, event: 2, chat: token('chat 1'), roots: [%w[chat event-2 revision-1]])
+      repeated = sourced(round_trip(second), event: 3, roots: basis)
+      expect(review(repeated)[:facts]).to be_empty
+      expect(review(repeated)[:hypotheses].first[:evidence_ids]).to eq([token(1)])
+      expect(second[:entries].first[:evidence].first[:basis]).to include(*basis)
+    end
+
+    it 'keeps default v1 bytes, preserves IDs on conversion and refuses malformed or downgraded state' do
+      old = round_trip(state)
+      expect(old[:schema]).to eq(1)
+      converted = described_class.observe(state: old, scope: scope, turn: {}, evidence_id: token(2), conversation: other, schema: 2)
+      expect(converted.except(:schema, :entries)).to eq(old.except(:schema, :entries))
+      expect(converted[:entries].first.except(:evidence)).to eq(old[:entries].first.except(:evidence))
+      expect(converted[:entries].first[:evidence]).to eq(old[:entries].first[:evidence].map { |item| item.merge(basis: [], occurred_at: nil, speaker: nil) })
+      expect(described_class.valid?(state: round_trip(converted), scope: scope)).to be true
+      expect(described_class.valid?(state: converted.merge(schema: 1), scope: scope)).to be false
+      [false, basis + basis, [%w[kind incomplete]], [%W[bad\nkind ref rev]], [['kind', 'x' * 321, 'rev']]].each do |roots|
+        expect { sourced(converted, event: 3, roots: roots) }.to raise_error(described_class::InvalidState)
+      end
+      expect do
+        described_class.observe(state: converted, scope: scope, turn: {}, evidence_id: token(3), conversation: other, schema: 1)
+      end.to raise_error(described_class::InvalidState)
+      expect(round_trip(state)).to eq(old)
+    end
+  end
+
   describe 'source-bound work' do
     let(:work) { claim.merge(kind: 'need', topic: 'Rehearsal', value: 'Checklist for each rehearsal') }
     let(:requirement) { { source: 'venue and safety manuals', scope: 'item', references: %w[venue.md safety.md] } }

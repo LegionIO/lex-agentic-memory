@@ -11,14 +11,29 @@ module Legion
 
             private
 
-            def working_copy(state, scope)
+            def working_copy(state, scope, schema: nil)
               unless valid_snapshot?(state, scope)
                 raise Legion::Extensions::Agentic::Memory::PartnerKnowledge::InvalidState, 'invalid partner knowledge scope or state'
               end
 
-              return copy(state) if state
+              schema = state ? state[:schema] : Legion::Extensions::Agentic::Memory::PartnerKnowledge::SCHEMA if schema.nil?
+              unless schema.is_a?(Integer) && Legion::Extensions::Agentic::Memory::PartnerKnowledge::SUPPORTED_SCHEMAS.include?(schema) &&
+                     !(state && state[:schema] == 2 && schema == 1)
+                raise Legion::Extensions::Agentic::Memory::PartnerKnowledge::InvalidState, 'unsupported partner evidence schema'
+              end
 
-              { schema: Legion::Extensions::Agentic::Memory::PartnerKnowledge::SCHEMA, scope: scope.dup,
+              if state
+                draft = copy(state)
+                if draft[:schema] == 1 && schema == 2
+                  draft[:entries].each do |row|
+                    row[:evidence].each { |item| item.merge!(basis: [], occurred_at: nil, speaker: nil) }
+                  end
+                  draft[:schema] = 2
+                end
+                return draft
+              end
+
+              { schema: schema, scope: scope.dup,
                 entries: [], episodes: [], seen: [], vetoes: [] }
             end
 
@@ -37,7 +52,8 @@ module Legion
               end
             end
 
-            def reduce(state, turn, token, conversation, held_ids:, &)
+            def reduce(state, turn, token, conversation, held_ids:, basis: nil, occurred_at: nil, speaker: nil, &)
+              provenance = source_provenance!(schema: state[:schema], basis: basis, occurred_at: occurred_at, speaker: speaker)
               return state unless usable_turn?(turn) && digest?(token) && digest?(conversation)
               return state if replay?(state, token)
 
@@ -51,7 +67,8 @@ module Legion
               applied = concepts.filter_map do |concept|
                 next if copied_label?(concept, turn[:content])
 
-                apply_concept(state:, input: concept, token:, conversation:, policy:, held:, &)
+                apply_concept(state: state, input: concept, token: token, conversation: conversation, policy: policy, held: held,
+                              basis: provenance[:basis], occurred_at: occurred_at, speaker: speaker, &)
               end
               mentioned = mentioned_ids(turn) - held_ids
               current = state[:entries].map { |row| row[:id] }
@@ -65,6 +82,13 @@ module Legion
               end
               trim(state, policy:, held:)
               state
+            end
+
+            def source_provenance!(schema:, basis:, occurred_at:, speaker:)
+              provenance = { basis: basis.nil? ? [] : basis, occurred_at: occurred_at, speaker: speaker }
+              raise Legion::Extensions::Agentic::Memory::PartnerKnowledge::InvalidState, 'invalid source lineage' if schema == 2 && !provenance?(provenance)
+
+              provenance
             end
 
             def copied_label?(concept, text)
@@ -122,12 +146,14 @@ module Legion
 
             def direct_change?(concept) = direct?(concept) && %w[assert correct].include?(concept[:action])
 
-            def apply_concept(state:, input:, token:, conversation:, policy:, held:, **, &)
+            # Carry trusted source fields separately from interpreted concepts.
+            def apply_concept(state:, input:, token:, conversation:, policy:, held:, basis:, occurred_at:, speaker:, **, &) # rubocop:disable Metrics/ParameterLists
               concept = normalize_concept(input, policy: policy)
               return unless concept
               return if protected_claim?(state, concept, held)
 
               evidence = { id: token, conversation: conversation, source: concept[:source], confidence: concept[:confidence].to_f }
+              evidence.merge!(basis: copy(basis), occurred_at: copy(occurred_at), speaker: copy(speaker)) if state[:schema] == 2
               if concept[:action] == 'assert'
                 return if held.size >= policy[:max_entries]
                 return unless valid_claim?(concept)
@@ -348,8 +374,13 @@ module Legion
             # Repetition inside one conversation can clarify a claim but cannot
             # give it a second independent vote.
             def support(state:, row:, evidence:, cues:, policy:, **)
+              if state[:schema] == 2 && retain_source!(row: row, evidence: evidence, policy: policy)
+                row[:last] = evidence[:id]
+                return row[:id]
+              end
               existing = row[:evidence].find { |item| item[:conversation] == evidence[:conversation] }
-              strongest = [existing, evidence].compact.max_by { |item| evidence_rank(evidence: item, policy: policy) }
+              strongest = [existing, evidence].compact.max_by { |item| evidence_rank(evidence: item, policy: policy, schema: state[:schema]) }
+              merge_lineage!(strongest: strongest, existing: existing, evidence: evidence) if state[:schema] == 2 && existing
               if strongest.equal?(evidence)
                 row[:evidence].delete(existing)
                 row[:evidence] << evidence
@@ -361,17 +392,68 @@ module Legion
               row[:id]
             end
 
+            def retain_source!(row:, evidence:, policy:)
+              roots = evidence[:basis].map { |tuple| tuple.first(2) }
+              original = row[:evidence].find { |item| item[:basis].map { |tuple| tuple.first(2) }.intersect?(roots) }
+              if original
+                evidence.merge!(copy(original.slice(:occurred_at, :speaker)))
+                retained = row[:evidence].flat_map { |item| item[:basis] }
+                evidence[:basis] = evidence[:basis].map do |tuple|
+                  copy(retained.find { |prior| prior.first(2) == tuple.first(2) } || tuple)
+                end
+              end
+              repeated = row[:evidence].find { |item| roots.any? && (roots - item[:basis].map { |tuple| tuple.first(2) }).empty? }
+              return false unless repeated
+
+              stronger = (evidence_rank(evidence: evidence, policy: policy, schema: 2) <=> evidence_rank(evidence: repeated, policy: policy, schema: 2)) == 1
+              repeated.merge!(evidence.slice(:source, :confidence)) if stronger
+              true
+            end
+
+            def merge_lineage!(strongest:, existing:, evidence:)
+              roots = (existing[:basis] + evidence[:basis]).uniq { |tuple| tuple.first(2) }
+              if roots.size > Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EVIDENCE
+                raise Legion::Extensions::Agentic::Memory::PartnerKnowledge::InvalidState, 'conversation lineage exceeds evidence bound'
+              end
+
+              strongest[:basis] = copy(roots)
+            end
+
             # Direct evidence retains its precedence for corrections. A tentative
             # assertion cannot displace an independent vote that qualifies now.
-            def evidence_rank(evidence:, policy:, **)
+            def evidence_rank(evidence:, policy:, schema:, **)
+              return [0, evidence[:confidence]] if schema == 2 && evidence[:basis].empty?
+
               return [2, evidence[:confidence]] if direct?(evidence)
-              return [1, evidence[:confidence]] if qualifying_inference?(evidence: evidence, policy: policy)
+              return [1, evidence[:confidence]] if qualifying_inference?(evidence: evidence, policy: policy, schema: schema)
 
               [0, evidence[:confidence]]
             end
 
-            def qualifying_inference?(evidence:, policy:, **)
-              evidence[:source] == 'inferred' && evidence[:confidence] >= policy[:support_threshold]
+            def qualifying_inference?(evidence:, policy:, schema:, **)
+              (schema == 1 || evidence[:basis].any?) && evidence[:source] == 'inferred' && evidence[:confidence] >= policy[:support_threshold]
+            end
+
+            def independent_evidence(row:, policy:, schema:)
+              return row[:evidence] if schema == 1
+
+              components = []
+              row[:evidence].each do |item|
+                roots = item[:basis].map { |tuple| tuple.first(2) }
+                next if roots.empty?
+
+                joined, separate = components.partition do |group|
+                  group.any? do |prior|
+                    prior[:conversation] == item[:conversation] || prior[:basis].map { |tuple| tuple.first(2) }.intersect?(roots)
+                  end
+                end
+                components = separate + [joined.flatten(1) + [item]]
+              end
+              components.map do |group|
+                row[:evidence].select { |item| group.include?(item) }.max_by do |item|
+                  evidence_rank(evidence: item, policy: policy, schema: schema)
+                end
+              end
             end
 
             def veto_id(state, row)
@@ -394,7 +476,7 @@ module Legion
               window = state[:seen].last(policy[:inference_window])
               (state[:entries] - held).each do |row|
                 [row[:evidence].size - policy[:max_evidence], 0].max.times do
-                  row[:evidence].delete(row[:evidence].min_by { |item| evidence_rank(evidence: item, policy: policy) })
+                  row[:evidence].delete(row[:evidence].min_by { |item| evidence_rank(evidence: item, policy: policy, schema: state[:schema]) })
                 end
                 retire(state, row, veto: false) unless explicit?(row) || window.include?(row[:last])
               end

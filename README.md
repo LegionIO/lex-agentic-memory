@@ -123,6 +123,31 @@ Established inferred needs and opportunities expose `support_ids` for the
 independent observations that meet the current `support_threshold`. The
 `evidence_ids` list still includes tentative observations for withdrawal. These
 selections are recomputed on read and require no snapshot changes.
+Schema 1 remains the default writer. This release also reads and explicitly
+writes schema 2, where each evidence item retains `basis`, `occurred_at` and
+`speaker`. Supply these as trusted `observe` or `feedback` keywords, outside
+the interpreted turn. A basis contains up to six original source tuples
+`[source_kind, origin_ref, source_revision]`; references are opaque data.
+Unknown ancestry is `[]` with unknown occurrence time and speaker left nil.
+It supplies no independent vote. Shared original roots or a shared
+conversation count once, including transitive overlaps; a revised source
+or another interpretation does not create another witness. The ordinary
+review, recall, recent and hypothesis results expose the retained evidence.
+
+```ruby
+context[:knowledge] = Legion::Extensions::Agentic::Memory::PartnerKnowledge.observe(
+  state: context[:knowledge], turn: interpreted_turn, scope: scope,
+  evidence_id: event_digest, conversation: conversation_digest, schema: 2,
+  basis: [['accepted_turn', 'event-1', 'revision-1']],
+  occurred_at: '2026-12-01T10:00:00Z', speaker: 'speaker-1'
+)
+```
+
+Deploy this preserving reader before enabling any schema-2 producer.
+Conversion preserves existing identities and marks historical ancestry
+unknown. The preceding v1-only reader rejects v2 evidence. Once v2 has
+been written, this release is the minimum compatible rollback reader;
+do not restore the preceding reader or rewrite historical state.
 Conflicting values stay out of decisions until clarified. The scores
 describe extraction confidence, without granting permission to act.
 
@@ -421,6 +446,34 @@ SQLite connection and invalidates the previous decay measurement. It loads
 only rows already in the selected file. A stale view with uncommitted changes
 or an explicitly supplied store stays pinned. Its client reports a storage
 failure while the original handle is unavailable.
+
+## Local compaction
+
+The existing `chat.pre_compact`, `context.pre_compact` and
+`conversation.pre_compact` hooks save categorized semantic summaries under
+the native `pre_compact.enabled` setting and existing partition controls.
+Each summary is a `derived_summary`, retaining original message `basis`,
+`speaker` and `occurred_at`, plus a separate processing `saved_at`. A role
+label remains `role`; it never supplies an absent speaker. Missing stable
+source metadata remains unknown. A stored interpretation supplies no new
+independent evidence.
+
+`Extractor.extract(transcript)` retains its category-to-string-array
+result. `with_sources: true` returns attributed entries. The compaction
+response retains its legacy `summary` and adds explicit `sources` for
+inspection. A stable original session ID makes exact repeated entries
+no-ops, including across cold reads. A conflicting saved entry is refused.
+Only an acknowledged write followed by a successful local flush counts as
+saved; a conflict or false flush returns `success: false`,
+`reason: :persistence_failed`, `saved: 0`. No automatic write retry occurs.
+Apollo promotion keeps its existing controls and marks summaries as
+inferences while passing source-bearing material as `raw_content`. Equal
+text may still deduplicate at Apollo; local traces retain distinct sources.
+
+Run the normal local migrations before enabling this release. The additive
+nullable `source_agent_id` column preserves source-agent identity after
+restart. Old rows remain NULL; old narrow updates preserve the added field.
+A missing column fails through the native persistence path.
 
 ## Settings
 

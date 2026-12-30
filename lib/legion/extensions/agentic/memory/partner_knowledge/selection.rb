@@ -15,13 +15,18 @@ module Legion
               return result unless state
 
               result[:episodes] = state[:episodes].reverse
+              if state[:schema] == 2
+                result[:episodes] = result[:episodes].map do |episode|
+                  episode.merge(evidence: state[:entries].flat_map { |row| row[:evidence] }.select { |item| item[:id] == episode[:id] })
+                end
+              end
               work_kinds = %w[need opportunity]
               groups = state[:entries].group_by { |row| topic_key(row) }
               state[:entries].reverse_each do |row|
                 siblings = groups.fetch(topic_key(row))
-                item = describe_entry(row, policy: policy)
-                support = qualifying_ids(row: row, policy: policy)
-                established = siblings.one? && established?(row: row, policy: policy, support: support)
+                item = describe_entry(row, policy: policy, schema: state[:schema])
+                support = qualifying_ids(row: row, policy: policy, schema: state[:schema])
+                established = siblings.one? && established?(row: row, policy: policy, support: support, schema: state[:schema])
                 if established
                   item.merge!(row.slice(:approach), requirements_for(row))
                   # Executive can require more independent support than Memory.
@@ -36,24 +41,30 @@ module Legion
               result
             end
 
-            def established?(row:, policy:, support:, **)
+            def established?(row:, policy:, support:, schema:, **)
               # An inference must never override a direct statement, even if
               # the operator requires stronger confidence to use it as a fact.
               return support.size >= policy[:support_count] unless explicit?(row)
 
-              row[:evidence].any? { |item| direct?(item) && item[:confidence] >= policy[:direct_threshold] }
+              independent_evidence(row: row, policy: policy, schema: schema).any? do |item|
+                direct?(item) && item[:confidence] >= policy[:direct_threshold]
+              end
             end
 
-            def qualifying_ids(row:, policy:, **)
-              row[:evidence].filter_map { |item| item[:id] if qualifying_inference?(evidence: item, policy: policy) }
+            def qualifying_ids(row:, policy:, schema:, **)
+              independent_evidence(row: row, policy: policy, schema: schema).filter_map do |item|
+                item[:id] if qualifying_inference?(evidence: item, policy: policy, schema: schema)
+              end
             end
 
-            def describe_entry(row, policy:)
-              strongest = row[:evidence].max_by { |item| evidence_rank(evidence: item, policy: policy) }
-              row.slice(:id, :kind, :scope, :topic, :value, :cues).merge(
+            def describe_entry(row, policy:, schema:)
+              strongest = row[:evidence].max_by { |item| evidence_rank(evidence: item, policy: policy, schema: schema) }
+              result = row.slice(:id, :kind, :scope, :topic, :value, :cues).merge(
                 source: strongest[:source], confidence: strongest[:confidence],
-                evidence_ids: row[:evidence].map { |item| item[:id] }
+                evidence_ids: independent_evidence(row: row, policy: policy, schema: schema).map { |item| item[:id] }
               )
+              result[:evidence] = row[:evidence] if schema == 2
+              result
             end
 
             def mentioned_ids(turn)
@@ -99,8 +110,20 @@ module Legion
               state[:entries].filter_map do |row|
                 next unless row[:last] == token && episode[:fact_ids].include?(row[:id])
 
-                supported = row[:evidence].any? { |event| event[:id] == token && event[:conversation] == episode[:conversation] }
+                policy = Legion::Extensions::Agentic::Memory.settings[:partner_knowledge]
+                supported = independent_evidence(row: row, policy: policy, schema: state[:schema]).any? do |event|
+                  event[:id] == token && event[:conversation] == episode[:conversation]
+                end
+                supported = fresh_source?(row: row, token: token) if supported && state[:schema] == 2
                 row[:id] if supported
+              end
+            end
+
+            def fresh_source?(row:, token:)
+              event = row[:evidence].find { |item| item[:id] == token }
+              roots = event[:basis].map { |tuple| tuple.first(2) }
+              row[:evidence].none? do |prior|
+                prior[:id] != token && prior[:basis].map { |tuple| tuple.first(2) }.intersect?(roots)
               end
             end
 

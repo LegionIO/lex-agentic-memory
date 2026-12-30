@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
-require 'securerandom'
 require 'time'
+require 'digest/sha2'
+require 'legion/json'
 require 'legion/logging'
 require 'legion/extensions/agentic/memory/trace'
 require 'legion/extensions/agentic/memory/consolidation/helpers/extractor'
@@ -19,31 +20,47 @@ module Legion
                 agent_id = Legion::Extensions::Agentic::Memory.settings[:agent_id] if agent_id.nil?
                 Legion::Extensions::Agentic::Memory::Validation.identifier!(value: agent_id, name: :agent_id)
                 summary = Legion::Extensions::Agentic::Memory::Consolidation::Helpers::Extractor.extract(session)
-                saved = persist_summary(summary, session: session, agent_id: agent_id, store: store)
-                promote_summary(summary, agent_id: agent_id, apollo: apollo)
+                entries = Legion::Extensions::Agentic::Memory::Consolidation::Helpers::Extractor.extract(session, with_sources: true)
+                saved = persist_summary(entries, session: session, agent_id: agent_id, store: store)
+                return { success: false, reason: :persistence_failed, saved: 0, summary: summary } if saved == false
 
-                { success: true, agent_id: agent_id, saved: saved, summary: summary }
+                promote_summary(entries, agent_id: agent_id, apollo: apollo)
+
+                { success: true, agent_id: agent_id, saved: saved, summary: summary, sources: entries }
               rescue IOError, Sequel::Error, SystemCallError, Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                  level: :warn, operation: :memory_pre_compact)
-                { success: false, reason: :error }
+                { success: false, reason: :persistence_failed, saved: 0 }
               end
 
               private
 
               def persist_summary(summary, session:, agent_id:, store:)
                 memory_store = store || Legion::Extensions::Agentic::Memory::Trace.shared_store
-                return 0 unless store || memory_store.partition_id == agent_id.to_s
+                return false unless store || memory_store.partition_id == agent_id.to_s
 
-                saved = 0
-                summary.each do |category, entries|
-                  entries.each do |entry|
-                    trace = trace_for(category, entry, session: session, agent_id: agent_id)
-                    saved += 1 if memory_store.write_trace(trace: trace) == trace[:trace_id]
-                  end
+                traces = summary.flat_map do |category, entries|
+                  entries.map { |entry| trace_for(category, entry, session: session, agent_id: agent_id) }
                 end
-                memory_store.flush
-                saved
+                pending = traces.reject do |trace|
+                  next false unless session_id(session)
+
+                  stored = memory_store.trace(trace_id: trace[:trace_id])
+                  next false unless stored
+
+                  unless stored[:origin] == :derived_summary && stored[:source_agent_id].to_s == trace[:source_agent_id].to_s &&
+                         stored[:content_payload].except(:saved_at) == trace[:content_payload].except(:saved_at)
+                    return false
+                  end
+
+                  true
+                end
+                pending.each do |trace|
+                  return false unless memory_store.write_trace(trace: trace) == trace[:trace_id]
+                end
+                return false unless memory_store.flush == true
+
+                pending.size
               end
 
               def promote_summary(summary, agent_id:, apollo:)
@@ -53,9 +70,12 @@ module Legion
                 summary.each do |category, entries|
                   entries.each do |entry|
                     writer.ingest(
-                      content:        entry,
+                      content:        entry[:text],
                       tags:           ['pre_compact', category.to_s, "agent:#{agent_id}"],
-                      source_channel: 'memory_pre_compact'
+                      source_channel: 'memory_pre_compact',
+                      is_inference:   true,
+                      source_agent:   agent_id,
+                      raw_content:    Legion::JSON.dump(entry.merge(origin: :derived_summary))
                     )
                   end
                 end
@@ -65,18 +85,29 @@ module Legion
               end
 
               def trace_for(category, entry, session:, agent_id:)
-                Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(
+                original_session = session_id(session)
+                trace = Legion::Extensions::Agentic::Memory::Trace::Helpers::Trace.new_trace(
                   type:            :semantic,
                   content_payload: {
-                    category:   category,
-                    text:       entry,
-                    session_id: session_id(session),
-                    saved_at:   Time.now.utc.iso8601
-                  },
+                    category:    category.to_s,
+                    text:        entry[:text],
+                    session_id:  original_session,
+                    basis:       entry[:basis],
+                    occurred_at: entry[:occurred_at],
+                    speaker:     entry[:speaker],
+                    saved_at:    Time.now.utc.iso8601
+                  }.merge(entry.slice(:role)),
                   domain_tags:     ['pre_compact', category.to_s],
                   source_agent_id: agent_id,
-                  partition_id:    agent_id
+                  partition_id:    agent_id,
+                  origin:          :derived_summary
                 )
+                if original_session
+                  trace[:trace_id] = Digest::SHA256.hexdigest(Legion::JSON.dump(
+                                                                ['pre_compact', agent_id.to_s, original_session, category.to_s, entry[:basis], entry[:text]]
+                                                              ))
+                end
+                trace
               end
 
               def session_id(session)
@@ -84,7 +115,7 @@ module Legion
                 return session[:id] if session.is_a?(Hash) && session.key?(:id)
                 return session['id'] if session.is_a?(Hash)
 
-                SecureRandom.uuid
+                nil
               end
             end
           end

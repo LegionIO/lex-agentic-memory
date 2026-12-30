@@ -2,6 +2,8 @@
 
 require 'digest/sha2'
 require 'legion/json'
+require 'date'
+require 'legion/extensions/agentic/memory/trace/helpers/trace_scope'
 
 module Legion
   module Extensions
@@ -11,6 +13,7 @@ module Legion
           # A scope is supplied by the trusted caller. It binds one agent, one
           # verified person and one context. No profile is kept by this class.
           SCHEMA = 1
+          SUPPORTED_SCHEMAS = [1, 2].freeze
           MAX_ENTRIES = 48
           MAX_EVIDENCE = 6
           MAX_EPISODES = 24
@@ -85,12 +88,12 @@ module Legion
               return false unless digest?(scope)
               return true if state.nil?
               return false unless fields?(state, %i[schema scope entries episodes seen vetoes])
-              return false unless state[:schema].eql?(Legion::Extensions::Agentic::Memory::PartnerKnowledge::SCHEMA) && state[:scope] == scope
+              return false unless supported_schema?(state[:schema]) && state[:scope] == scope
               return false unless digests?(state[:seen], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_SEEN)
 
               max_entries = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_ENTRIES
               return false unless digests?(state[:vetoes], max_entries)
-              return false unless bounded?(state[:entries], max_entries) { |row| valid_entry?(row, scope) }
+              return false unless bounded?(state[:entries], max_entries) { |row| valid_entry?(row, scope, schema: state[:schema]) }
 
               ids = state[:entries].map { |row| row[:id] }
               return false unless ids.uniq == ids
@@ -100,6 +103,10 @@ module Legion
               return false unless bounded?(state[:episodes], max_episodes) { |event| valid_episode?(event, ids) }
 
               digests?(state[:episodes].map { |event| event[:id] }, max_episodes)
+            end
+
+            def supported_schema?(value)
+              value.is_a?(Integer) && Legion::Extensions::Agentic::Memory::PartnerKnowledge::SUPPORTED_SCHEMAS.include?(value)
             end
 
             def valid_episode?(episode, ids)
@@ -177,7 +184,7 @@ module Legion
               label?(label, limit) && label == label.strip && !canonical(label).match?(%r{[/\\:;?!#]|(?:\A\.|\.\.)})
             end
 
-            def valid_entry?(row, scope)
+            def valid_entry?(row, scope, schema:)
               return false unless entry_fields?(row)
               return false unless Legion::Extensions::Agentic::Memory::PartnerKnowledge::KINDS.include?(row[:kind])
               return false unless Legion::Extensions::Agentic::Memory::PartnerKnowledge::SCOPES.include?(row[:scope])
@@ -185,12 +192,12 @@ module Legion
               return false unless label?(row[:value], Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES) && cues?(row[:cues])
               return false unless digest?(row[:first]) && digest?(row[:last]) && row[:id] == fact_id(row, scope)
 
-              supported_entry?(row)
+              supported_entry?(row, schema: schema)
             end
 
-            def supported_entry?(row)
+            def supported_entry?(row, schema:)
               max_evidence = Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EVIDENCE
-              return false unless bounded?(row[:evidence], max_evidence) { |evidence| valid_evidence?(evidence) }
+              return false unless bounded?(row[:evidence], max_evidence) { |evidence| valid_evidence?(evidence, schema: schema) }
               return false if (row.key?(:approach) || requirements_for(row).any?) && !explicit?(row)
 
               !row[:evidence].empty? &&
@@ -198,10 +205,34 @@ module Legion
                 digests?(row[:evidence].map { |item| item[:conversation] }, max_evidence)
             end
 
-            def valid_evidence?(evidence)
-              fields?(evidence, %i[id conversation source confidence]) &&
+            def valid_evidence?(evidence, schema:)
+              fields = %i[id conversation source confidence]
+              fields += %i[basis occurred_at speaker] if schema == 2
+              fields?(evidence, fields) && (schema == 1 || provenance?(evidence)) &&
                 digest?(evidence[:id]) && digest?(evidence[:conversation]) &&
                 Legion::Extensions::Agentic::Memory::PartnerKnowledge::SOURCES.include?(evidence[:source]) && confidence?(evidence[:confidence])
+            end
+
+            def provenance?(evidence)
+              basis = evidence[:basis]
+              bounded?(basis, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_EVIDENCE) do |tuple|
+                tuple.is_a?(Array) && tuple.size == 3 && tuple.zip([64, 320, 320]).all? { |part, limit| source_reference?(part, limit) }
+              end && basis.uniq == basis && occurrence_time?(evidence[:occurred_at]) &&
+                (evidence[:speaker].nil? || Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: evidence[:speaker]))
+            end
+
+            def source_reference?(value, limit)
+              value.is_a?(String) && value.valid_encoding? && (value.encoding == Encoding::UTF_8 || value.ascii_only?) &&
+                value.bytesize.between?(1, limit) && !value.match?(/\A[[:space:]]*\z/) && !value.match?(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/)
+            end
+
+            def occurrence_time?(value)
+              return true if value.nil?
+              return false unless value.is_a?(String) && value.valid_encoding? && value.ascii_only? &&
+                                  value.match?(/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\z/)
+
+              Date.valid_date?(value[0, 4].to_i, value[5, 2].to_i, value[8, 2].to_i) &&
+                value[11, 2].to_i < 24 && value[14, 2].to_i < 60 && value[17, 2].to_i < 60
             end
 
             def topic_key(row)

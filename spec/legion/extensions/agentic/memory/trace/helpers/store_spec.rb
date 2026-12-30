@@ -314,6 +314,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Store do
         Float    :emotional_intensity, default: 0.0
         String   :domain_tags, text: true
         String   :origin
+        String   :source_agent_id
         String   :storage_tier, default: 'hot'
         DateTime :created_at
         DateTime :last_reinforced

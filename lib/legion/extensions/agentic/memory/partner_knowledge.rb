@@ -29,10 +29,14 @@ module Legion
               label?(value, Legion::Extensions::Agentic::Memory::PartnerKnowledge::MAX_VALUE_BYTES)
             end
 
-            def observe(state:, turn:, evidence_id:, conversation:, scope:, held_ids: [], **)
-              draft = working_copy(state, scope)
+            # Preserve the public keywords and keep trusted provenance explicit.
+            def observe(state:, turn:, evidence_id:, conversation:, scope:, held_ids: [], schema: nil, basis: nil, occurred_at: nil, speaker: nil, **) # rubocop:disable Metrics/ParameterLists
+              draft = working_copy(state, scope, schema: schema)
               unchanged = nil
-              observed = reduce(draft, turn, evidence_id, conversation, held_ids: held_ids) do |id, policy|
+              observed = reduce(
+                draft, turn, evidence_id, conversation, held_ids: held_ids,
+                basis: basis, occurred_at: occurred_at, speaker: speaker
+              ) do |id, policy|
                 next unless block_given? && turn[:concepts].size == 1
 
                 unchanged = id if review_entries(draft, policy: policy)[:facts].any? { |fact| fact[:id] == id }
@@ -44,8 +48,10 @@ module Legion
               result
             end
 
-            def feedback(state:, scope:, id:, outcome:, evidence_id:, replacement: nil, conversation: nil, **context)
-              draft = working_copy(state, scope)
+            # This additive interface retains all supported caller keywords.
+            def feedback(state:, scope:, id:, outcome:, evidence_id:, replacement: nil, conversation: nil, # rubocop:disable Metrics/ParameterLists
+                         schema: nil, basis: nil, occurred_at: nil, speaker: nil, **context)
+              draft = working_copy(state, scope, schema: schema)
               row = draft[:entries].find { |entry| entry[:id] == id }
               action = Legion::Extensions::Agentic::Memory::PartnerKnowledge::Reducer::FEEDBACK[outcome.to_s]
               log.debug { "[memory] operation=partner_feedback matched=#{!row.nil?} action=#{action || :unknown}" }
@@ -63,7 +69,8 @@ module Legion
               conversation ||= digest([scope, 'review'])
               held_ids = context.fetch(:held_ids, [])
               held_ids -= [id] if action == 'forget'
-              copy(reduce(draft, { concepts: [concept] }, evidence_id, conversation, held_ids: held_ids))
+              copy(reduce(draft, { concepts: [concept] }, evidence_id, conversation,
+                          held_ids: held_ids, basis: basis, occurred_at: occurred_at, speaker: speaker))
             end
 
             def forget(state:, scope:, id:, **)
@@ -116,7 +123,9 @@ module Legion
               Legion::Extensions::Agentic::Memory::Validation.partner_knowledge!(partner_knowledge: policy)
               prior = select_entries(state, turn, conversation, limit, mode: :prior, policy: policy)
               log.debug { "[memory] operation=partner_recent returned=#{prior.size}" }
-              copy(prior.map { |row| describe_entry(row, policy: policy).slice(:id, :kind, :scope, :topic, :value, :source) })
+              copy(prior.map do |row|
+                describe_entry(row, policy: policy, schema: state[:schema]).slice(:id, :kind, :scope, :topic, :value, :source, :evidence)
+              end)
             end
           end
         end

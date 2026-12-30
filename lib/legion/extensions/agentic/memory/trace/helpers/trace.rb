@@ -15,7 +15,7 @@ module Legion
             module Trace
               TRACE_TYPES = %i[firmware identity procedural trust semantic episodic sensory].freeze
 
-              ORIGINS = %i[firmware direct_experience mesh_transfer imprint].freeze
+              ORIGINS = %i[firmware direct_experience mesh_transfer imprint derived_summary].freeze
 
               STORAGE_TIERS = %i[hot warm cold erased].freeze
 
