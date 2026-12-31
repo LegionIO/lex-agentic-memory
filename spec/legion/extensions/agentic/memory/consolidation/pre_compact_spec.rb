@@ -113,6 +113,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Consolidation::PreCompact do
       expect(materials).to all(include(content: 'Always retain the source.', is_inference: true,
                                        context: { origin: 'derived_summary', is_inference: true }))
       expect(materials.flat_map(&:keys)).not_to include(:raw_content, :source_agent, :speaker, :occurred_at, :basis)
+      expect(materials.map { |payload| payload[:tags] }).to all(eq(%w[pre_compact preferences]))
       expect(materials.map { |payload| Legion::JSON.load(Legion::JSON.dump(payload[:context])) })
         .to all(eq(origin: 'derived_summary', is_inference: true))
     end

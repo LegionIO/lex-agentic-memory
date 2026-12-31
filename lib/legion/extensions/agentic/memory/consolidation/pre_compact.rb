@@ -24,7 +24,7 @@ module Legion
                 saved = persist_summary(entries, session: session, agent_id: agent_id, store: store)
                 return { success: false, reason: :persistence_failed, saved: 0, summary: summary } if saved == false
 
-                promote_summary(entries, agent_id: agent_id, apollo: apollo)
+                promote_summary(entries, apollo: apollo)
 
                 { success: true, agent_id: agent_id, saved: saved, summary: summary, sources: entries }
               rescue IOError, Sequel::Error, SystemCallError, Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence::WriteConflict => e
@@ -72,7 +72,7 @@ module Legion
                 !store.is_a?(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store) || !store.pending_changes?
               end
 
-              def promote_summary(summary, agent_id:, apollo:)
+              def promote_summary(summary, apollo:)
                 if apollo.nil?
                   log.info '[memory] operation=memory_pre_compact_apollo status=not_requested reason=no_writer'
                   return
@@ -86,7 +86,7 @@ module Legion
                   entries.each do |entry|
                     apollo.ingest(
                       content:        entry[:text],
-                      tags:           ['pre_compact', category.to_s, "agent:#{agent_id}"],
+                      tags:           ['pre_compact', category.to_s],
                       source_channel: 'memory_pre_compact',
                       is_inference:   true,
                       context:        { origin: 'derived_summary', is_inference: true }

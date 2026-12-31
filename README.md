@@ -486,7 +486,8 @@ For an approved project or technical summary, explicitly supply its existing
 Apollo writer. The ordinary text, tags, channel and native audience controls
 remain in effect. Global promotion uses the native `context` Hash, persisted
 as `source_context`, to retain only `origin: 'derived_summary'` and
-`is_inference: true`. Original speaker, time and source references stay in
+`is_inference: true`. Publication tags contain only `pre_compact` and the
+category. Original source agent, speaker, time and source references stay in
 Memory and do not automatically enrich any Apollo payload. Selecting a local
 Apollo writer alone does not establish device-only inference or prevent
 later promotion; its normal settings and input eligibility still apply.

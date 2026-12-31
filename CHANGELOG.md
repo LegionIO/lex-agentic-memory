@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.26] - 2026-12-31
+
+### Fixed
+- Keep the source agent out of tags sent to an explicitly supplied Apollo writer. Local compaction traces retain their source-agent identity.
+
 ## [0.2.25] - 2026-12-30
 
 ### Fixed
