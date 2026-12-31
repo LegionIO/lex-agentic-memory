@@ -28,8 +28,9 @@ module Legion
                 # The host supplies its current, already authorized scope after
                 # discovery. A serialized startup notification carries no authority.
                 def bind_boot!(boot:, **)
-                  @hook_lock.synchronize do
+                  operation, policy = @hook_lock.synchronize do
                     return { success: false, bound: false, reason: :checkpoint_pending } if @pending_boot
+                    return { success: false, bound: false, reason: :lifecycle_busy } if @hook_operation
 
                     detach_hooks
                     @active_boot = nil
@@ -54,19 +55,21 @@ module Legion
                       return { success: true, bound: true, restored: false }
                     end
 
-                    result = activate_boot(boot: current, policy: policy)
-                    return { success: false, bound: false, reason: result[:reason] } unless @active_boot
-
-                    @last_boot = current
-                    { success: true, bound: true, restored: result&.fetch(:success) == true }
+                    @hook_operation = { kind: :restore, boot: current }.freeze
+                    [@hook_operation, policy]
                   end
+                  result = activate_boot(operation: operation, policy: policy)
+                  bound = @hook_lock.synchronize { @active_boot.equal?(operation[:boot]) }
+                  return { success: false, bound: false, reason: result&.fetch(:reason, :binding_changed) } unless bound
+
+                  { success: true, bound: true, restored: result&.fetch(:success) == true }
                 end
 
                 # Event-only integrations opt in explicitly with their trusted
                 # bus. A managed boot and a pending drain cannot be replaced.
                 def register_hooks(events:, **)
                   @hook_lock.synchronize do
-                    return false if @pending_boot || @active_boot&.key?(:generation)
+                    return false if @pending_boot || @hook_operation || @active_boot&.key?(:generation)
 
                     detach_hooks
                     @active_boot = nil
@@ -74,12 +77,12 @@ module Legion
                     registration = {}
                     @hooks = registration
                     registration['gaia.started'] = events.on('gaia.started') do |event|
-                      dispatch_hook(registration: registration) { |config| bind_event_agent(event: event, config: config) }
+                      dispatch_hook(registration: registration) { |config| bind_event_agent(event: event, config: config, registration: registration) }
                     end
                     registration['service.shutting_down'] = events.on('service.shutting_down') do |event|
                       next if event[:checkpoint_deferred] == true
 
-                      dispatch_hook(registration: registration) { |config| save_bound_agent(event: event, config: config) }
+                      dispatch_hook(registration: registration) { |config| save_bound_agent(event: event, config: config, registration: registration) }
                     end
                     true
                   end
@@ -90,12 +93,15 @@ module Legion
                 def prepare_checkpoint(boot: nil, **)
                   @hook_lock.synchronize do
                     return true if @pending_boot
-                    return false unless @active_boot
 
-                    if @active_boot.key?(:generation)
+                    current = @active_boot
+                    current ||= @hook_operation[:boot] if @hook_operation&.fetch(:kind) == :restore
+                    return false unless current
+
+                    if current.key?(:generation)
                       return false unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_host_boot?(boot: boot)
-                      return false unless @active_boot[:generation].equal?(boot[:generation])
-                      return false unless @active_boot[:agent_id] == boot[:agent_id]
+                      return false unless current[:generation].equal?(boot[:generation])
+                      return false unless current[:agent_id] == boot[:agent_id]
                     elsif boot
                       return false
                     end
@@ -104,29 +110,33 @@ module Legion
                     Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
                     return false unless config[:snapshot][:enabled] && config[:snapshot][:auto_save_on_shutdown]
 
-                    @pending_boot = @active_boot
+                    @pending_boot = current
                     true
                   end
                 end
 
                 def checkpoint_after_drain(**)
-                  @hook_lock.synchronize do
+                  operation, save = @hook_lock.synchronize do
+                    return { success: false, reason: :lifecycle_busy } if @hook_operation
                     return { success: true } unless @pending_boot
 
                     config = Legion::Extensions::Agentic::Memory.settings
                     Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
-                    policy = config[:snapshot]
-                    if policy[:enabled] && policy[:auto_save_on_shutdown]
-                      result = save_snapshot(agent_id: @pending_boot[:agent_id], runtime: true)
-                      return { success: false, reason: :checkpoint_not_acknowledged } unless result.is_a?(Hash)
-                      return result unless result[:success] == true
-                    end
-                    @retired_generation = @pending_boot[:generation] if @pending_boot.key?(:generation)
-                    @last_boot = nil if @last_boot.equal?(@pending_boot)
-                    @active_boot = nil if @active_boot == @pending_boot
-                    @pending_boot = nil
+                    save = @active_boot.equal?(@pending_boot) && config[:snapshot][:enabled] && config[:snapshot][:auto_save_on_shutdown]
+                    @hook_operation = { kind: :save, boot: @pending_boot }.freeze
+                    [@hook_operation, save]
+                  end
+                  if save
+                    result = save_snapshot(agent_id: operation[:boot][:agent_id], runtime: true)
+                    return { success: false, reason: :checkpoint_not_acknowledged } unless result.is_a?(Hash)
+                    return result unless result[:success] == true
+                  end
+                  @hook_lock.synchronize do
+                    retire_boot!(boot: operation[:boot])
                     { success: true }
                   end
+                ensure
+                  @hook_lock.synchronize { @hook_operation = nil if operation && @hook_operation.equal?(operation) }
                 end
 
                 def save_snapshot(agent_id:, runtime: false, **)
@@ -220,13 +230,14 @@ module Legion
                 private
 
                 def dispatch_hook(registration:)
-                  @hook_lock.synchronize do
-                    next unless @hooks.equal?(registration)
+                  config = @hook_lock.synchronize do
+                    return unless @hooks.equal?(registration)
 
                     config = Legion::Extensions::Agentic::Memory.settings
                     Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
-                    yield config
+                    config
                   end
+                  yield config
                 end
 
                 def detach_hooks
@@ -235,20 +246,29 @@ module Legion
                   @event_bus = nil
                 end
 
-                def bind_event_agent(event:, config:)
-                  return { success: false, reason: :checkpoint_pending } if @pending_boot
+                def bind_event_agent(event:, config:, registration:)
+                  operation = @hook_lock.synchronize do
+                    return unless @hooks.equal?(registration)
+                    return { success: false, reason: :checkpoint_pending } if @pending_boot
+                    return { success: false, reason: :lifecycle_busy } if @hook_operation
 
-                  id = event.fetch(:agent_id, config[:agent_id])
-                  valid = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: id)
-                  boot = { agent_id: id.to_s.dup.freeze }.freeze if valid && config[:snapshot][:enabled]
-                  return { success: false, reason: :already_bound } if boot && boot == @active_boot
+                    id = event.fetch(:agent_id, config[:agent_id])
+                    valid = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: id)
+                    boot = { agent_id: id.to_s.dup.freeze }.freeze if valid && config[:snapshot][:enabled]
+                    return { success: false, reason: :already_bound } if boot && boot == @active_boot
 
-                  @active_boot = nil
-                  activate_boot(boot: boot, policy: config[:snapshot]) if boot
+                    @active_boot = nil
+                    return unless boot
+
+                    @hook_operation = { kind: :restore, boot: boot }.freeze
+                  end
+                  activate_boot(operation: operation, policy: config[:snapshot])
                 end
 
                 # Never arm a future save over unreadable recovery state.
-                def activate_boot(boot:, policy:)
+                def activate_boot(operation:, policy:)
+                  accepted = false
+                  boot = operation[:boot]
                   if policy[:auto_restore_on_boot]
                     result = restore_snapshot(agent_id: boot[:agent_id], runtime: true)
                     return { success: false, reason: :restore_not_acknowledged } unless result.is_a?(Hash)
@@ -256,19 +276,50 @@ module Legion
                     skipped = result[:success] == false && %i[no_snapshot existing_state].include?(result[:reason])
                     return result unless result[:success] == true || skipped
                   end
-                  @active_boot = boot
+                  accepted = true
                   result
+                ensure
+                  @hook_lock.synchronize do
+                    if @hook_operation.equal?(operation)
+                      if accepted
+                        @active_boot = boot
+                        @last_boot = boot if boot.key?(:generation)
+                      end
+                      @hook_operation = nil
+                    end
+                  end
                 end
 
-                def save_bound_agent(event:, config:)
-                  return if @pending_boot
+                def save_bound_agent(event:, config:, registration:)
+                  operation = @hook_lock.synchronize do
+                    return unless @hooks.equal?(registration)
+                    return if @pending_boot || @hook_operation
 
-                  boot = @active_boot
-                  @active_boot = nil
-                  return unless boot && config[:snapshot][:enabled] && config[:snapshot][:auto_save_on_shutdown]
-                  return if event[:agent_id] && event[:agent_id].to_s != boot[:agent_id]
+                    boot = @active_boot
+                    return unless boot
 
-                  save_snapshot(agent_id: boot[:agent_id], runtime: true)
+                    unless config[:snapshot][:enabled] && config[:snapshot][:auto_save_on_shutdown] &&
+                           (!event[:agent_id] || event[:agent_id].to_s == boot[:agent_id])
+                      @active_boot = nil
+                      return
+                    end
+
+                    @hook_operation = { kind: :save, boot: boot }.freeze
+                  end
+                  result = save_snapshot(agent_id: operation[:boot][:agent_id], runtime: true)
+                  if result.is_a?(Hash) && result[:success] == true
+                    @hook_lock.synchronize { retire_boot!(boot: operation[:boot]) unless @pending_boot.equal?(operation[:boot]) }
+                  end
+                  result
+                ensure
+                  @hook_lock.synchronize { @hook_operation = nil if operation && @hook_operation.equal?(operation) }
+                end
+
+                def retire_boot!(boot:)
+                  @retired_generation = boot[:generation] if boot.key?(:generation)
+                  @last_boot = nil if @last_boot.equal?(boot)
+                  @active_boot = nil if @active_boot.equal?(boot)
+                  @pending_boot = nil if @pending_boot.equal?(boot)
                 end
 
                 def snapshot_dir(agent_id)

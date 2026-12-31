@@ -505,6 +505,12 @@ nullable `source_agent_id` column preserves source-agent identity after
 restart. Old rows remain NULL; old narrow updates preserve the added field.
 A missing column fails through the native persistence path.
 
+Snapshot lifecycle reservations keep filesystem and SQLite work outside the
+state monitor. A shutdown arriving during restore retains that exact boot;
+the normal checkpoint retry keeps storage open while restore or save is in
+progress. Failed or unacknowledged saves keep their pending checkpoint.
+An unreadable restore is finalized without saving over its recovery file.
+
 ## Settings
 
 Set `extensions.agentic.memory.snapshot.enabled` to `true` to opt into public

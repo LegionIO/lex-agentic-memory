@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'concurrent/future'
 require 'legion/extensions/agentic/memory/trace/helpers/snapshot'
 require 'tmpdir'
 require 'legion/extensions/agentic/memory/trace/sqlite_context'
@@ -181,6 +182,70 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
       expect(described_class.prepare_checkpoint(boot: boot)).to be(false)
       expect(described_class).not_to have_received(:save_snapshot)
     end
+
+    [{ success: true }, { success: false, reason: :invalid_signature }, nil, :programming_error].each do |outcome|
+      it "retains the exact checkpoint during an unlocked restore returning #{outcome.inspect}" do
+        worker = completed = observed = nil
+        allow(described_class).to receive(:restore_snapshot) do
+          worker = Concurrent::Future.execute do
+            observed = [described_class.prepare_checkpoint(boot: boot), described_class.checkpoint_after_drain,
+                        described_class.bind_boot!(boot: nil)]
+          end
+          completed = worker.wait!(2).complete?
+          raise NoMethodError, 'invalid restore implementation' if outcome == :programming_error
+
+          outcome
+        end
+        if outcome == :programming_error
+          expect { described_class.bind_boot!(boot: boot) }.to raise_error(NoMethodError)
+        else
+          expect(described_class.bind_boot!(boot: boot)[:bound]).to eq(outcome == { success: true })
+        end
+        expect(worker.wait!(2).complete?).to be(true)
+        expect(completed).to be(true)
+        expect(observed).to match([true, include(success: false, reason: :lifecycle_busy), include(reason: :checkpoint_pending)])
+        expect(described_class.bind_boot!(boot: nil)).to include(reason: :checkpoint_pending)
+        expect(described_class.checkpoint_after_drain).to eq(success: true)
+        expect(described_class).to have_received(:save_snapshot).exactly(outcome == { success: true } ? 1 : 0).times
+        expect(described_class.bind_boot!(boot: boot)).to include(reason: :retired_boot)
+      end
+    end
+
+    [{ success: true }, { success: false, reason: :storage_error }, nil, :programming_error].each do |outcome|
+      it "preserves the pending boot during an unlocked save returning #{outcome.inspect}" do
+        described_class.bind_boot!(boot: boot)
+        expect(described_class.prepare_checkpoint(boot: boot)).to be(true)
+        worker = completed = observed = nil
+        allow(described_class).to receive(:save_snapshot) do
+          expect(described_class.checkpoint_after_drain).to include(success: false, reason: :lifecycle_busy)
+          worker = Concurrent::Future.execute do
+            observed = [described_class.prepare_checkpoint, described_class.checkpoint_after_drain,
+                        described_class.bind_boot!(boot: nil), described_class.register_hooks(events: events)]
+          end
+          completed = worker.wait!(2).complete?
+          raise NoMethodError, 'invalid save implementation' if outcome == :programming_error
+
+          outcome
+        end
+        if outcome == :programming_error
+          expect { described_class.checkpoint_after_drain }.to raise_error(NoMethodError)
+          result = { success: false }
+        else
+          result = described_class.checkpoint_after_drain
+        end
+        expect(worker.wait!(2).complete?).to be(true)
+        expect(completed).to be(true)
+        expect(observed).to match([true, include(success: false, reason: :lifecycle_busy), include(reason: :checkpoint_pending), false])
+        expect(result[:success]).to eq(outcome == { success: true })
+        unless result[:success]
+          expect(described_class.bind_boot!(boot: nil)).to include(reason: :checkpoint_pending)
+          allow(described_class).to receive(:save_snapshot).and_return(success: true)
+          expect(described_class.checkpoint_after_drain).to eq(success: true)
+        end
+        expect(described_class.checkpoint_after_drain).to eq(success: true)
+        expect(described_class).to have_received(:save_snapshot).exactly(result[:success] ? 1 : 2).times
+      end
+    end
   end
 
   context 'with an explicitly registered standalone event bus' do
@@ -189,7 +254,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
     before do
       described_class.register_hooks(events: events)
       allow(described_class).to receive(:restore_snapshot).and_return(success: false, reason: :no_snapshot)
-      allow(described_class).to receive(:save_snapshot)
+      allow(described_class).to receive(:save_snapshot).and_return(success: true)
     end
 
     it 'uses the memory snapshot switch without relying on another copy of host settings' do
@@ -232,6 +297,25 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot, 'G
       emit('service.shutting_down')
 
       expect(described_class).not_to have_received(:save_snapshot)
+    end
+
+    it 'retains a checkpoint prepared during an unlocked standalone save for the final post-drain write' do
+      emit('gaia.started', agent_id: 'event-agent')
+      worker = completed = observed = nil
+      allow(described_class).to receive(:save_snapshot) do
+        worker = Concurrent::Future.execute { observed = [described_class.prepare_checkpoint, described_class.checkpoint_after_drain] }
+        completed = worker.wait!(2).complete?
+        { success: true }
+      end
+      expect(emit('service.shutting_down')).to include(success: true)
+      expect(worker.wait!(2).complete?).to be(true)
+      expect(completed).to be(true)
+      expect(observed).to match([true, include(success: false, reason: :lifecycle_busy)])
+      expect(described_class.bind_boot!(boot: nil)).to include(reason: :checkpoint_pending)
+      allow(described_class).to receive(:save_snapshot).and_return(success: true)
+      expect(described_class.checkpoint_after_drain).to eq(success: true)
+      expect(described_class.checkpoint_after_drain).to eq(success: true)
+      expect(described_class).to have_received(:save_snapshot).twice.with(agent_id: 'event-agent', runtime: true)
     end
   end
 

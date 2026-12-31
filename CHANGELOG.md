@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.27] - 2026-12-31
+
+### Fixed
+- Reserve snapshot lifecycle work under its state monitor while restoring and saving outside it. Preserve the exact pending boot through concurrent shutdown and failed acknowledgments without overwriting unreadable recovery state.
+
 ## [0.2.26] - 2026-12-31
 
 ### Fixed
