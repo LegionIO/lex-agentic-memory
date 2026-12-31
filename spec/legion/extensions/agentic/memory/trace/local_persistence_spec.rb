@@ -30,6 +30,23 @@ RSpec.describe 'lex-memory local SQLite persistence' do
   include_context 'with local memory SQLite'
 
   describe '#save_to_local' do
+    it 'round-trips source-agent identity while a legacy narrow update preserves the added column' do
+      original = semantic_trace.merge(source_agent_id: 'source-agent', origin: :derived_summary,
+                                      content_payload: { basis: [%w[chat event-1 revision-1]], speaker: 'speaker-1',
+                                                         occurred_at: '2026-12-01T10:00:00Z' })
+      id = store.write_trace(trace: original)
+      expect(store.flush).to be true
+      rows = Legion::Data::Model::Local::Memory::Trace.on(database: db)
+      rows.where(trace_id: id).update(strength: 0.7)
+      cold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new
+      expect(cold.trace(trace_id: id)).to include(source_agent_id: 'source-agent', origin: :derived_summary,
+                                                  content_payload: original[:content_payload], strength: 0.7)
+      legacy = semantic_trace.merge(trace_id: 'legacy-row')
+      store.write_trace(trace: legacy)
+      expect(store.flush).to be true
+      expect(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new.trace(trace_id: 'legacy-row')[:source_agent_id]).to be_nil
+    end
+
     it 'honors small persistence batches and link budgets without truncating existing associations' do
       policy = Legion::Extensions::Agentic::Memory.default_settings[:trace].merge(local_batch_size: 1, coactivation_threshold: 1, max_associations: 2)
       allow(Legion::Settings).to receive(:[]).and_call_original

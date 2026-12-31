@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/logging'
+
 module Legion
   module Extensions
     module Agentic
@@ -7,6 +9,8 @@ module Legion
         module Paleontology
           module Runners
             module CognitivePaleontology
+              include Legion::Logging::Helper
+
               extend self
 
               def record_extinction(fossil_type:, domain:, content:,
@@ -18,36 +22,44 @@ module Legion
                   extinction_cause: extinction_cause,
                   stratum_depth: stratum_depth, significance: significance
                 )
+                log.debug { "[memory] operation=record_extinction stratum=#{fossil.stratum_depth} significance=#{fossil.significance}" }
                 { success: true, fossil: fossil.to_h }
               rescue ArgumentError => e
+                handle_exception(e, level: :warn, operation: __method__)
                 { success: false, error: e.message }
               end
 
               def begin_excavation(target_stratum:, engine: nil, **)
                 eng = resolve_engine(engine)
                 exc = eng.begin_excavation(target_stratum: target_stratum)
+                log.debug { "[memory] operation=begin_excavation stratum=#{exc.target_stratum} status=#{exc.status}" }
                 { success: true, excavation: exc.to_h }
               rescue ArgumentError => e
+                handle_exception(e, level: :warn, operation: __method__)
                 { success: false, error: e.message }
               end
 
               def excavate(excavation_id:, engine: nil, **)
                 eng    = resolve_engine(engine)
                 fossil = eng.excavate!(excavation_id: excavation_id)
+                log.debug { "[memory] operation=excavate found=#{!fossil.nil?}" }
                 if fossil
                   { success: true, fossil: fossil.to_h }
                 else
                   { success: true, fossil: nil, message: 'no fossils at this stratum' }
                 end
               rescue ArgumentError => e
+                handle_exception(e, level: :warn, operation: __method__)
                 { success: false, error: e.message }
               end
 
               def complete_excavation(excavation_id:, engine: nil, **)
                 eng = resolve_engine(engine)
                 exc = eng.complete_excavation(excavation_id: excavation_id)
+                log.debug { "[memory] operation=complete_excavation status=#{exc.status} fossils=#{exc.fossils_found.size}" }
                 { success: true, excavation: exc.to_h }
               rescue ArgumentError => e
+                handle_exception(e, level: :warn, operation: __method__)
                 { success: false, error: e.message }
               end
 
@@ -57,13 +69,16 @@ module Legion
                 results = filter_fossils(eng.all_fossils,
                                          fossil_type:      fossil_type,
                                          extinction_cause: extinction_cause)
+                log.debug { "[memory] operation=list_fossils returned=#{results.size}" }
                 { success: true, fossils: results.map(&:to_h),
                   count: results.size }
               end
 
               def paleontology_status(engine: nil, **)
                 eng = resolve_engine(engine)
-                { success: true, report: eng.paleontology_report }
+                report = eng.paleontology_report
+                log.debug { "[memory] operation=paleontology_status fossils=#{report[:total_fossils]} excavations=#{report[:total_excavations]}" }
+                { success: true, report: report }
               end
 
               include Legion::Extensions::Helpers::Lex if defined?(Legion::Extensions::Helpers::Lex)

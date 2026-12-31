@@ -18,6 +18,13 @@ module Legion
               def check_subtask?(**) = false
               def generate_task?(**) = false
 
+              # Start this timer separately from tier migration and decay.
+              def delay(**)
+                seconds = Legion::Extensions::Agentic::Memory.settings[:quota][:initial_delay_seconds]
+                Legion::Extensions::Agentic::Memory::Validation.integer!(value: seconds, name: 'quota.initial_delay_seconds', range: 0..)
+                seconds
+              end
+
               def time(**)
                 interval = Legion::Extensions::Agentic::Memory.settings[:quota][:interval_seconds]
                 Legion::Extensions::Agentic::Memory::Validation.integer!(value: interval, name: 'quota.interval_seconds')

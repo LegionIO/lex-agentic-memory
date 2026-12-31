@@ -19,6 +19,8 @@ module Legion
                 'migrate_tier'
               end
 
+              def args(**) = { scheduled: true }
+
               def time(**)
                 interval = Legion::Extensions::Agentic::Memory.settings[:trace][:tier_migration_interval]
                 Legion::Extensions::Agentic::Memory::Validation.integer!(value: interval, name: 'trace.tier_migration_interval')

@@ -21,6 +21,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::HotTier do
     }
   end
 
+  it 'drops historical error logger content on read without removing the cache entry' do
+    row = trace.merge(trace_type: :episodic, origin: :direct_experience, unresolved: true,
+                      domain_tags: %w[error sample], content_payload: '[Sample] diagnostic')
+    allow(mod).to receive_messages(available?: true, cache_hgetall: mod.serialize_trace(row))
+    expect(mod).not_to receive(:cache_delete)
+    expect(mod.fetch_trace(trace_id, tenant_id: tenant_id)).to be_nil
+  end
+
   # --- available? ---
 
   describe '.available?' do

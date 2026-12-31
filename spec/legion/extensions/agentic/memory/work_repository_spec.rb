@@ -121,6 +121,62 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     expect(Legion::JSON.load(row.get(:snapshot))[:contexts].last[:lease]).to eq('claim')
   end
 
+  it 'rotates across both eligible queues and skips a busy owner without changing their work' do
+    busy = seed
+    preparation = 'd' * 64
+    initiative = 'e' * 64
+    seed(key: preparation)
+    seed(key: initiative, contexts: [{ work_due: 10, pending: false }])
+    seed(key: 'f' * 64, contexts: [{ work_due: 20, pending: false }])
+    cursor = owner
+    results = Array.new(4) do
+      cursor = store.prepare_next(due_by: 10, exclude_owners: [owner], after_owner: cursor) do |state|
+        expect(db.in_transaction?).to be(true)
+        state.fetch(:owner)
+      end
+    end
+    expect(results).to eq([preparation, initiative, preparation, initiative])
+    expect(busy.first).to include(pending: true, revision: 0)
+    expect(store.prepare_next(exclude_owners: [owner, preparation]) { raise 'not a preparation' }).to be_nil
+  end
+
+  it 'quarantines the corrupt revision of a combined selection while preserving a different owner' do
+    bad = seed(contexts: [{ pending: true, work_due: 0 }]).update(snapshot: '{broken', updated_at: 0)
+    expect(bad).to eq(1)
+    healthy = seed(key: 'd' * 64, contexts: [{ pending: false, work_due: 5 }])
+    expect(store).to receive(:handle_exception).once
+    expect(store.prepare_next(due_by: 5) { |state| state[:owner] }).to eq('d' * 64)
+    expect(table.where(owner_key: owner).first).to include(pending: false, work_due: nil, revision: 0)
+    expect(healthy.first).to include(work_due: 5, revision: 1)
+  end
+
+  it 'preserves the exact revision and timestamp when a pending or due attempt makes no change' do
+    row = seed(contexts: [{ pending: true, work_due: 10 }])
+    row.update(updated_at: 1, revision: 2)
+    original = row.first
+    3.times do
+      expect(store.prepare_next { nil }).to be_nil
+      expect(store.prepare_next(due_by: 10) { nil }).to be_nil
+      expect(store.reserve_work(now: 10) { nil }).to be_nil
+    end
+    expect(row.first).to eq(original)
+    expect(store.prepare_next { :accepted }).to eq(:accepted)
+    expect(row.first).to include(revision: 3)
+  end
+
+  it 'repairs divergent scheduling flags and preserves changed snapshots even when no work is returned' do
+    row = seed(contexts: [{ pending: true, work_due: 10 }])
+    row.update(pending: false, work_due: 5)
+    expect(store.reserve_work(now: 5) { nil }).to be_nil
+    expect(row.first).to include(revision: 1, pending: true, work_due: 10)
+    store.prepare_next do |state|
+      state[:contexts].first[:attempt] = 1
+      nil
+    end
+    expect(row.first).to include(revision: 2)
+    expect(Legion::JSON.load(row.get(:snapshot))[:contexts].first[:attempt]).to eq(1)
+  end
+
   it 'commits retry timing even without a claim and keeps a live lease across a new store instance' do
     row = seed(contexts: [{ pending: false, work_due: 0 }])
     expect(store.reserve_work(now: 10) do |state|

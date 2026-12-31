@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/logging'
+
 module Legion
   module Extensions
     module Agentic
@@ -7,6 +9,7 @@ module Legion
         module EchoChamber
           module Runners
             module CognitiveEchoChamber
+              include Legion::Logging::Helper
               include Legion::Extensions::Helpers::Lex if defined?(Legion::Extensions::Helpers::Lex)
 
               def create_echo(content:, echo_type: :belief, domain: :general,
@@ -21,9 +24,10 @@ module Legion
                   source_agent: source_agent,
                   amplitude:    amplitude
                 )
-                log.debug("[cognitive_echo_chamber] echo created id=#{echo.id} type=#{echo_type} domain=#{domain}")
+                log.debug { "[cognitive_echo_chamber] echo created id=#{echo.id} type=#{echo_type} domain=#{domain}" }
                 { success: true, echo: echo.to_h }
               rescue ArgumentError => e
+                handle_exception(e, level: :warn, operation: __method__)
                 { success: false, error: e.message }
               end
 
@@ -32,9 +36,10 @@ module Legion
 
                 eng     = engine || default_engine
                 chamber = eng.create_chamber(label: label, domain: domain, wall_thickness: wall_thickness)
-                log.debug("[cognitive_echo_chamber] chamber created id=#{chamber.id} label=#{label}")
+                log.debug { "[cognitive_echo_chamber] chamber created id=#{chamber.id} label=#{label}" }
                 { success: true, chamber: chamber.to_h }
               rescue ArgumentError => e
+                handle_exception(e, level: :warn, operation: __method__)
                 { success: false, error: e.message }
               end
 
@@ -43,14 +48,14 @@ module Legion
                 echo = eng.amplify_echo(echo_id: echo_id, rate: rate)
                 return { success: false, error: 'echo not found' } unless echo
 
-                log.debug("[cognitive_echo_chamber] amplified echo=#{echo_id} amplitude=#{echo.amplitude}")
+                log.debug { "[cognitive_echo_chamber] amplified echo=#{echo_id} amplitude=#{echo.amplitude}" }
                 { success: true, echo: echo.to_h }
               end
 
               def disrupt(chamber_id:, force:, engine: nil, **)
                 eng    = engine || default_engine
                 result = eng.disrupt_chamber(chamber_id: chamber_id, force: force)
-                log.debug("[cognitive_echo_chamber] disrupt chamber=#{chamber_id} success=#{result[:success]}")
+                log.debug { "[cognitive_echo_chamber] disrupt chamber=#{chamber_id} success=#{result[:success]}" }
                 result
               end
 
@@ -62,18 +67,25 @@ module Legion
                            eng.active_echoes
                          end
                 echoes = echoes.select { |e| e.domain == domain.to_sym } if domain
+                log.debug { "[memory] operation=list_echoes type_filter=#{!echo_type.nil?} domain_filter=#{!domain.nil?} returned=#{echoes.size}" }
                 { success: true, echoes: echoes.map(&:to_h), count: echoes.size }
               end
 
               def decay_all(engine: nil, **)
                 eng = engine || default_engine
-                eng.decay_all!
+                result = eng.decay_all!
+                log.debug { "[memory] operation=echo_chamber_decay decayed=#{result[:decayed]} pruned=#{result[:pruned]} retained=#{result[:remaining]}" }
                 { success: true, **eng.echo_report }
               end
 
               def chamber_status(engine: nil, **)
                 eng = engine || default_engine
-                { success: true, **eng.echo_report }
+                report = eng.echo_report
+                log.debug do
+                  "[memory] operation=chamber_status chambers=#{report[:total_chambers]} sealed=#{report[:sealed_chambers]} " \
+                    "echoes=#{report[:total_echoes]} active=#{report[:active_echoes]}"
+                end
+                { success: true, **report }
               end
 
               private

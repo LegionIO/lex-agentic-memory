@@ -51,6 +51,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::Snapshot do
       result = described_class.save_snapshot(agent_id: agent_id)
       expect(File.size(result[:path])).to be > 64
     end
+
+    it 'keeps the prior recovery image if publishing the next one fails' do
+      first = described_class.save_snapshot(agent_id: agent_id).fetch(:path)
+      allow(File).to receive(:rename).and_raise(IOError, 'interrupted checkpoint')
+      expect(described_class.save_snapshot(agent_id: agent_id)).to include(success: false, reason: :storage_error)
+      expect(Dir.children(File.dirname(first))).to eq([File.basename(first)])
+      expect(described_class.restore_snapshot(agent_id: agent_id)).to include(success: true)
+    end
   end
 
   describe '.restore_snapshot' do

@@ -7,6 +7,7 @@ require 'monitor'
 require 'msgpack'
 require 'fileutils'
 require 'securerandom'
+require 'tempfile'
 
 module Legion
   module Extensions
@@ -24,24 +25,118 @@ module Legion
               class << self
                 include Legion::Logging::Helper
 
-                # GAIA can boot before extension discovery. Subscribe first, then
-                # inspect the live runtime, sharing the same once-per-boot guard.
+                # The host supplies its current, already authorized scope after
+                # discovery. A serialized startup notification carries no authority.
+                def bind_boot!(boot:, **)
+                  operation, policy = @hook_lock.synchronize do
+                    return { success: false, bound: false, reason: :checkpoint_pending } if @pending_boot
+                    return { success: false, bound: false, reason: :lifecycle_busy } if @hook_operation
+
+                    detach_hooks
+                    @active_boot = nil
+                    return { success: true, bound: false } if boot.nil?
+                    unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_host_boot?(boot: boot)
+                      return { success: false, bound: false, reason: :invalid_boot }
+                    end
+
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
+                    policy = config[:snapshot]
+                    return { success: true, bound: false } unless policy[:enabled]
+
+                    generation = boot[:generation]
+                    return { success: false, bound: false, reason: :retired_boot } if @retired_generation.equal?(generation)
+
+                    current = { agent_id: boot[:agent_id].dup.freeze, generation: generation }.freeze
+                    if @last_boot && @last_boot[:generation].equal?(generation)
+                      return { success: false, bound: false, reason: :agent_mismatch } unless current == @last_boot
+
+                      @active_boot = @last_boot
+                      return { success: true, bound: true, restored: false }
+                    end
+
+                    @hook_operation = { kind: :restore, boot: current }.freeze
+                    [@hook_operation, policy]
+                  end
+                  result = activate_boot(operation: operation, policy: policy)
+                  bound = @hook_lock.synchronize { @active_boot.equal?(operation[:boot]) }
+                  return { success: false, bound: false, reason: result&.fetch(:reason, :binding_changed) } unless bound
+
+                  { success: true, bound: true, restored: result&.fetch(:success) == true }
+                end
+
+                # Event-only integrations opt in explicitly with their trusted
+                # bus. A managed boot and a pending drain cannot be replaced.
                 def register_hooks(events:, **)
                   @hook_lock.synchronize do
-                    same_bus = @event_bus.equal?(events)
-                    @hooks&.each { |name, callback| events.off(name, callback) } if same_bus
-                    @active_boot = nil unless same_bus && gaia_loaded?
+                    return false if @pending_boot || @hook_operation || @active_boot&.key?(:generation)
+
+                    detach_hooks
+                    @active_boot = nil
                     @event_bus = events
                     registration = {}
                     @hooks = registration
                     registration['gaia.started'] = events.on('gaia.started') do |event|
-                      dispatch_hook(registration: registration) { |config| bind_agent(event: event, config: config) }
+                      dispatch_hook(registration: registration) { |config| bind_event_agent(event: event, config: config, registration: registration) }
                     end
                     registration['service.shutting_down'] = events.on('service.shutting_down') do |event|
-                      dispatch_hook(registration: registration) { |config| save_bound_agent(event: event, config: config) }
+                      next if event[:checkpoint_deferred] == true
+
+                      dispatch_hook(registration: registration) { |config| save_bound_agent(event: event, config: config, registration: registration) }
                     end
-                    dispatch_hook(registration: registration) { |config| bind_agent(event: nil, config: config) } if gaia_loaded?
+                    true
                   end
+                end
+
+                # Match the same boot immediately before draining. Retrying a
+                # prepared checkpoint never needs to consult a stopped host.
+                def prepare_checkpoint(boot: nil, **)
+                  @hook_lock.synchronize do
+                    return true if @pending_boot
+
+                    current = @active_boot
+                    current ||= @hook_operation[:boot] if @hook_operation&.fetch(:kind) == :restore
+                    return false unless current
+
+                    if current.key?(:generation)
+                      return false unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_host_boot?(boot: boot)
+                      return false unless current[:generation].equal?(boot[:generation])
+                      return false unless current[:agent_id] == boot[:agent_id]
+                    elsif boot
+                      return false
+                    end
+
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
+                    return false unless config[:snapshot][:enabled] && config[:snapshot][:auto_save_on_shutdown]
+
+                    @pending_boot = current
+                    true
+                  end
+                end
+
+                def checkpoint_after_drain(**)
+                  operation, save = @hook_lock.synchronize do
+                    return { success: false, reason: :lifecycle_busy } if @hook_operation
+                    return { success: true } unless @pending_boot
+
+                    config = Legion::Extensions::Agentic::Memory.settings
+                    Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
+                    save = @active_boot.equal?(@pending_boot) && config[:snapshot][:enabled] && config[:snapshot][:auto_save_on_shutdown]
+                    @hook_operation = { kind: :save, boot: @pending_boot }.freeze
+                    [@hook_operation, save]
+                  end
+                  if save
+                    result = save_snapshot(agent_id: operation[:boot][:agent_id], runtime: true)
+                    return { success: false, reason: :checkpoint_not_acknowledged } unless result.is_a?(Hash)
+                    return result unless result[:success] == true
+                  end
+                  @hook_lock.synchronize do
+                    retire_boot!(boot: operation[:boot])
+                    { success: true }
+                  end
+                ensure
+                  @hook_lock.synchronize { @hook_operation = nil if operation && @hook_operation.equal?(operation) }
                 end
 
                 def save_snapshot(agent_id:, runtime: false, **)
@@ -57,7 +152,13 @@ module Legion
                   FileUtils.mkdir_p(dir, mode: 0o700)
                   filename = "#{'gaia-' if runtime}#{Time.now.utc.strftime('%Y%m%d%H%M%S%6N')}_#{SecureRandom.hex(4)}.snapshot"
                   path = File.join(dir, filename)
-                  File.open(path, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.binmode.write(bytes) }
+                  # A failed write cannot become the latest recovery image.
+                  ::Tempfile.create('.pending-', dir) do |file|
+                    file.binmode.write(bytes)
+                    file.fsync
+                    File.rename(file.path, path)
+                  end
+                  File.open(dir, File::RDONLY, &:fsync)
 
                   prune_snapshots(agent_id: agent_id, runtime: runtime)
                   { success: true, path: path, size: bytes.bytesize }
@@ -129,93 +230,96 @@ module Legion
                 private
 
                 def dispatch_hook(registration:)
-                  @hook_lock.synchronize do
-                    next unless @hooks.equal?(registration)
+                  config = @hook_lock.synchronize do
+                    return unless @hooks.equal?(registration)
 
                     config = Legion::Extensions::Agentic::Memory.settings
                     Legion::Extensions::Agentic::Memory::Validation.lifecycle!(snapshot: config[:snapshot], pre_compact: config[:pre_compact])
-                    yield config
+                    config
+                  end
+                  yield config
+                end
+
+                def detach_hooks
+                  @hooks&.each { |name, callback| @event_bus.off(name, callback) }
+                  @hooks = nil
+                  @event_bus = nil
+                end
+
+                def bind_event_agent(event:, config:, registration:)
+                  operation = @hook_lock.synchronize do
+                    return unless @hooks.equal?(registration)
+                    return { success: false, reason: :checkpoint_pending } if @pending_boot
+                    return { success: false, reason: :lifecycle_busy } if @hook_operation
+
+                    id = event.fetch(:agent_id, config[:agent_id])
+                    valid = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: id)
+                    boot = { agent_id: id.to_s.dup.freeze }.freeze if valid && config[:snapshot][:enabled]
+                    return { success: false, reason: :already_bound } if boot && boot == @active_boot
+
+                    @active_boot = nil
+                    return unless boot
+
+                    @hook_operation = { kind: :restore, boot: boot }.freeze
+                  end
+                  activate_boot(operation: operation, policy: config[:snapshot])
+                end
+
+                # Never arm a future save over unreadable recovery state.
+                def activate_boot(operation:, policy:)
+                  accepted = false
+                  boot = operation[:boot]
+                  if policy[:auto_restore_on_boot]
+                    result = restore_snapshot(agent_id: boot[:agent_id], runtime: true)
+                    return { success: false, reason: :restore_not_acknowledged } unless result.is_a?(Hash)
+
+                    skipped = result[:success] == false && %i[no_snapshot existing_state].include?(result[:reason])
+                    return result unless result[:success] == true || skipped
+                  end
+                  accepted = true
+                  result
+                ensure
+                  @hook_lock.synchronize do
+                    if @hook_operation.equal?(operation)
+                      if accepted
+                        @active_boot = boot
+                        @last_boot = boot if boot.key?(:generation)
+                      end
+                      @hook_operation = nil
+                    end
                   end
                 end
 
-                def bind_agent(event:, config:)
-                  boot = snapshot_boot(event: event, config: config)
-                  return { success: false, reason: :already_bound } if boot && boot == @active_boot
+                def save_bound_agent(event:, config:, registration:)
+                  operation = @hook_lock.synchronize do
+                    return unless @hooks.equal?(registration)
+                    return if @pending_boot || @hook_operation
 
-                  @active_boot = boot
-                  return unless boot && config[:snapshot][:auto_restore_on_boot]
+                    boot = @active_boot
+                    return unless boot
 
-                  restore_snapshot(agent_id: boot[:agent_id], runtime: true)
-                end
+                    unless config[:snapshot][:enabled] && config[:snapshot][:auto_save_on_shutdown] &&
+                           (!event[:agent_id] || event[:agent_id].to_s == boot[:agent_id])
+                      @active_boot = nil
+                      return
+                    end
 
-                def save_bound_agent(event:, config:)
-                  boot = @active_boot
-                  @active_boot = nil
-                  return unless boot && config[:snapshot][:auto_save_on_shutdown]
-                  return unless snapshots_enabled?(config: config)
-                  return if event[:agent_id] && event[:agent_id].to_s != boot[:agent_id]
-                  return if (boot[:instance] || gaia_loaded?) && live_boot != boot
-
-                  save_snapshot(agent_id: boot[:agent_id], runtime: true)
-                end
-
-                # GAIA is an optional host. Standalone memory clients and older
-                # event-only integrations do not load the runtime.
-                def gaia_loaded?
-                  defined?(Legion::Gaia)
-                end
-
-                def snapshots_enabled?(config:)
-                  return false unless config[:snapshot][:enabled] == true
-
-                  # Standalone event hosts have no GAIA runtime. On older hosts
-                  # wait for the scoped mind and status contract from GAIA 0.12.
-                  return true unless gaia_loaded?
-
-                  defined?(Legion::Gaia.mind) && defined?(Legion::Gaia.agent_id)
-                end
-
-                def snapshot_boot(event:, config:)
-                  return unless snapshots_enabled?(config: config)
-
-                  if gaia_loaded?
-                    boot = live_boot
-                    return if event && event[:agent_id] && event[:agent_id].to_s != boot&.dig(:agent_id)
-
-                    return boot
+                    @hook_operation = { kind: :save, boot: boot }.freeze
                   end
-
-                  # An authenticated startup event is required even when an
-                  # agent ID is configured for this event-only host.
-                  return unless event
-
-                  id = event.fetch(:agent_id, config[:agent_id])
-                  { agent_id: id.to_s.dup.freeze } if Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: id)
+                  result = save_snapshot(agent_id: operation[:boot][:agent_id], runtime: true)
+                  if result.is_a?(Hash) && result[:success] == true
+                    @hook_lock.synchronize { retire_boot!(boot: operation[:boot]) unless @pending_boot.equal?(operation[:boot]) }
+                  end
+                  result
+                ensure
+                  @hook_lock.synchronize { @hook_operation = nil if operation && @hook_operation.equal?(operation) }
                 end
 
-                def live_boot
-                  return unless gaia_loaded? && ready_agent?
-
-                  id = Legion::Gaia.agent_id
-                  return unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.valid_identifier?(value: id)
-
-                  # A new mind for the same stable agent is a new boot. Keep
-                  # only the process-local generation, never the session object.
-                  instance = Legion::Gaia.mind
-                  { agent_id: id.to_s.dup.freeze, instance: instance.object_id } if instance
-                end
-
-                def ready_agent?
-                  return false unless Legion::Gaia.started?
-                  return false if Legion::Gaia.router_mode? || Legion::Gaia.shutting_down?
-
-                  status = Legion::Gaia.status
-                  status.is_a?(Hash) && status[:started] == true && status[:mode].to_s == 'agent' &&
-                    status[:persistence_ready] == true && status[:learning_ready] == true
-                rescue IOError, Sequel::Error, ThreadError => e
-                  handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
-                                   level: :warn, operation: :memory_snapshot_readiness)
-                  false
+                def retire_boot!(boot:)
+                  @retired_generation = boot[:generation] if boot.key?(:generation)
+                  @last_boot = nil if @last_boot.equal?(boot)
+                  @active_boot = nil if @active_boot.equal?(boot)
+                  @pending_boot = nil if @pending_boot.equal?(boot)
                 end
 
                 def snapshot_dir(agent_id)
@@ -277,8 +381,10 @@ module Legion
                   return { success: false, reason: :local_store_unavailable } unless db
 
                   db.transaction(mode: :immediate) do
+                    scope = Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.new(agent_id: agent_id)
+                    next { success: false, reason: :existing_state } unless scope.rows(db: db).empty?
+
                     store = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new(partition_id: agent_id)
-                    next { success: false, reason: :existing_state } unless store.traces.empty?
                     next { success: false, reason: :restore_failed } unless store.restore_traces!(traces: traces)
 
                     { success: true }
@@ -342,7 +448,7 @@ module Legion
 
                 def private_trace?(trace:)
                   return true unless trace.is_a?(Hash)
-                  return true unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_tags?(tags: trace[:domain_tags])
+                  return true unless Legion::Extensions::Agentic::Memory::Trace::Helpers::TraceScope.public_trace?(trace: trace)
 
                   private_fields?(value: trace, depth: 0)
                 end

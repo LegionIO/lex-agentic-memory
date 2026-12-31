@@ -32,7 +32,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Actor::Decay do
 
   describe '#args' do
     it 'runs full maintenance when scheduled in the background' do
-      expect(actor.args).to eq({ maintenance: true })
+      expect(actor.args).to eq({ maintenance: true, scheduled: true })
     end
   end
 

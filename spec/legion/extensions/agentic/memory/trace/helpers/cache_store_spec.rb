@@ -15,6 +15,24 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace::Helpers::CacheStore d
     allow(Legion::Cache).to receive(:delete) { |key, **| cache.delete(key) }
   end
 
+  it 'keeps legacy log keys out of readable history without deleting them from the index' do
+    raw = trace_helper.new_trace(type: :episodic, content_payload: '[System] sample', domain_tags: %w[error system], unresolved: true)
+    backend = described_class.new
+    prefix = "legion:memory:partition:#{backend.partition_id}:"
+    backend.cache_set("#{prefix}index", [raw[:trace_id]])
+    backend.cache_set("#{prefix}trace:#{raw[:trace_id]}", raw)
+    backend.reload
+    expect(backend.trace(trace_id: raw[:trace_id])).to be_nil
+    expect(backend.quota_count).to eq(1)
+    expect(backend.count).to eq(0)
+    clean = raw.merge(trace_id: 'next', content_payload: 'operator account')
+    expect(backend.write_trace(trace: clean)).to eq('next')
+    backend.flush
+    reader = described_class.new
+    expect(reader.all_traces).to contain_exactly(include(trace_id: 'next'))
+    expect(reader.quota_count).to eq(2)
+  end
+
   it 'removes only one scheduled batch and persists its surviving links' do
     backend = described_class.new(partition_id: 'quota')
     ids = Array.new(5) do |index|

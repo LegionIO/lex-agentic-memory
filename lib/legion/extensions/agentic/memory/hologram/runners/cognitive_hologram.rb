@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/logging'
+
 module Legion
   module Extensions
     module Agentic
@@ -7,6 +9,7 @@ module Legion
         module Hologram
           module Runners
             module CognitiveHologram
+              include Legion::Logging::Helper
               include Legion::Extensions::Helpers::Lex if Legion::Extensions.const_defined?(:Helpers, false) &&
                                                           Legion::Extensions::Helpers.const_defined?(:Lex, false)
 
@@ -16,11 +19,11 @@ module Legion
                 target_engine = engine || default_engine
                 hologram = target_engine.create_hologram(domain: domain, content: content)
 
-                log.debug("[cognitive_hologram] created hologram: domain=#{domain} id=#{hologram.id}")
+                log.debug { "[cognitive_hologram] created hologram: domain=#{domain} id=#{hologram.id}" }
 
                 { success: true, hologram: hologram.to_h }
               rescue StandardError => e
-                log.error("[cognitive_hologram] create failed: #{e.message}")
+                handle_exception(e, level: :error, operation: __method__)
                 { success: false, error: e.message }
               end
 
@@ -33,10 +36,10 @@ module Legion
                   return { success: false, reason: :hologram_not_found }
                 end
 
-                log.debug("[cognitive_hologram] fragmented hologram id=#{hologram_id} count=#{fragments.size}")
+                log.debug { "[cognitive_hologram] fragmented hologram id=#{hologram_id} count=#{fragments.size}" }
                 { success: true, fragment_count: fragments.size, fragments: fragments.map(&:to_h) }
               rescue StandardError => e
-                log.error("[cognitive_hologram] fragment failed: #{e.message}")
+                handle_exception(e, level: :error, operation: __method__)
                 { success: false, error: e.message }
               end
 
@@ -47,12 +50,14 @@ module Legion
                   fragment_ids: fragment_ids
                 )
 
-                log.debug("[cognitive_hologram] reconstruct hologram=#{hologram_id} " \
-                          "fragments=#{fragment_ids.size} success=#{result[:success]}")
+                log.debug do
+                  "[cognitive_hologram] reconstruct hologram=#{hologram_id} " \
+                    "fragments=#{fragment_ids.size} success=#{result[:success]}"
+                end
 
                 result.merge(success: result[:success])
               rescue StandardError => e
-                log.error("[cognitive_hologram] reconstruct failed: #{e.message}")
+                handle_exception(e, level: :error, operation: __method__)
                 { success: false, error: e.message }
               end
 
@@ -60,10 +65,10 @@ module Legion
                 target_engine = engine || default_engine
                 holograms = target_engine.holograms.first(limit)
 
-                log.debug("[cognitive_hologram] list_holograms: count=#{holograms.size} limit=#{limit}")
+                log.debug { "[cognitive_hologram] list_holograms: count=#{holograms.size} limit=#{limit}" }
                 { success: true, holograms: holograms.map(&:to_h), count: holograms.size }
               rescue StandardError => e
-                log.error("[cognitive_hologram] list_holograms failed: #{e.message}")
+                handle_exception(e, level: :error, operation: __method__)
                 { success: false, error: e.message }
               end
 
@@ -74,12 +79,14 @@ module Legion
                   hologram_id_b: hologram_id_b
                 )
 
-                log.debug('[cognitive_hologram] interference_check: ' \
-                          "a=#{hologram_id_a} b=#{hologram_id_b} score=#{result[:interference]}")
+                log.debug do
+                  '[cognitive_hologram] interference_check: ' \
+                    "a=#{hologram_id_a} b=#{hologram_id_b} score=#{result[:interference]}"
+                end
 
                 result.merge(success: true)
               rescue StandardError => e
-                log.error("[cognitive_hologram] interference_check failed: #{e.message}")
+                handle_exception(e, level: :error, operation: __method__)
                 { success: false, error: e.message }
               end
 
@@ -87,12 +94,14 @@ module Legion
                 target_engine = engine || default_engine
                 report = target_engine.hologram_report
 
-                log.debug("[cognitive_hologram] status: total=#{report[:total_holograms]} " \
-                          "avg_resolution=#{report[:average_resolution].round(2)}")
+                log.debug do
+                  "[cognitive_hologram] status: total=#{report[:total_holograms]} " \
+                    "avg_resolution=#{report[:average_resolution].round(2)}"
+                end
 
                 { success: true, report: report }
               rescue StandardError => e
-                log.error("[cognitive_hologram] hologram_status failed: #{e.message}")
+                handle_exception(e, level: :error, operation: __method__)
                 { success: false, error: e.message }
               end
 
