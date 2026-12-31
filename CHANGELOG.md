@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.28] - 2026-12-31
+
+### Fixed
+- Keep private-work selection and snapshot updates on the actual named local model without database handles or dataset helper arguments. Preserve the existing native work query for GAIA readers and publish a claim only after its revision-checked snapshot and scheduling update is acknowledged.
+- Preserve acknowledged independent effects on a failed callback or concurrent revision. WorkRepository no longer starts or requires a transaction and does not claim rollback of other owners' writes.
+
 ## [0.2.27] - 2026-12-31
 
 ### Fixed

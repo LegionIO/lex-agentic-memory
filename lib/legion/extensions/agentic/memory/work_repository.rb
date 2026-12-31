@@ -10,8 +10,8 @@ module Legion
     module Agentic
       module Memory
         # In-process storage for one agent's private work. The including store
-        # supplies @db, the canonical @minds model class, @agent_key,
-        # an immediate write_transaction and a validated snapshot codec. Only scheduling fields leave the private envelope.
+        # supplies the canonical @minds model class, @agent_key,
+        # and a validated snapshot codec. Only scheduling fields leave the private envelope.
         module WorkRepository
           include Legion::Logging::Helper
 
@@ -20,43 +20,35 @@ module Legion
           # Preparation and reservation each commit at most one owner. The
           # caller performs any external work after the reservation returns.
           def prepare_next(due_by: nil, exclude_owners: [], after_owner: nil, **, &)
-            rows = work_rows
-            rows = rows.exclude(owner_key: exclude_owners) unless exclude_owners.empty?
-            return prepare_one(eligible: rows.where(pending: true), queue: :pending, after_owner: after_owner, &) unless due_by
-
             # One scheduler decision can include both queues. Skip occupied
             # owners before the scan budget and wrap once at the last owner.
-            eligible = rows.where(Sequel.|({ pending: true }, Sequel[:work_due] <= due_by))
-            prepare_one(eligible: eligible, queue: :due, after_owner: after_owner, &)
+            prepare_one(queue: due_by ? :due : :pending, due_by: due_by, exclude_owners: exclude_owners, after_owner: after_owner, &)
           end
 
           def reserve_work(now:, **, &)
-            prepare_one(eligible: work_rows.where(Sequel[:work_due] <= now), queue: :work_due, &)
+            prepare_one(queue: :work_due, due_by: now, &)
           end
 
           def current_work?(owner:, generation:, **)
-            row = work_rows.where(owner_key: owner).first
+            row = work_row(owner: owner)
             return false unless row
 
             state = decode_snapshot(row: row)
             state[:generation] == generation && yield(state)
           end
 
-          # Re-read inside the writer transaction. The caller verifies the
-          # current project, epoch, lease and step before returning a result.
+          # Re-read the native revision before applying a result. The caller
+          # verifies the current project, epoch, lease and step in its snapshot.
           def finish_work(owner:, generation:, **)
             started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-            finished = write_transaction(savepoint: true) do
-              row = work_rows.where(owner_key: owner).first
-              next unless row
+            row = work_row(owner: owner)
+            return unless row
 
-              state = decode_snapshot(row: row)
-              next unless state[:generation] == generation
+            state = decode_snapshot(row: row)
+            return unless state[:generation] == generation
 
-              result = yield state
-              persist_state!(state: state, row: row, owner: row[:owner_key]) if result
-              result
-            end
+            finished = yield state
+            persist_state!(state: state, row: row, owner: row[:owner_key]) if finished
             log.debug do
               elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - started) * 1000).round(3)
               "[memory] operation=finish_work accepted=#{!finished.nil?} elapsed_ms=#{elapsed}"
@@ -64,41 +56,52 @@ module Legion
             finished
           end
 
-          private
-
-          def work_rows
-            @minds.on(database: @db).where(agent_key: @agent_key, blocked: false)
+          # Existing GAIA callers compose this genuine named-model query in
+          # their own operation. It never selects or receives a database handle.
+          def work_rows(**)
+            @minds.on.where(agent_key: @agent_key, blocked: false)
           end
 
-          def prepare_one(eligible:, queue:, after_owner: nil)
+          private
+
+          def work_row(owner:, **)
+            @minds.on.where(agent_key: @agent_key, owner_key: owner, blocked: false).naked.first
+          end
+
+          def work_candidate(queue:, due_by:, exclude_owners:, after_owner:, **)
+            eligible = case queue
+                       when :pending then { pending: true }
+                       when :due then Sequel.|({ pending: true }, Sequel[:work_due] <= due_by)
+                       else Sequel[:work_due] <= due_by
+                       end
+            order = if after_owner
+                      [Sequel.case({ (Sequel[:owner_key] > after_owner) => 0 }, 1), :owner_key]
+                    elsif queue == :due
+                      %i[updated_at revision owner_key]
+                    else
+                      [queue, :updated_at, :revision, :owner_key]
+                    end
+            @minds.on.where(agent_key: @agent_key, blocked: false).where(eligible)
+                  .exclude(owner_key: exclude_owners).order(*order).naked.first
+          end
+
+          def prepare_one(queue:, due_by: nil, exclude_owners: [], after_owner: nil, **)
             policy = Legion::Extensions::Agentic::Memory.settings[:work_repository]
             Legion::Extensions::Agentic::Memory::Validation.work_repository!(work_repository: policy)
-            unless eligible.any?
-              log.debug { "[memory] operation=prepare_work queue=#{queue} status=empty" }
-              return
-            end
 
             started = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-            ordered = if after_owner
-                        eligible.order(Sequel.case({ (Sequel[:owner_key] > after_owner) => 0 }, 1), :owner_key)
-                      elsif queue == :due
-                        eligible.order(:updated_at, :revision, :owner_key)
-                      else
-                        eligible.order(queue, :updated_at, :revision, :owner_key)
-                      end
             policy[:max_pending_scan].times do |attempt|
-              row = nil
-              selected = write_transaction(savepoint: true) do
-                row = ordered.first
-                next unless row
-
-                state = decode_snapshot(row: row)
-                result = yield state
-                # A deferred attempt can advance its retry time without
-                # returning a claim. Persist that change in the same transaction.
-                persist_state!(state: state, row: row, owner: row[:owner_key], skip_unchanged: result.nil?)
-                result
+              row = work_candidate(queue: queue, due_by: due_by, exclude_owners: exclude_owners, after_owner: after_owner)
+              unless row
+                log.debug { "[memory] operation=prepare_work queue=#{queue} status=empty" }
+                return nil
               end
+
+              state = decode_snapshot(row: row)
+              selected = yield state
+              # A deferred attempt can advance its retry time without returning
+              # a claim. The revision check covers the complete snapshot/index write.
+              persist_state!(state: state, row: row, owner: row[:owner_key], skip_unchanged: selected.nil?)
               log.debug do
                 elapsed = ((::Process.clock_gettime(::Process::CLOCK_MONOTONIC) - started) * 1000).round(3)
                 "[memory] operation=prepare_work queue=#{queue} attempts=#{attempt + 1} selected=#{!selected.nil?} elapsed_ms=#{elapsed}"
@@ -107,11 +110,17 @@ module Legion
             rescue Legion::Extensions::Agentic::Memory::WorkRepository::InvalidSnapshot => e
               raise unless row
 
-              # Only suspend the corrupt revision after rollback. Concurrent
+              # Only suspend the observed corrupt revision. Concurrent
               # repairs, deletions, replay markers and the other queue survive.
               flags = { pending: false, work_due: nil }
               flags = flags.slice(queue) unless queue == :due
-              eligible.where(owner_key: row[:owner_key], revision: row[:revision]).update(flags)
+              eligible = case queue
+                         when :pending then { pending: true }
+                         when :due then Sequel.|({ pending: true }, Sequel[:work_due] <= due_by)
+                         else Sequel[:work_due] <= due_by
+                         end
+              @minds.on.where(agent_key: @agent_key, blocked: false, owner_key: row[:owner_key], revision: row[:revision])
+                    .where(eligible).exclude(owner_key: exclude_owners).update(flags)
               handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
                                level: :warn, operation: 'gaia.mind.quarantine')
             end
@@ -121,7 +130,7 @@ module Legion
 
           # Share the index projection with ordinary observations so a lease,
           # retry or withdrawal never diverges from its persisted snapshot.
-          def persist_state!(state:, row:, owner:, skip_unchanged: false)
+          def persist_state!(state:, row:, owner:, skip_unchanged: false, **)
             snapshot = encode_snapshot(state: state, owner: owner)
             values = {
               snapshot: snapshot,
@@ -131,10 +140,10 @@ module Legion
             return if skip_unchanged && row && values.all? { |key, value| row[key] == value }
 
             values[:updated_at] = Time.now.to_i
-            return @minds.on(database: @db).insert(values.merge(agent_key: @agent_key, owner_key: owner)) unless row
+            return @minds.on.insert(values.merge(agent_key: @agent_key, owner_key: owner)) unless row
 
-            current = work_rows.where(owner_key: owner, revision: row[:revision])
-            wrote = current.update(values.merge(revision: row[:revision] + 1))
+            wrote = @minds.on.where(agent_key: @agent_key, blocked: false, owner_key: owner, revision: row[:revision])
+                          .update(values.merge(revision: row[:revision] + 1))
             raise IOError, 'concurrent GAIA state change' unless wrote == 1
           end
         end

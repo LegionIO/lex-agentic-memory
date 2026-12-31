@@ -70,8 +70,7 @@ gem 'lex-agentic-memory'
 
 `Legion::Extensions::Agentic::Memory::WorkRepository` is an in-process mixin for
 the trusted local store. GAIA supplies the `Legion::Data::Model::Local::Gaia::Mind`
-class, SQLite connection, scoped agent key, immediate write transaction and
-snapshot validation. No job arguments, private content or claims are sent
+class, scoped agent key and snapshot validation. No job arguments, private content or claims are sent
 to a broker.
 
 Each `prepare_next` or `reserve_work(now:)` call handles at most one healthy
@@ -79,10 +78,14 @@ owner. The `work_repository.max_pending_scan` setting limits the rows checked
 per call when corrupt revisions need quarantine. The default and upper bound
 are eight. A later call can continue the scan. The reservation block records
 the lease or retry time in the snapshot.
-Run external work only after that transaction returns. Before applying a result,
-`finish_work(owner:, generation:)` reads current state in a new transaction.
+Run external work only after the revision-checked write is acknowledged. Before applying a result,
+`finish_work(owner:, generation:)` reads the current native row revision.
 The caller checks the project, epoch and lease inside the block. Returning
-`nil` leaves stale work uncommitted.
+`nil` leaves the snapshot unchanged. The snapshot and scheduling fields share
+one native conditional update. Other effects performed by a caller are not
+rolled back with that update and need their existing owner recovery protocol.
+Existing GAIA readers can continue composing the genuine `work_rows` named-model
+query within their own operation; it carries no database argument.
 
 Pass `due_by:` to `prepare_next` to consider pending work and due initiatives
 together. `exclude_owners:` keeps busy owners out of the scan. `after_owner:`

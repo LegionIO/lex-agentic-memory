@@ -4,6 +4,9 @@ source 'https://rubygems.org'
 
 gemspec
 
+data_companion = File.expand_path('.ci-dependencies/legion-data', __dir__)
+gem 'legion-data', path: data_companion if File.directory?(data_companion)
+
 gem 'rubocop-legion'
 
 # Build against the preview ABI instead of loading the precompiled SQLite extension.
