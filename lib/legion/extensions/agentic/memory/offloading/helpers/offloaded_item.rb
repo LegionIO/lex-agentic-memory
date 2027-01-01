@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require 'securerandom'
-require_relative 'constants'
+require 'legion/extensions/agentic/memory/offloading/helpers/constants'
 
 module Legion
   module Extensions

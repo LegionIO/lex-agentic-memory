@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.29] - 2026-12-31
+
+### Fixed
+- Use the native logging helper and Legion JSON codec for communication-pattern persistence errors and payloads.
+- Resolve internal Memory requires through gem-rooted paths while keeping standalone clients loadable.
+
 ## [0.2.28] - 2026-12-31
 
 ### Fixed

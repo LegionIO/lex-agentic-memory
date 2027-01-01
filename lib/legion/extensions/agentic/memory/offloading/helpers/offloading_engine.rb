@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-require_relative 'constants'
-require_relative 'external_store'
-require_relative 'offloaded_item'
+require 'legion/extensions/agentic/memory/offloading/helpers/constants'
+require 'legion/extensions/agentic/memory/offloading/helpers/external_store'
+require 'legion/extensions/agentic/memory/offloading/helpers/offloaded_item'
 
 module Legion
   module Extensions

@@ -29,6 +29,13 @@ RSpec.describe Legion::Extensions::Agentic::Memory::CommunicationPattern::Helper
       analyzer.update_from_traces([trace_9am])
       expect(analyzer).to be_dirty
     end
+
+    it 'skips a malformed trace and reports the exception through the logging helper' do
+      expect(analyzer).to receive(:handle_exception).with(a_kind_of(StandardError), level:     :warn,
+                                                                                    operation: :memory_pattern_process_trace)
+      analyzer.update_from_traces([{ created_at: Object.new }])
+      expect(analyzer.trace_count).to eq(0)
+    end
   end
 
   describe '#time_of_day_distribution' do
@@ -118,6 +125,20 @@ RSpec.describe Legion::Extensions::Agentic::Memory::CommunicationPattern::Helper
 
         expect(new_analyzer.from_apollo(store: mock_store)).to be true
         expect(new_analyzer.trace_count).to eq(2)
+      end
+
+      it 'returns false and reports an invalid stored payload' do
+        allow(mock_store).to receive(:query).and_return({ success: true, results: [{ content: '{' }] })
+        expect(analyzer).to receive(:handle_exception).with(a_kind_of(StandardError), level:     :warn,
+                                                                                      operation: :memory_pattern_deserialize)
+        expect(analyzer.from_apollo(store: mock_store)).to be false
+      end
+
+      it 'returns false and reports a store failure' do
+        allow(mock_store).to receive(:query).and_raise(IOError)
+        expect(analyzer).to receive(:handle_exception).with(an_instance_of(IOError), level:     :warn,
+                                                                                     operation: :memory_pattern_from_apollo)
+        expect(analyzer.from_apollo(store: mock_store)).to be false
       end
     end
 
