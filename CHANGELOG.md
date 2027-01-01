@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.0] - 2027-01-01
+
+### Changed
+- **Breaking:** `Consolidation::Helpers::Extractor.extract` now requires `transcript:` as a keyword and accepts trailing caller context. Replace `Extractor.extract(transcript)` with `Extractor.extract(transcript: transcript)`; positional calls now raise `ArgumentError`.
+
 ## [0.2.30] - 2026-12-31
 
 ### Fixed

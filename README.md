@@ -462,10 +462,11 @@ label remains `role`; it never supplies an absent speaker. Missing stable
 source metadata remains unknown. A stored interpretation supplies no new
 independent evidence.
 
-`Extractor.extract(transcript)` retains its category-to-string-array
-result. `with_sources: true` returns attributed entries. The compaction
-response retains its legacy `summary` and adds explicit `sources` for
-inspection. A stable original session ID makes exact repeated entries
+**Breaking in 0.3.0:** `Extractor.extract` is keyword-only: call
+`Extractor.extract(transcript: transcript)`. Its category-to-string-array
+result is unchanged. Pass `with_sources: true` for attributed entries. The
+compaction response retains its legacy `summary` and adds explicit `sources`
+for inspection. A stable original session ID makes exact repeated entries
 no-ops, including across cold reads. A conflicting saved entry is refused.
 Only an acknowledged write followed by a successful local flush counts as
 saved; a conflict or false flush returns `success: false`,

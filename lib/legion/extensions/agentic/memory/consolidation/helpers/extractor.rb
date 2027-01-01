@@ -21,7 +21,7 @@ module Legion
 
               module_function
 
-              def extract(transcript, with_sources: false)
+              def extract(transcript:, with_sources: false, **)
                 return extract_sources(transcript) if with_sources
 
                 lines = transcript_lines(transcript)
