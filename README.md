@@ -84,6 +84,7 @@ The caller checks the project, epoch and lease inside the block. Returning
 `nil` leaves the snapshot unchanged. The snapshot and scheduling fields share
 one native conditional update. Other effects performed by a caller are not
 rolled back with that update and need their existing owner recovery protocol.
+This named-model boundary requires released `legion-data` 1.11.26 or newer.
 Existing GAIA readers can continue composing the genuine `work_rows` named-model
 query within their own operation; it carries no database argument.
 
@@ -96,7 +97,7 @@ options keeps the original pending-only selection.
 A preparation that returns `nil` and leaves both the encoded snapshot and
 its scheduling fields unchanged preserves the revision and update time.
 Changed retry times, repaired scheduling fields and accepted claims still
-commit in the same transaction.
+persist together in that acknowledged conditional update.
 
 ## Semantic partner memory
 

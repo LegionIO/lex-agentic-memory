@@ -27,7 +27,7 @@ Gem::Specification.new do |spec|
   spec.add_dependency 'concurrent-ruby', '>= 1.2'
   spec.add_dependency 'legion-cache', '>= 1.3.19'
   spec.add_dependency 'legion-crypt', '>= 1.4.9'
-  spec.add_dependency 'legion-data', '>= 1.11.24'
+  spec.add_dependency 'legion-data', '>= 1.11.26'
   spec.add_dependency 'legion-json', '>= 1.2.1'
   # Full exception dimensions require 1.5.23; earlier logging hooks still provide fallback counters.
   spec.add_dependency 'legion-logging', '>= 1.5.0'
