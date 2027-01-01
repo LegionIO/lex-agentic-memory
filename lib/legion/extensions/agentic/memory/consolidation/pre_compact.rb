@@ -19,8 +19,8 @@ module Legion
               def before_compact(session:, agent_id: nil, store: nil, apollo: nil, **)
                 agent_id = Legion::Extensions::Agentic::Memory.settings[:agent_id] if agent_id.nil?
                 Legion::Extensions::Agentic::Memory::Validation.identifier!(value: agent_id, name: :agent_id)
-                summary = Legion::Extensions::Agentic::Memory::Consolidation::Helpers::Extractor.extract(session)
-                entries = Legion::Extensions::Agentic::Memory::Consolidation::Helpers::Extractor.extract(session, with_sources: true)
+                summary = Legion::Extensions::Agentic::Memory::Consolidation::Helpers::Extractor.extract(transcript: session)
+                entries = Legion::Extensions::Agentic::Memory::Consolidation::Helpers::Extractor.extract(transcript: session, with_sources: true)
                 saved = persist_summary(entries, session: session, agent_id: agent_id, store: store)
                 return { success: false, reason: :persistence_failed, saved: 0, summary: summary } if saved == false
 

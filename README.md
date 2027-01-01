@@ -70,8 +70,7 @@ gem 'lex-agentic-memory'
 
 `Legion::Extensions::Agentic::Memory::WorkRepository` is an in-process mixin for
 the trusted local store. GAIA supplies the `Legion::Data::Model::Local::Gaia::Mind`
-class, SQLite connection, scoped agent key, immediate write transaction and
-snapshot validation. No job arguments, private content or claims are sent
+class, scoped agent key and snapshot validation. No job arguments, private content or claims are sent
 to a broker.
 
 Each `prepare_next` or `reserve_work(now:)` call handles at most one healthy
@@ -79,10 +78,15 @@ owner. The `work_repository.max_pending_scan` setting limits the rows checked
 per call when corrupt revisions need quarantine. The default and upper bound
 are eight. A later call can continue the scan. The reservation block records
 the lease or retry time in the snapshot.
-Run external work only after that transaction returns. Before applying a result,
-`finish_work(owner:, generation:)` reads current state in a new transaction.
+Run external work only after the revision-checked write is acknowledged. Before applying a result,
+`finish_work(owner:, generation:)` reads the current native row revision.
 The caller checks the project, epoch and lease inside the block. Returning
-`nil` leaves stale work uncommitted.
+`nil` leaves the snapshot unchanged. The snapshot and scheduling fields share
+one native conditional update. Other effects performed by a caller are not
+rolled back with that update and need their existing owner recovery protocol.
+This named-model boundary requires released `legion-data` 1.11.26 or newer.
+Existing GAIA readers can continue composing the genuine `work_rows` named-model
+query within their own operation; it carries no database argument.
 
 Pass `due_by:` to `prepare_next` to consider pending work and due initiatives
 together. `exclude_owners:` keeps busy owners out of the scan. `after_owner:`
@@ -93,7 +97,7 @@ options keeps the original pending-only selection.
 A preparation that returns `nil` and leaves both the encoded snapshot and
 its scheduling fields unchanged preserves the revision and update time.
 Changed retry times, repaired scheduling fields and accepted claims still
-commit in the same transaction.
+persist together in that acknowledged conditional update.
 
 ## Semantic partner memory
 
@@ -458,10 +462,11 @@ label remains `role`; it never supplies an absent speaker. Missing stable
 source metadata remains unknown. A stored interpretation supplies no new
 independent evidence.
 
-`Extractor.extract(transcript)` retains its category-to-string-array
-result. `with_sources: true` returns attributed entries. The compaction
-response retains its legacy `summary` and adds explicit `sources` for
-inspection. A stable original session ID makes exact repeated entries
+**Breaking in 0.3.0:** `Extractor.extract` is keyword-only: call
+`Extractor.extract(transcript: transcript)`. Its category-to-string-array
+result is unchanged. Pass `with_sources: true` for attributed entries. The
+compaction response retains its legacy `summary` and adds explicit `sources`
+for inspection. A stable original session ID makes exact repeated entries
 no-ops, including across cold reads. A conflicting saved entry is refused.
 Only an acknowledged write followed by a successful local flush counts as
 saved; a conflict or false flush returns `success: false`,

@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require 'legion/logging/helper'
+require 'legion/json'
+
 module Legion
   module Extensions
     module Agentic
@@ -7,12 +10,14 @@ module Legion
         module CommunicationPattern
           module Helpers
             class PatternAnalyzer
+              include Legion::Logging::Helper
+
               attr_reader :agent_id, :trace_count
 
               def initialize(agent_id:)
                 @agent_id      = agent_id
-                @tod_histogram = Array.new(Constants::HOURS_IN_DAY, 0)
-                @dow_histogram = Array.new(Constants::DAYS_IN_WEEK, 0)
+                @tod_histogram = Array.new(Legion::Extensions::Agentic::Memory::CommunicationPattern::Helpers::Constants::HOURS_IN_DAY, 0)
+                @dow_histogram = Array.new(Legion::Extensions::Agentic::Memory::CommunicationPattern::Helpers::Constants::DAYS_IN_WEEK, 0)
                 @channel_counts    = Hash.new(0)
                 @direct_count      = 0
                 @topic_counts      = Hash.new(0)
@@ -48,7 +53,7 @@ module Legion
               end
 
               def consistency
-                return 0.0 if @trace_count < Constants::MIN_TRACES_FOR_PATTERN
+                return 0.0 if @trace_count < Legion::Extensions::Agentic::Memory::CommunicationPattern::Helpers::Constants::MIN_TRACES_FOR_PATTERN
 
                 channel_entropy = normalized_entropy(@channel_counts.values)
                 tod_entropy     = normalized_entropy(@tod_histogram)
@@ -65,13 +70,13 @@ module Legion
               end
 
               def to_apollo_entries
-                tags = Constants::TAG_PREFIX.dup + [@agent_id]
+                tags = Legion::Extensions::Agentic::Memory::CommunicationPattern::Helpers::Constants::TAG_PREFIX.dup + [@agent_id]
                 [{ content: serialize(state_hash), tags: tags }]
               end
 
               def from_apollo(store:)
                 result = store.query(text: 'communication_pattern',
-                                     tags: Constants::TAG_PREFIX + [@agent_id])
+                                     tags: Legion::Extensions::Agentic::Memory::CommunicationPattern::Helpers::Constants::TAG_PREFIX + [@agent_id])
                 return false unless result[:success] && result[:results]&.any?
 
                 parsed = deserialize(result[:results].first[:content])
@@ -80,7 +85,7 @@ module Legion
                 restore_state(parsed)
                 true
               rescue StandardError => e
-                warn "[pattern_analyzer] from_apollo error: #{e.message}"
+                handle_exception(e, level: :warn, operation: :memory_pattern_from_apollo)
                 false
               end
 
@@ -105,7 +110,7 @@ module Legion
 
                 @trace_count += 1
               rescue StandardError => e
-                Legion::Logging.warn("[pattern_analyzer] process_trace error: #{e.message}")
+                handle_exception(e, level: :warn, operation: :memory_pattern_process_trace)
                 nil
               end
 
@@ -138,14 +143,14 @@ module Legion
               end
 
               def serialize(hash)
-                defined?(Legion::JSON) ? Legion::JSON.dump(hash) : ::JSON.dump(hash)
+                Legion::JSON.dump(hash)
               end
 
               def deserialize(content)
-                parsed = defined?(Legion::JSON) ? Legion::JSON.parse(content) : ::JSON.parse(content, symbolize_names: true)
+                parsed = Legion::JSON.load(content)
                 parsed.is_a?(Hash) ? parsed.transform_keys(&:to_sym) : nil
               rescue StandardError => e
-                Legion::Logging.warn("[pattern_analyzer] deserialize error: #{e.message}")
+                handle_exception(e, level: :warn, operation: :memory_pattern_deserialize)
                 nil
               end
             end

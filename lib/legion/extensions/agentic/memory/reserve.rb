@@ -1,11 +1,11 @@
 # frozen_string_literal: true
 
-require_relative 'reserve/version'
-require_relative 'reserve/helpers/constants'
-require_relative 'reserve/helpers/pathway'
-require_relative 'reserve/helpers/reserve_engine'
-require_relative 'reserve/runners/cognitive_reserve'
-require_relative 'reserve/client'
+require 'legion/extensions/agentic/memory/reserve/version'
+require 'legion/extensions/agentic/memory/reserve/helpers/constants'
+require 'legion/extensions/agentic/memory/reserve/helpers/pathway'
+require 'legion/extensions/agentic/memory/reserve/helpers/reserve_engine'
+require 'legion/extensions/agentic/memory/reserve/runners/cognitive_reserve'
+require 'legion/extensions/agentic/memory/reserve/client'
 
 module Legion
   module Extensions

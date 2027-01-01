@@ -9,10 +9,7 @@ Legion/Extension/EveryActorRequiresTime:
 ThreadSafety/ClassInstanceVariable:
   Enabled: false
 
-# Helper classes in this gem use direct Legion::* calls intentionally (no helper mixin included)
-Legion/HelperMigration/DirectLogging:
-  Enabled: false
-
+# Some persistence classes use direct cache, JSON, and data primitives for scoped storage.
 Legion/HelperMigration/DirectCache:
   Enabled: false
 
@@ -20,9 +17,6 @@ Legion/HelperMigration/DirectJson:
   Enabled: false
 
 Legion/HelperMigration/DirectData:
-  Enabled: false
-
-Legion/HelperMigration/OldLoggingMethods:
   Enabled: false
 
 # Memory trace types (semantic/episodic/procedural) are NOT LLM taxonomy types

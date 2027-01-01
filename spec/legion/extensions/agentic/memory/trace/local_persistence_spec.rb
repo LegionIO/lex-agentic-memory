@@ -47,6 +47,17 @@ RSpec.describe 'lex-memory local SQLite persistence' do
       expect(Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new.trace(trace_id: 'legacy-row')[:source_agent_id]).to be_nil
     end
 
+    it 'round-trips scalar array content through a cold local reader' do
+      payload = [1, true, nil, false, -2.5]
+      trace = semantic_trace.merge(content_payload: payload)
+
+      store.write_trace(trace: trace)
+      expect(store.flush).to be(true)
+
+      cold = Legion::Extensions::Agentic::Memory::Trace::Helpers::Store.new
+      expect(cold.trace(trace_id: trace[:trace_id])).to include(content_payload: payload, content: payload)
+    end
+
     it 'honors small persistence batches and link budgets without truncating existing associations' do
       policy = Legion::Extensions::Agentic::Memory.default_settings[:trace].merge(local_batch_size: 1, coactivation_threshold: 1, max_associations: 2)
       allow(Legion::Settings).to receive(:[]).and_call_original

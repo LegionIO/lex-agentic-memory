@@ -1,38 +1,34 @@
 # frozen_string_literal: true
 
 require 'sequel'
+require 'tmpdir'
 require 'legion/json'
+require 'legion/data/local'
 require 'legion/extensions/agentic/memory/work_repository'
 
 RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
-  let(:db) { Sequel.sqlite }
   let(:agent) { 'a' * 64 }
   let(:owner) { 'b' * 64 }
   let(:generation) { 'c' * 64 }
-  let(:table) { MemoryWorkHost::Mind.on(database: db) }
-  let(:store) { store_class.new(database: db, agent_key: agent) }
+  let(:table) { MemoryWorkHost::Mind.on }
+  let(:store) { store_class.new(agent_key: agent) }
 
-  # Minimal host with a real immediate transaction and a checked codec. The
+  # Minimal host with a real named local model and a checked codec. The
   # repository owns all queue selection, scheduling and revision checks.
   let(:store_class) do
     Class.new do
       include Legion::Extensions::Agentic::Memory::WorkRepository
 
-      def initialize(database:, agent_key:, **)
-        @db = database
+      def initialize(agent_key:, **)
         @minds = MemoryWorkHost::Mind
         @agent_key = agent_key
       end
 
       def insert_state!(state:, **)
-        write_transaction { persist_state!(state: state, row: nil, owner: state.fetch(:owner)) }
+        persist_state!(state: state, row: nil, owner: state.fetch(:owner))
       end
 
       private
-
-      def write_transaction(**, &)
-        @db.transaction(mode: :immediate, **, &)
-      end
 
       def decode_snapshot(row:)
         state = Legion::JSON.load(row.fetch(:snapshot))
@@ -51,39 +47,42 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     end
   end
 
-  before do
-    db.create_table(:gaia_minds) do
-      String :agent_key, null: false
-      String :owner_key, null: false
-      Integer :revision, null: false, default: 0
-      String :snapshot, text: true, null: false
-      TrueClass :pending, null: false, default: false
-      TrueClass :blocked, null: false, default: false
-      Integer :updated_at, null: false
-      Integer :work_due
-      primary_key %i[agent_key owner_key]
+  around do |example|
+    Dir.mktmpdir('memory-work-host') do |directory|
+      Legion::Data::Local.shutdown
+      Legion::Data::Local.setup(database: File.join(directory, 'work.sqlite3'))
+      Legion::Data::Local.register_migrations(name: :memory_work_host, path: File.join(__dir__, 'fixtures/work_host_migrations'))
+      require 'legion/extensions/agentic/memory/fixtures/work_host'
+      example.run
+    ensure
+      Legion::Data::Local.shutdown
     end
-    allow(Legion::Data::Local).to receive(:connection).and_return(db)
-    require 'legion/extensions/agentic/memory/fixtures/work_host'
   end
 
-  after { db.disconnect }
-
   def seed(key: owner, agent_key: agent, contexts: [{ pending: true }], **)
-    target = store_class.new(database: db, agent_key: agent_key)
+    target = store_class.new(agent_key: agent_key)
     target.insert_state!(state: { generation: generation, owner: key, contexts: contexts })
     table.where(agent_key: agent_key, owner_key: key)
   end
 
   private :seed
 
-  it 'exposes just the four local work operations with extensible keyword contracts' do
-    expect(described_class.public_instance_methods(false)).to contain_exactly(:prepare_next, :reserve_work, :current_work?, :finish_work)
+  it 'preserves the four local work operations and native query with extensible keyword contracts' do
+    expect(described_class.public_instance_methods(false)).to contain_exactly(:prepare_next, :reserve_work, :current_work?, :finish_work, :work_rows)
     described_class.public_instance_methods(false).each do |name|
       kinds = described_class.instance_method(name).parameters.map(&:first)
       expect(kinds).to include(:keyrest)
       expect(kinds & %i[req opt rest]).to be_empty
     end
+  end
+
+  it 'preserves the genuine work query used by existing owner and due-work readers' do
+    seed(contexts: [{ pending: true, work_due: 10 }])
+    seed(key: 'd' * 64).update(blocked: true)
+    seed(agent_key: 'e' * 64)
+    expect(store.work_rows.where(pending: true).select_map(:owner_key)).to eq([owner])
+    expect(store.work_rows.where(Sequel[:work_due] <= 10).get(:owner_key)).to eq(owner)
+    expect(store.work_rows.where(Sequel[:owner_key] > 'a').order(:owner_key).get(:owner_key)).to eq(owner)
   end
 
   it 'selects the oldest eligible owner, breaks ties deterministically and does only one preparation' do
@@ -93,7 +92,6 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     seed(agent_key: 'e' * 64).update(updated_at: 0)
     seed(key: 'f' * 64).update(updated_at: 0, blocked: true)
     result = store.prepare_next(extra_context: true) do |state|
-      expect(db.in_transaction?).to be(true)
       expect(state[:owner]).to eq(owner)
       state[:contexts].first[:pending] = false
       { status: :prepared }
@@ -111,11 +109,9 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     expect(store.reserve_work(now: 29) { raise 'early' }).to be_nil
 
     claim = store.reserve_work(now: 50) do |state|
-      expect(db.in_transaction?).to be(true)
       state[:contexts].last.merge!(work_due: 170, lease: 'claim')
       { owner: state[:owner], lease: 'claim' }
     end
-    expect(db.in_transaction?).to be(false)
     expect(claim).to eq(owner: owner, lease: 'claim')
     expect(row.first).to include(revision: 1, pending: true, work_due: 60)
     expect(Legion::JSON.load(row.get(:snapshot))[:contexts].last[:lease]).to eq('claim')
@@ -131,7 +127,6 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     cursor = owner
     results = Array.new(4) do
       cursor = store.prepare_next(due_by: 10, exclude_owners: [owner], after_owner: cursor) do |state|
-        expect(db.in_transaction?).to be(true)
         state.fetch(:owner)
       end
     end
@@ -184,7 +179,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
       nil
     end).to be_nil
     expect(row.first).to include(work_due: 70, revision: 1)
-    resumed = store_class.new(database: db, agent_key: agent)
+    resumed = store_class.new(agent_key: agent)
     expect(resumed.reserve_work(now: 69) { raise 'early' }).to be_nil
     resumed.reserve_work(now: 70) { |state| state[:contexts].first.merge!(work_due: 190, lease: 'first') }
     expect(store.reserve_work(now: 189) { raise 'still leased' }).to be_nil
@@ -206,7 +201,6 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     end).to be_nil
     expect(row.first).to eq(prior)
     result = store.finish_work(owner: owner, generation: generation) do |state|
-      expect(db.in_transaction?).to be(true)
       state[:contexts].first.delete(:work_due)
       { status: :complete }
     end
@@ -227,7 +221,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     expect(table.count).to eq(0)
   end
 
-  it 'rolls back failed validation and conflicting revisions with every change in the transaction' do
+  it 'rejects invalid updates and never overwrites an acknowledged concurrent revision' do
     row = seed
     before = row.first
     expect do
@@ -243,10 +237,10 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
         state[:contexts].first[:pending] = false
       end
     end.to raise_error(IOError, /concurrent/)
-    expect(row.first).to eq(before)
+    expect(row.first).to eq(before.merge(revision: 9))
   end
 
-  it 'quarantines only the failed queue after rollback and suppresses raw error details' do
+  it 'quarantines only the failed queue while preserving acknowledged edits and suppressing raw error details' do
     bad = seed(contexts: [{ pending: true, work_due: 0 }])
     healthy = seed(key: 'd' * 64, contexts: [{ pending: false, work_due: 1 }])
     before = bad.first
@@ -258,14 +252,14 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     end
     result = store.reserve_work(now: 2) do |state|
       if state[:owner] == owner
-        bad.update(snapshot: 'uncommitted')
+        bad.update(snapshot: 'acknowledged native edit')
         raise Legion::Extensions::Agentic::Memory::WorkRepository::InvalidSnapshot, 'private marker'
       end
       state[:contexts].first[:work_due] = 100
       :reserved
     end
     expect(result).to eq(:reserved)
-    expect(bad.first).to eq(before.merge(work_due: nil))
+    expect(bad.first).to eq(before.merge(work_due: nil, snapshot: 'acknowledged native edit'))
     expect(healthy.first).to include(work_due: 100, revision: 1)
   end
 
@@ -276,7 +270,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     store.prepare_next do |state|
       attempts += 1
       if attempts == 1
-        db.after_rollback { row.update(revision: 1) }
+        row.update(revision: 1)
         raise Legion::Extensions::Agentic::Memory::WorkRepository::InvalidSnapshot
       end
       state[:contexts].first[:pending] = false
@@ -308,7 +302,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
     expect(store.prepare_next { :prepared }).to eq(:prepared)
   end
 
-  it 'propagates operational and programming failures without quarantining healthy work' do
+  it 'propagates operational and programming failures without erasing acknowledged edits or quarantining healthy work' do
     row = seed
     before = row.first
     expect(store).not_to receive(:handle_exception)
@@ -319,7 +313,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::WorkRepository do
           raise error, 'transient'
         end
       end.to raise_error(error)
-      expect(row.first).to eq(before)
+      expect(row.first).to eq(before.merge(updated_at: 1))
     end
   end
 end

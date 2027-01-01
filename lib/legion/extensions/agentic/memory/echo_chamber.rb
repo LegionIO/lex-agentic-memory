@@ -1,13 +1,13 @@
 # frozen_string_literal: true
 
 require 'securerandom'
-require_relative 'echo_chamber/version'
-require_relative 'echo_chamber/helpers/constants'
-require_relative 'echo_chamber/helpers/echo'
-require_relative 'echo_chamber/helpers/chamber'
-require_relative 'echo_chamber/helpers/chamber_engine'
-require_relative 'echo_chamber/runners/cognitive_echo_chamber'
-require_relative 'echo_chamber/client'
+require 'legion/extensions/agentic/memory/echo_chamber/version'
+require 'legion/extensions/agentic/memory/echo_chamber/helpers/constants'
+require 'legion/extensions/agentic/memory/echo_chamber/helpers/echo'
+require 'legion/extensions/agentic/memory/echo_chamber/helpers/chamber'
+require 'legion/extensions/agentic/memory/echo_chamber/helpers/chamber_engine'
+require 'legion/extensions/agentic/memory/echo_chamber/runners/cognitive_echo_chamber'
+require 'legion/extensions/agentic/memory/echo_chamber/client'
 
 module Legion
   module Extensions

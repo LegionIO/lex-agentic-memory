@@ -1,12 +1,12 @@
 # frozen_string_literal: true
 
-require_relative 'semantic_priming/version'
-require_relative 'semantic_priming/helpers/constants'
-require_relative 'semantic_priming/helpers/semantic_node'
-require_relative 'semantic_priming/helpers/connection'
-require_relative 'semantic_priming/helpers/priming_network'
-require_relative 'semantic_priming/runners/semantic_priming'
-require_relative 'semantic_priming/client'
+require 'legion/extensions/agentic/memory/semantic_priming/version'
+require 'legion/extensions/agentic/memory/semantic_priming/helpers/constants'
+require 'legion/extensions/agentic/memory/semantic_priming/helpers/semantic_node'
+require 'legion/extensions/agentic/memory/semantic_priming/helpers/connection'
+require 'legion/extensions/agentic/memory/semantic_priming/helpers/priming_network'
+require 'legion/extensions/agentic/memory/semantic_priming/runners/semantic_priming'
+require 'legion/extensions/agentic/memory/semantic_priming/client'
 
 module Legion
   module Extensions

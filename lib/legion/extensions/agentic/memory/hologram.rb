@@ -2,13 +2,13 @@
 
 require 'securerandom'
 
-require_relative 'hologram/version'
-require_relative 'hologram/helpers/constants'
-require_relative 'hologram/helpers/holographic_fragment'
-require_relative 'hologram/helpers/hologram'
-require_relative 'hologram/helpers/hologram_engine'
-require_relative 'hologram/runners/cognitive_hologram'
-require_relative 'hologram/client'
+require 'legion/extensions/agentic/memory/hologram/version'
+require 'legion/extensions/agentic/memory/hologram/helpers/constants'
+require 'legion/extensions/agentic/memory/hologram/helpers/holographic_fragment'
+require 'legion/extensions/agentic/memory/hologram/helpers/hologram'
+require 'legion/extensions/agentic/memory/hologram/helpers/hologram_engine'
+require 'legion/extensions/agentic/memory/hologram/runners/cognitive_hologram'
+require 'legion/extensions/agentic/memory/hologram/client'
 
 module Legion
   module Extensions

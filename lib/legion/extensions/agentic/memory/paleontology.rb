@@ -2,13 +2,13 @@
 
 require 'securerandom'
 
-require_relative 'paleontology/version'
-require_relative 'paleontology/helpers/constants'
-require_relative 'paleontology/helpers/fossil'
-require_relative 'paleontology/helpers/excavation'
-require_relative 'paleontology/helpers/paleontology_engine'
-require_relative 'paleontology/runners/cognitive_paleontology'
-require_relative 'paleontology/client'
+require 'legion/extensions/agentic/memory/paleontology/version'
+require 'legion/extensions/agentic/memory/paleontology/helpers/constants'
+require 'legion/extensions/agentic/memory/paleontology/helpers/fossil'
+require 'legion/extensions/agentic/memory/paleontology/helpers/excavation'
+require 'legion/extensions/agentic/memory/paleontology/helpers/paleontology_engine'
+require 'legion/extensions/agentic/memory/paleontology/runners/cognitive_paleontology'
+require 'legion/extensions/agentic/memory/paleontology/client'
 
 module Legion
   module Extensions

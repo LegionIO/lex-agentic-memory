@@ -1,12 +1,12 @@
 # frozen_string_literal: true
 
-require_relative 'palimpsest/version'
-require_relative 'palimpsest/helpers/constants'
-require_relative 'palimpsest/helpers/belief_layer'
-require_relative 'palimpsest/helpers/palimpsest_engine'
-require_relative 'palimpsest/helpers/palimpsest'
-require_relative 'palimpsest/runners/cognitive_palimpsest'
-require_relative 'palimpsest/client'
+require 'legion/extensions/agentic/memory/palimpsest/version'
+require 'legion/extensions/agentic/memory/palimpsest/helpers/constants'
+require 'legion/extensions/agentic/memory/palimpsest/helpers/belief_layer'
+require 'legion/extensions/agentic/memory/palimpsest/helpers/palimpsest_engine'
+require 'legion/extensions/agentic/memory/palimpsest/helpers/palimpsest'
+require 'legion/extensions/agentic/memory/palimpsest/runners/cognitive_palimpsest'
+require 'legion/extensions/agentic/memory/palimpsest/client'
 
 module Legion
   module Extensions

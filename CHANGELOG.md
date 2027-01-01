@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.0] - 2027-01-01
+
+### Changed
+- **Breaking:** `Consolidation::Helpers::Extractor.extract` now requires `transcript:` as a keyword and accepts trailing caller context. Replace `Extractor.extract(transcript)` with `Extractor.extract(transcript: transcript)`; positional calls now raise `ArgumentError`.
+
+## [0.2.30] - 2026-12-31
+
+### Fixed
+- Preserve scalar JSON array trace payloads through local SQLite cold reads while leaving bracketed operational text unparsed.
+- Use the native JSON helper at the Trace Store persistence boundary.
+
+## [0.2.29] - 2026-12-31
+
+### Fixed
+- Use the native logging helper and Legion JSON codec for communication-pattern persistence errors and payloads.
+- Resolve internal Memory requires through gem-rooted paths while keeping standalone clients loadable.
+
+## [0.2.28] - 2026-12-31
+
+### Fixed
+- Keep private-work selection and snapshot updates on the actual named local model without database handles or dataset helper arguments. Preserve the existing native work query for GAIA readers and publish a claim only after its revision-checked snapshot and scheduling update is acknowledged.
+- Preserve acknowledged independent effects on a failed callback or concurrent revision. WorkRepository no longer starts or requires a transaction and does not claim rollback of other owners' writes.
+- Require released `legion-data` 1.11.26 for the named local-model boundary and use published dependencies in development and CI.
+
 ## [0.2.27] - 2026-12-31
 
 ### Fixed
