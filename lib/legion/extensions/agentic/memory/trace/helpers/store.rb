@@ -4,6 +4,7 @@ require 'time'
 require 'legion/extensions/agentic/memory/trace/helpers/store_state'
 require 'legion/logging'
 require 'legion/json'
+require 'legion/json/helper'
 require 'legion/extensions/agentic/memory/settings'
 require 'legion/extensions/agentic/memory/trace/storage_error'
 require 'legion/extensions/agentic/memory/trace/helpers/local_persistence'
@@ -25,6 +26,7 @@ module Legion
             class Store
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::StoreCompatibility
               include Legion::Logging::Helper
+              include Legion::JSON::Helper
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::LocalPersistence
 
               include Legion::Extensions::Agentic::Memory::Trace::Helpers::Maintenance
@@ -331,7 +333,7 @@ module Legion
 
               def serialized_content(trace)
                 payload = trace.fetch(:content_payload) { trace[:content] }
-                content = payload.is_a?(Hash) || payload.is_a?(Array) ? Legion::JSON.dump(payload) : payload.to_s
+                content = payload.is_a?(Hash) || payload.is_a?(Array) ? json_dump(payload) : payload.to_s
                 content.dup.force_encoding('UTF-8').scrub.delete("\0")
               end
 
@@ -346,7 +348,7 @@ module Legion
                   base_decay_rate:         trace[:base_decay_rate],
                   emotional_valence:       valence.to_s,
                   emotional_intensity:     trace[:emotional_intensity],
-                  domain_tags:             trace[:domain_tags].is_a?(Array) ? Legion::JSON.dump(trace[:domain_tags]) : nil,
+                  domain_tags:             trace[:domain_tags].is_a?(Array) ? json_dump(trace[:domain_tags]) : nil,
                   origin:                  trace[:origin].to_s,
                   source_agent_id:         trace[:source_agent_id],
                   created_at:              serialize_timestamp(trace[:created_at]),
@@ -356,10 +358,10 @@ module Legion
                   confidence:              trace[:confidence],
                   storage_tier:            trace[:storage_tier].to_s,
                   partition_id:            trace[:partition_id],
-                  associated_traces:       trace[:associated_traces].is_a?(Array) ? Legion::JSON.dump(trace[:associated_traces]) : nil,
+                  associated_traces:       trace[:associated_traces].is_a?(Array) ? json_dump(trace[:associated_traces]) : nil,
                   parent_id:               trace[:parent_trace_id] || trace[:parent_id],
                   child_ids:               (trace[:child_trace_ids] || trace[:child_ids]).then do |v|
-                                             v.is_a?(Array) ? Legion::JSON.dump(v) : nil
+                                             v.is_a?(Array) ? json_dump(v) : nil
                                            end,
                   unresolved:              trace[:unresolved] || false,
                   consolidation_candidate: trace[:consolidation_candidate] || false
@@ -402,7 +404,7 @@ module Legion
                 stripped = raw.strip
                 return raw unless parseable_content_json?(stripped)
 
-                parsed = Legion::JSON.load(stripped)
+                parsed = json_load(stripped)
                 parsed.is_a?(Hash) || parsed.is_a?(Array) ? parsed : raw
               rescue Legion::JSON::ParseError => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),
@@ -414,8 +416,13 @@ module Legion
                 return true if value.start_with?('{')
                 return false unless value.start_with?('[')
 
-                first_array_value = value[1..]&.lstrip&.[](0)
-                %w[{ [ " ]].include?(first_array_value)
+                first_array_value = value[1..]&.lstrip
+                return false if first_array_value.nil?
+
+                return true if %w[{ [ " ]].include?(first_array_value[0])
+                return true if first_array_value.match?(/\A-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?=\s*(?:,|\]))/)
+
+                %w[true false null].any? { |literal| first_array_value.match?(/\A#{literal}(?=\s*(?:,|\]))/) }
               end
 
               def deserialize_emotional_valence(raw)
@@ -427,7 +434,7 @@ module Legion
               def parse_db_json(raw, field, symbolize: false, &default)
                 return default&.call if raw.nil? || raw.to_s.strip.empty?
 
-                parsed = Legion::JSON.load(raw.to_s)
+                parsed = json_load(raw.to_s)
                 symbolize ? symbolize_keys(parsed) : parsed
               rescue Legion::JSON::ParseError => e
                 handle_exception(Legion::Extensions::Agentic::Memory::Trace::StorageError.new(exception: e),

@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.30] - 2026-12-31
+
+### Fixed
+- Preserve scalar JSON array trace payloads through local SQLite cold reads while leaving bracketed operational text unparsed.
+- Use the native JSON helper at the Trace Store persistence boundary.
+
 ## [0.2.29] - 2026-12-31
 
 ### Fixed
