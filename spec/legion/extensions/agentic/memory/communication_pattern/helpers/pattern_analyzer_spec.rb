@@ -33,7 +33,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::CommunicationPattern::Helper
     it 'skips a malformed trace and reports the exception through the logging helper' do
       expect(analyzer).to receive(:handle_exception).with(a_kind_of(StandardError), level:     :warn,
                                                                                     operation: :memory_pattern_process_trace)
-      analyzer.update_from_traces([{ created_at: Object.new }])
+      analyzer.update_from_traces([{ created_at: '' }])
       expect(analyzer.trace_count).to eq(0)
     end
   end
