@@ -23,7 +23,7 @@ module Legion
             diary:             { default_limit: 20, max_limit: 200, max_content_size: 65_536 },
             persistent_store:  { default_limit: 50, default_confidence: 1.0, min_confidence: 0.0 },
             snapshot:          {
-              enabled: false, directory: '~/.legionio/snapshots', max_count: 10,
+              enabled: true, directory: '~/.legionio/snapshots', max_count: 10,
               auto_restore_on_boot: true, auto_save_on_shutdown: true
             },
             partner_knowledge: {

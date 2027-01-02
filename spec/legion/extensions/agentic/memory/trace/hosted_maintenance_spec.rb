@@ -96,7 +96,7 @@ RSpec.describe Legion::Extensions::Agentic::Memory::Trace, 'hosted public decay'
     expect(client.store).to equal(original)
     expect(client.trace(trace_id: shared)).to include(found: true)
     expect(config[:agent_id]).to eq('default')
-    expect(config[:snapshot][:enabled]).to be(false)
+    expect(config[:snapshot][:enabled]).to be(true)
     expect(protected_rows.all).to eq(before)
     expect(described_class.last_maintenance_summary(agent_id: 'active')).to be_nil
     expect(described_class.last_maintenance_summary(**boot, agent_id: 'different')).to be_nil

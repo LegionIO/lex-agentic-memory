@@ -518,8 +518,8 @@ An unreadable restore is finalized without saving over its recovery file.
 
 ## Settings
 
-Set `extensions.agentic.memory.snapshot.enabled` to `true` to opt into public
-snapshots for a ready GAIA agent. The default directory is
+Public snapshots for a ready GAIA agent are enabled by default. Set
+`extensions.agentic.memory.snapshot.enabled` to `false` to opt out. The default directory is
 `~/.legionio/snapshots`. The `auto_restore_on_boot` and `auto_save_on_shutdown`
 options both default to `true` within that section. A disabled learning policy
 prevents automatic snapshots. Private sessions and owner-tagged traces are
@@ -561,7 +561,7 @@ before. Confirm the tenant ID before using shared SQL.
 | `tenant_id` | null | Select the tenant in shared SQL. |
 | `trace_store` | `local` | Use `shared` to prefer shared storage for public traces. |
 | `pre_compact.enabled` | true | Save extracted session summaries before compaction. |
-| `snapshot.enabled` | false | Enable lifecycle snapshots for public traces. |
+| `snapshot.enabled` | true | Enable lifecycle snapshots for public traces; set false to opt out. |
 
 ```json
 {
@@ -571,7 +571,7 @@ before. Confirm the tenant ID before using shared SQL.
         "agent_id": "agent-a",
         "tenant_id": "tenant-a",
         "trace_store": "local",
-        "snapshot": { "enabled": false }
+        "snapshot": { "enabled": true }
       }
     }
   }
