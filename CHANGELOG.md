@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.1] - 2027-01-01
+
+### Changed
+- Enable public trace snapshot lifecycle by default. Explicit `extensions.agentic.memory.snapshot.enabled: false` continues to disable snapshot binding, restore and shutdown checkpointing; bounded background maintenance and ordinary recall behavior are unchanged.
+
 ## [0.3.0] - 2027-01-01
 
 ### Changed
